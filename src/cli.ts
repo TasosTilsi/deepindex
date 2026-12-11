@@ -9,7 +9,9 @@ import {
   getHealth,
   loadConfig,
 } from './health.js';
-import { retrieve, DEFAULT_TOP_K } from './retrieve.js';
+import { DEFAULT_TOP_K } from './retrieve.js';
+import { runRetrieve } from './commands/retrieve.js';
+import { runSearch } from './commands/search.js';
 import { repair } from './repair.js';
 import { createWatcher } from './watcher.js';
 import { serve } from './serve.js';
@@ -43,9 +45,7 @@ import {
   type RequirementFormat,
 } from './requirements/sources.js';
 import { calculateReqCoverage } from './requirements/coverage.js';
-import { gitIndex, gitSync, syncSafe, type IndexResult } from './git/indexer.js';
-import { searchEntities, type SearchHit } from './git/search.js';
-import { hybridSearch, type HybridHit } from './semantic/search-hybrid.js';
+import { gitIndex, gitSync, type IndexResult } from './git/indexer.js';
 import { serveMcp } from './mcp/server.js';
 import { installClaudeSettings } from './mcp/install.js';
 import { installInteractive, installHarness, type Harness } from './install.js';
@@ -94,12 +94,6 @@ function withDb<T>(  verb: string,
   } finally {
     db.close();
   }
-}
-
-/** Freshness seam for read-only query verbs: delegates to git/syncSafe (DI-06).
- *  Non-fatal: if the repo isn't a git repo or sync fails, the query still runs. */
-function syncBeforeQuery(db: Database.Database, repoPath: string): void {
-  syncSafe(db, repoPath);
 }
 
 program
@@ -311,28 +305,19 @@ program
       console.error(`deepindex retrieve: no index — run \`deepindex build <repo>\` first`);
       process.exit(2);
     }
-    const topK = Number.parseInt(opts.topK, 10);
-    if (!Number.isFinite(topK) || topK <= 0) {
-      console.error(`deepindex retrieve: invalid --top-k: ${opts.topK}`);
-      process.exit(2);
-    }
     const db = initDb(dbPath);
     try {
-      // Incremental git-sync before querying so entities are current.
-      syncBeforeQuery(db, process.cwd());
-      const hits = retrieve(db, query, { topK, repoPath: process.cwd() });
-      if (opts.json) {
-        console.log(JSON.stringify(hits, null, 2));
-      } else {
-        for (const h of hits) {
-          const preview = h.summary.length > 100 ? h.summary.slice(0, 97) + '...' : h.summary;
-          console.log(`${h.path}  score=${h.score.toFixed(3)}  ${preview}`);
-        }
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`deepindex retrieve: ${message}`);
-      process.exit(1);
+      const result = runRetrieve(db, {
+        query,
+        topK: opts.topK,
+        json: opts.json,
+        repoPath: process.cwd(),
+      });
+      if (result.output !== '') console.log(result.output);
+      if (result.error !== undefined) console.error(result.error);
+      process.exitCode = result.exitCode;
+    } finally {
+      db.close();
     }
   });
 
@@ -833,68 +818,26 @@ program
     .option('--limit <n>', 'number of results', '10')
     .option('--semantic', 'semantic (vector) search — shorthand for --mode semantic', false)
     .option('--mode <mode>', 'search mode: lexical | semantic | hybrid (hybrid fuses FTS5 + vectors + file retrieval by RRF)')
-    .action(async (query: string, opts: { db: string; limit: string; semantic?: boolean; mode?: string }) => {
+    .option('--json', 'emit JSON to stdout', false)
+    .action(async (query: string, opts: { db: string; limit: string; semantic?: boolean; mode?: string; json: boolean }) => {
       const dbPath = resolve(opts.db);
       if (!existsSync(dbPath)) {
         console.error(`deepindex search: no index — run \`deepindex git-index <repo>\` first`);
         process.exit(2);
       }
-      const limit = Number.parseInt(opts.limit, 10);
-      if (!Number.isFinite(limit) || limit <= 0) {
-        console.error(`deepindex search: invalid --limit: ${opts.limit}`);
-        process.exit(2);
-      }
-      const rawMode = opts.mode ?? (opts.semantic ? 'semantic' : undefined);
-      if (rawMode !== undefined && !['lexical', 'semantic', 'hybrid'].includes(rawMode)) {
-        console.error(`deepindex search: invalid --mode: ${rawMode} (expected lexical | semantic | hybrid)`);
-        process.exit(2);
-      }
-      const mode = rawMode as 'lexical' | 'semantic' | 'hybrid' | undefined;
       const db = initDb(dbPath);
       try {
-        // Incremental git-sync before searching so entities are current.
-        syncBeforeQuery(db, process.cwd());
-        if (mode !== undefined) {
-          // Mode-aware path (D-28b): the model resolves inside hybridSearch
-          // from the [semantic] config at the repo (D-24) — repoPath only.
-          const hits = await hybridSearch(db, query, { mode, limit, repoPath: process.cwd() });
-          if (hits.length === 0) {
-            console.log('no entities found');
-          } else if (mode === 'lexical') {
-            for (const h of hits as SearchHit[]) {
-              console.log(`[${h.type}] ${h.name}  (rank ${h.rank.toFixed(2)})`);
-              if (h.related.length > 0) {
-                for (const r of h.related) {
-                  console.log(`  -> ${r.relationship} ${r.type}:${r.name} (${r.context})`);
-                }
-              }
-            }
-          } else {
-            for (const h of hits as HybridHit[]) {
-              console.log(`[${h.kind}] ${h.label}  (score ${h.score.toFixed(3)})`);
-              if (h.path) console.log(`  path: ${h.path}`);
-              if (h.snippet) console.log(`  ${h.snippet}`);
-            }
-          }
-          return;
-        }
-        const hits = searchEntities(db, query, limit);
-        if (hits.length === 0) {
-          console.log('no entities found');
-        } else {
-          for (const h of hits) {
-            console.log(`[${h.type}] ${h.name}  (rank ${h.rank.toFixed(2)})`);
-            if (h.related.length > 0) {
-              for (const r of h.related) {
-                console.log(`  -> ${r.relationship} ${r.type}:${r.name} (${r.context})`);
-              }
-            }
-          }
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(`deepindex search: ${message}`);
-        process.exit(1);
+        const result = await runSearch(db, {
+          query,
+          limit: opts.limit,
+          mode: opts.mode,
+          semantic: opts.semantic,
+          json: opts.json,
+          repoPath: process.cwd(),
+        });
+        if (result.output !== '') console.log(result.output);
+        if (result.error !== undefined) console.error(result.error);
+        process.exitCode = result.exitCode;
       } finally {
         db.close();
       }
