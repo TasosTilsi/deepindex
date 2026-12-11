@@ -5,6 +5,8 @@
 import type Database from 'better-sqlite3';
 import type {
   CallHit,
+  CycleReport,
+  DeadSymbol,
   ImpactReport,
   Page,
   ReferenceKind,
@@ -407,4 +409,189 @@ export function testsFor(
   const offset = normalizeOffset(opts.offset);
   const items = hits.slice(offset, offset + limit);
   return { total: hits.length, items, omitted: hits.length - items.length };
+}
+
+// ---------------------------------------------------------------------------
+// Dead exports and import cycles.
+
+const ENTRY_FILE_STEMS = new Set(['main', 'index', 'cli', 'app', 'server']);
+
+/** Route/handler conventions mark entry surfaces, not dead code. */
+function isEntryName(name: string): boolean {
+  const lower = name.toLowerCase();
+  return lower.includes('route') || lower.includes('handler');
+}
+
+function isEntryFile(path: string): boolean {
+  const base = basename(path).toLowerCase();
+  return (
+    ENTRY_FILE_STEMS.has(stripFinalExtension(base)) ||
+    base.includes('route') ||
+    base.includes('handler')
+  );
+}
+
+export interface DeadCodeOptions {
+  /** Maximum groups to return. Defaults to 20, clamped to 200. */
+  limit?: number;
+  /** Groups to skip. Defaults to 0. */
+  offset?: number;
+}
+
+/**
+ * Exported symbols with no resolved incoming references whose file *is* imported by
+ * another file. Files with no importers at all are entry surfaces and are excluded,
+ * as are entry-point files and route/handler names. Dynamic/reflective usage is
+ * invisible to this analysis.
+ *
+ * All qualifying symbols form one `DeadSymbol` group; the page is over groups, so a
+ * normal store yields a single item.
+ */
+export function deadCode(
+  db: Database.Database,
+  opts: DeadCodeOptions = {}
+): Page<DeadSymbol> {
+  const rows = db
+    .prepare(
+      `SELECT ${SYMBOL_COLUMNS}
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        WHERE s.exported = 1
+          AND NOT EXISTS (
+                SELECT 1 FROM symbol_refs r WHERE r.target_symbol_id = s.id
+              )
+          AND EXISTS (
+                SELECT 1 FROM imports i
+                 WHERE i.resolved = 1
+                   AND i.resolved_file_id = s.file_id
+              )
+        ORDER BY f.path ASC, s.id ASC`
+    )
+    .all() as SymbolRow[];
+
+  const symbols = rows
+    .filter((row) => !isEntryFile(row.path) && !isEntryName(row.name))
+    .map(mapSymbol);
+  if (symbols.length === 0) return emptyPage();
+
+  const groups: DeadSymbol[] = [
+    {
+      symbols,
+      reason: 'exported symbol with no resolved incoming references',
+    },
+  ];
+  const limit = normalizeLimit(opts.limit);
+  const offset = normalizeOffset(opts.offset);
+  const items = groups.slice(offset, offset + limit);
+  return { total: groups.length, items, omitted: groups.length - items.length };
+}
+
+export interface FindCyclesOptions {
+  /** Maximum cycles returned. Defaults to 20, clamped to 200. */
+  limit?: number;
+}
+
+/**
+ * Import cycles as Tarjan strongly-connected components over resolved file imports.
+ * Components with more than one file, or a single self-importing file, are cycles.
+ * Each cycle is canonicalised by sorting its paths, and cycles are ordered by that
+ * sorted path list.
+ */
+export function findCycles(
+  db: Database.Database,
+  opts: FindCyclesOptions = {}
+): CycleReport[] {
+  const files = db
+    .prepare('SELECT id, path FROM files ORDER BY id ASC')
+    .all() as { id: number; path: string }[];
+  if (files.length === 0) return [];
+
+  const pathById = new Map<number, string>();
+  const adjacency = new Map<number, number[]>();
+  for (const file of files) {
+    pathById.set(file.id, file.path);
+    adjacency.set(file.id, []);
+  }
+
+  const importRows = db
+    .prepare(
+      `SELECT DISTINCT file_id AS source, resolved_file_id AS target
+         FROM imports
+        WHERE resolved = 1
+          AND resolved_file_id IS NOT NULL`
+    )
+    .all() as { source: number; target: number }[];
+  for (const row of importRows) {
+    const neighbors = adjacency.get(row.source);
+    if (neighbors === undefined || !pathById.has(row.target)) continue;
+    if (!neighbors.includes(row.target)) neighbors.push(row.target);
+  }
+  for (const neighbors of adjacency.values()) neighbors.sort((a, b) => a - b);
+
+  let nextIndex = 0;
+  const indices = new Map<number, number>();
+  const lowLinks = new Map<number, number>();
+  const stack: number[] = [];
+  const onStack = new Set<number>();
+  const components: number[][] = [];
+
+  function strongConnect(node: number): void {
+    indices.set(node, nextIndex);
+    lowLinks.set(node, nextIndex);
+    nextIndex++;
+    stack.push(node);
+    onStack.add(node);
+
+    for (const neighbor of adjacency.get(node) ?? []) {
+      if (!indices.has(neighbor)) {
+        strongConnect(neighbor);
+        lowLinks.set(
+          node,
+          Math.min(lowLinks.get(node)!, lowLinks.get(neighbor)!)
+        );
+      } else if (onStack.has(neighbor)) {
+        lowLinks.set(
+          node,
+          Math.min(lowLinks.get(node)!, indices.get(neighbor)!)
+        );
+      }
+    }
+
+    if (lowLinks.get(node) === indices.get(node)) {
+      const component: number[] = [];
+      for (;;) {
+        const member = stack.pop();
+        if (member === undefined) break;
+        onStack.delete(member);
+        component.push(member);
+        if (member === node) break;
+      }
+      components.push(component);
+    }
+  }
+
+  for (const file of files) {
+    if (!indices.has(file.id)) strongConnect(file.id);
+  }
+
+  const cycles: CycleReport[] = [];
+  for (const component of components) {
+    const only = component.length === 1 ? component[0] : undefined;
+    const selfLoop =
+      only !== undefined && (adjacency.get(only) ?? []).includes(only);
+    if (component.length === 1 && !selfLoop) continue;
+
+    const paths = component
+      .map((id) => pathById.get(id))
+      .filter((path): path is string => path !== undefined)
+      .sort();
+    cycles.push({ files: paths, kind: 'import' });
+  }
+
+  cycles.sort((a, b) => {
+    const left = a.files.join('\u0000');
+    const right = b.files.join('\u0000');
+    return left < right ? -1 : left > right ? 1 : 0;
+  });
+  return cycles.slice(0, normalizeLimit(opts.limit));
 }

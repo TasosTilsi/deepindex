@@ -9,7 +9,7 @@ import {
   addEdge,
   addCommitFile,
 } from './helpers/ref-db.js';
-import { impact, testsFor } from '../src/graph/analysis.js';
+import { impact, testsFor, deadCode, findCycles } from '../src/graph/analysis.js';
 
 describe('impact (task 3.1)', () => {
   let db: Database.Database;
@@ -270,3 +270,126 @@ describe('testsFor (task 3.1)', () => {
     expect(testsFor(db, 'missing')).toEqual({ total: 0, items: [], omitted: 0 });
   });
 });
+
+describe('deadCode (task 3.2)', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('reports only unreferenced exported symbols in files that have importers', () => {
+    const liveFile = addFile(db, 'src/lib/live.ts');
+    const used = addSymbol(db, liveFile, 'used');
+    addSymbol(db, liveFile, 'orphan');
+    addSymbol(db, liveFile, 'hidden', { exported: false });
+
+    const zzFile = addFile(db, 'src/lib/zz.ts');
+    addSymbol(db, zzFile, 'zzOrphan');
+
+    const consumerFile = addFile(db, 'src/app/consumer.ts');
+    const consumer = addSymbol(db, consumerFile, 'consumer');
+    addImport(db, consumerFile, liveFile);
+    addImport(db, consumerFile, zzFile);
+    addRef(db, consumerFile, used, { name: 'used', fromSymbolId: consumer });
+
+    const page = deadCode(db);
+
+    expect(page.total).toBe(1);
+    expect(page.omitted).toBe(0);
+    expect(page.items[0]!.symbols.map((s) => s.name)).toEqual(['orphan', 'zzOrphan']);
+    expect(page.items[0]!.symbols.map((s) => s.path)).toEqual([
+      'src/lib/live.ts',
+      'src/lib/zz.ts',
+    ]);
+    expect(page.items[0]!.reason).toContain('exported');
+  });
+
+  it('excludes conventional entry files, route/handler names and files with no importers', () => {
+    const consumerFile = addFile(db, 'src/app/consumer.ts');
+    addSymbol(db, consumerFile, 'consumer');
+
+    const mainFile = addFile(db, 'src/main.ts');
+    addSymbol(db, mainFile, 'boot');
+    addImport(db, consumerFile, mainFile);
+
+    const indexFile = addFile(db, 'src/nested/index.ts');
+    addSymbol(db, indexFile, 'entry');
+    addImport(db, consumerFile, indexFile);
+
+    const apiFile = addFile(db, 'src/lib/api.ts');
+    addSymbol(db, apiFile, 'getRouteHandler');
+    addImport(db, consumerFile, apiFile);
+
+    // Never imported: an entry surface, not a dead-code finding.
+    const isolatedFile = addFile(db, 'src/lib/isolated.ts');
+    addSymbol(db, isolatedFile, 'lonely');
+
+    const page = deadCode(db);
+
+    expect(page.total).toBe(0);
+    expect(page.items).toEqual([]);
+  });
+});
+
+describe('findCycles (task 3.2)', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('reports a two-file import cycle once, canonicalised by sorted path', () => {
+    // Insert in reverse path order so canonicalisation is observable.
+    const b = addFile(db, 'src/b.ts');
+    const a = addFile(db, 'src/a.ts');
+    addImport(db, a, b);
+    addImport(db, b, a);
+
+    const cycles = findCycles(db);
+
+    expect(cycles).toEqual([{ files: ['src/a.ts', 'src/b.ts'], kind: 'import' }]);
+  });
+
+  it('reports a self-import as a one-file cycle', () => {
+    const file = addFile(db, 'src/self.ts');
+    addImport(db, file, file);
+
+    expect(findCycles(db)).toEqual([{ files: ['src/self.ts'], kind: 'import' }]);
+  });
+
+  it('reports no cycles for a DAG', () => {
+    const a = addFile(db, 'src/a.ts');
+    const b = addFile(db, 'src/b.ts');
+    const c = addFile(db, 'src/c.ts');
+    addImport(db, a, b);
+    addImport(db, b, c);
+
+    expect(findCycles(db)).toEqual([]);
+  });
+
+  it('orders multiple cycles deterministically', () => {
+    const n = addFile(db, 'src/n.ts');
+    const m = addFile(db, 'src/m.ts');
+    addImport(db, n, m);
+    addImport(db, m, n);
+    const b = addFile(db, 'src/b.ts');
+    const a = addFile(db, 'src/a.ts');
+    addImport(db, a, b);
+    addImport(db, b, a);
+
+    expect(findCycles(db).map((cycle) => cycle.files[0])).toEqual([
+      'src/a.ts',
+      'src/m.ts',
+    ]);
+  });
+});
+
