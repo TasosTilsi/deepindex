@@ -59,6 +59,64 @@ function runCli(
   });
 }
 
+describe('freshness', () => {
+  const NOW = 1_700_000_000_000;
+  const HOUR = 60 * 60 * 1000;
+
+  function seed(db: Database.Database, checkedAts: number[]): void {
+    const insert = db.prepare(
+      `INSERT INTO files (path, hash, mtime, size, language, parsed_at, checked_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`
+    );
+    checkedAts.forEach((checkedAt, i) => {
+      // parsed_at stays 0 on purpose: freshness is evidence that the sweep looked
+      // at the file (checked_at), not that it happened to need a re-parse.
+      insert.run(`f${i}.ts`, `h${i}`, NOW, 1, 'typescript', 0, checkedAt);
+    });
+  }
+
+  it('is 1 when every file was checked within the last 24h', () => {
+    const db = initDb(':memory:');
+    try {
+      // A steady-state index sweep just ran: checked_at is monotonic evidence of
+      // "we looked at this file", independent of whether it had to be re-parsed.
+      seed(db, Array.from({ length: 10 }, () => NOW));
+      expect(getHealth(db, { now: NOW }).dimensions.freshness).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('is the share of files checked within the last 24h', () => {
+    const db = initDb(':memory:');
+    try {
+      seed(db, [NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW, NOW - 25 * HOUR]);
+      expect(getHealth(db, { now: NOW }).dimensions.freshness).toBeCloseTo(0.9, 10);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('is 1 for an empty store', () => {
+    const db = initDb(':memory:');
+    try {
+      expect(getHealth(db, { now: NOW }).dimensions.freshness).toBe(1);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('is 0 — not the old 0.5 neutral fallback — when nothing was checked recently', () => {
+    const db = initDb(':memory:');
+    try {
+      seed(db, Array.from({ length: 10 }, () => NOW - 48 * HOUR));
+      expect(getHealth(db, { now: NOW }).dimensions.freshness).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+});
+
 describe('health report honesty', () => {
   it('reports the true total while returning a bounded page', async () => {
     const { db, dir } = await buildFixture(5);
