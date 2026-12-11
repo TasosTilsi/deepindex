@@ -1,0 +1,410 @@
+// Code-intelligence analysis over the reference graph: impact/blast radius, affected
+// tests, dead exports, import cycles, hotspots, module architecture, co-change and
+// similar symbols. Every function is read-only and deterministic.
+
+import type Database from 'better-sqlite3';
+import type {
+  CallHit,
+  ImpactReport,
+  Page,
+  ReferenceKind,
+  ResolutionConfidence,
+  SymbolDef,
+  TestHit,
+} from '../types.js';
+import { resolveSymbolTarget } from './query.js';
+
+const DEFAULT_LIMIT = 20;
+const MAX_LIMIT = 200;
+
+function normalizeLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isFinite(limit) || limit < 0) {
+    return DEFAULT_LIMIT;
+  }
+  return Math.min(Math.floor(limit), MAX_LIMIT);
+}
+
+function normalizeOffset(offset: number | undefined): number {
+  if (offset === undefined || !Number.isFinite(offset) || offset < 0) {
+    return 0;
+  }
+  return Math.floor(offset);
+}
+
+function emptyPage<T>(): Page<T> {
+  return { total: 0, items: [], omitted: 0 };
+}
+
+/** Reference kinds that form caller/callee relationships. */
+const CALLER_REFERENCE_KINDS: readonly ReferenceKind[] = [
+  'call',
+  'new',
+  'jsx',
+  'extends',
+  'implements',
+];
+
+/** Symbol-edge kinds the transitive caller walk follows. */
+const CALL_EDGE_KINDS: readonly string[] = ['calls', 'extends', 'implements'];
+
+interface SymbolRow {
+  id: number;
+  name: string;
+  kind: string;
+  path: string;
+  startLine: number;
+  endLine: number;
+  exported: number;
+  docstring: string | null;
+}
+
+const SYMBOL_COLUMNS = `s.id AS id, s.name AS name, s.kind AS kind, f.path AS path,
+       s.start_line AS startLine, s.end_line AS endLine, s.exported AS exported,
+       s.docstring AS docstring`;
+
+function mapSymbol(row: SymbolRow): SymbolDef {
+  return {
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    path: row.path,
+    startLine: row.startLine,
+    endLine: row.endLine,
+    exported: row.exported === 1,
+    docstring: row.docstring ?? '',
+  };
+}
+
+function compareSymbolPathId(a: SymbolDef, b: SymbolDef): number {
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  return a.id - b.id;
+}
+
+function selectSymbolById(db: Database.Database, id: number): SymbolDef | null {
+  const row = db
+    .prepare(
+      `SELECT ${SYMBOL_COLUMNS}
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        WHERE s.id = ?`
+    )
+    .get(id) as SymbolRow | undefined;
+  return row ? mapSymbol(row) : null;
+}
+
+function basename(path: string): string {
+  const slash = path.lastIndexOf('/');
+  return slash === -1 ? path : path.slice(slash + 1);
+}
+
+function stripFinalExtension(name: string): string {
+  const dot = name.lastIndexOf('.');
+  return dot > 0 ? name.slice(0, dot) : name;
+}
+
+/** A file is a test by the conventions the index already recognises. */
+function isTestPath(path: string): boolean {
+  const lower = path.toLowerCase();
+  const parts = lower.split('/');
+  if (parts.some((part) => part === 'tests' || part === '__tests__')) return true;
+
+  const base = parts[parts.length - 1] ?? '';
+  if (base.includes('.test.') || base.includes('.spec.')) return true;
+  if (base.startsWith('test_')) return true;
+
+  const stem = stripFinalExtension(base);
+  return stem.endsWith('_test') || stem.endsWith('.test') || stem.endsWith('.spec');
+}
+
+/** The stem used for `helper.test.ts` ↔ `helper.ts` convention matching. */
+function conventionStem(path: string): string {
+  let stem = stripFinalExtension(basename(path));
+  if (stem.endsWith('.test') || stem.endsWith('.spec')) {
+    stem = stem.slice(0, stem.lastIndexOf('.'));
+  }
+  if (stem.startsWith('test_')) stem = stem.slice('test_'.length);
+  if (stem.endsWith('_test')) stem = stem.slice(0, -'_test'.length);
+  return stem;
+}
+
+function fileStem(path: string): string {
+  return stripFinalExtension(basename(path));
+}
+
+/**
+ * Module key shared by impact's cross-module classification and architecture's
+ * rollups: the first two directory segments, or `.` for a root file. `src/lib/x.ts`
+ * and `src/app/y.ts` are therefore different modules even though both sit under `src`.
+ */
+function moduleKey(path: string): string {
+  const dirs = path.split('/').slice(0, -1);
+  if (dirs.length === 0) return '.';
+  return dirs.slice(0, 2).join('/');
+}
+
+function callVia(kind: string): 'call' | 'extends' | 'implements' {
+  if (kind === 'extends') return 'extends';
+  if (kind === 'implements') return 'implements';
+  return 'call';
+}
+
+interface DirectCallerRow extends SymbolRow {
+  line: number;
+  refKind: string;
+  confidence: string;
+}
+
+function directCallers(db: Database.Database, symbol: SymbolDef): CallHit[] {
+  const placeholders = CALLER_REFERENCE_KINDS.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT r.start_line AS line, r.kind AS refKind, r.confidence AS confidence,
+              ${SYMBOL_COLUMNS}
+         FROM symbol_refs r
+         JOIN symbols s ON s.id = r.from_symbol_id
+         JOIN files f ON f.id = s.file_id
+        WHERE r.target_symbol_id = ?
+          AND r.from_symbol_id IS NOT NULL
+          AND r.kind IN (${placeholders})
+        ORDER BY f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC`
+    )
+    .all(symbol.id, ...CALLER_REFERENCE_KINDS) as DirectCallerRow[];
+
+  return rows.map((row) => ({
+    symbol: mapSymbol(row),
+    line: row.line,
+    confidence: row.confidence as ResolutionConfidence,
+    via: callVia(row.refKind),
+  }));
+}
+
+const DEFAULT_IMPACT_DEPTH = 3;
+const MAX_IMPACT_DEPTH = 10;
+
+function normalizeDepth(depth: number | undefined): number {
+  if (depth === undefined || !Number.isFinite(depth) || depth < 0) {
+    return DEFAULT_IMPACT_DEPTH;
+  }
+  return Math.min(Math.floor(depth), MAX_IMPACT_DEPTH);
+}
+
+/** Incoming breadth-first walk over call/extends/implements symbol edges. */
+function transitiveCallers(
+  db: Database.Database,
+  start: SymbolDef,
+  depth: number
+): { total: number; byDepth: { depth: number; symbols: SymbolDef[] }[] } {
+  const byDepth: { depth: number; symbols: SymbolDef[] }[] = [];
+  const seen = new Set<number>([start.id]);
+  const neighborStmt = db.prepare(
+    `SELECT DISTINCT from_symbol_id AS id
+       FROM edges
+      WHERE to_symbol_id = ?
+        AND kind IN (${CALL_EDGE_KINDS.map(() => '?').join(', ')})
+      ORDER BY from_symbol_id ASC`
+  );
+
+  let frontier: number[] = [start.id];
+  for (let level = 1; level <= depth; level++) {
+    const next = new Set<number>();
+    for (const id of frontier) {
+      const rows = neighborStmt.all(id, ...CALL_EDGE_KINDS) as { id: number }[];
+      for (const row of rows) {
+        if (!seen.has(row.id)) next.add(row.id);
+      }
+    }
+    if (next.size === 0) break;
+
+    const symbols: SymbolDef[] = [];
+    for (const id of next) {
+      const symbol = selectSymbolById(db, id);
+      if (symbol) symbols.push(symbol);
+      seen.add(id);
+    }
+    symbols.sort(compareSymbolPathId);
+    if (symbols.length > 0) byDepth.push({ depth: level, symbols });
+    frontier = [...next];
+  }
+
+  const total = byDepth.reduce((count, group) => count + group.symbols.length, 0);
+  return { total, byDepth };
+}
+
+function importerFiles(db: Database.Database, targetPath: string): string[] {
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT f.path AS path
+         FROM imports i
+         JOIN files f ON f.id = i.file_id
+         JOIN files target ON target.id = i.resolved_file_id
+        WHERE i.resolved = 1
+          AND i.resolved_file_id IS NOT NULL
+          AND target.path = ?
+        ORDER BY f.path ASC`
+    )
+    .all(targetPath) as { path: string }[];
+  return rows.map((row) => row.path);
+}
+
+export interface ImpactOptions {
+  /** Transitive caller depth. Defaults to 3, clamped to 10. */
+  depth?: number;
+  /** Include `affectedTests`. Defaults to true. */
+  includeTests?: boolean;
+}
+
+/**
+ * Blast-radius report for one symbol: direct and transitive callers, affected files
+ * and tests, and the fixed breaking-change classification. Ambiguous or unknown
+ * targets return `null`.
+ */
+export function impact(
+  db: Database.Database,
+  target: string | number,
+  opts: ImpactOptions = {}
+): ImpactReport | null {
+  const resolution = resolveSymbolTarget(db, target);
+  if (resolution.kind !== 'symbol') return null;
+  const symbol = resolution.symbol;
+
+  const callers = directCallers(db, symbol);
+  const transitive = transitiveCallers(db, symbol, normalizeDepth(opts.depth));
+
+  const affected = new Map<string, 'caller' | 'importer'>();
+  for (const caller of callers) affected.set(caller.symbol.path, 'caller');
+  for (const group of transitive.byDepth) {
+    for (const caller of group.symbols) affected.set(caller.path, 'caller');
+  }
+  for (const path of importerFiles(db, symbol.path)) {
+    if (!affected.has(path)) affected.set(path, 'importer');
+  }
+  const affectedFiles = [...affected.entries()]
+    .map(([path, reason]) => ({ path, reason }))
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  const symbolModule = moduleKey(symbol.path);
+  const callerSymbols: SymbolDef[] = [
+    ...callers.map((caller) => caller.symbol),
+    ...transitive.byDepth.flatMap((group) => group.symbols),
+  ];
+  const crossModule = callerSymbols.some(
+    (caller) => moduleKey(caller.path) !== symbolModule
+  );
+
+  const exportedSurface = symbol.exported;
+  const breakingChange = !exportedSurface
+    ? 'unlikely'
+    : crossModule
+      ? 'likely'
+      : 'possible';
+
+  const confidence: ResolutionConfidence = callers.some(
+    (caller) => caller.confidence === 'heuristic'
+  )
+    ? 'heuristic'
+    : 'exact';
+
+  const affectedTests =
+    opts.includeTests === false
+      ? []
+      : testsFor(db, symbol.id, { limit: MAX_LIMIT }).items;
+
+  return {
+    symbol,
+    directCallers: callers,
+    transitiveCallers: transitive,
+    affectedFiles,
+    affectedTests,
+    exportedSurface,
+    crossModule,
+    breakingChange,
+    confidence,
+  };
+}
+
+export interface TestsForOptions {
+  /** Maximum test files to return. Defaults to 20, clamped to 200. */
+  limit?: number;
+  /** Test files to skip. Defaults to 0. */
+  offset?: number;
+}
+
+/**
+ * Test files relevant to a symbol.
+ *
+ * A convention test (`*.test.*`, `*.spec.*`, `test_*`, `*_test.*`, `__tests__/`,
+ * `tests/`) is `reachable` when it has a resolved call occurrence of the symbol or
+ * reaches the symbol's file through at most three resolved imports. A test whose
+ * stem matches the symbol's file stem is listed as `convention` even without
+ * reachability. Unrelated test files are never listed.
+ */
+export function testsFor(
+  db: Database.Database,
+  target: string | number,
+  opts: TestsForOptions = {}
+): Page<TestHit> {
+  const resolution = resolveSymbolTarget(db, target);
+  if (resolution.kind !== 'symbol') return emptyPage();
+  const symbol = resolution.symbol;
+
+  const symbolFile = db
+    .prepare('SELECT id FROM files WHERE path = ?')
+    .get(symbol.path) as { id: number } | undefined;
+
+  const files = db
+    .prepare('SELECT id, path FROM files ORDER BY path ASC, id ASC')
+    .all() as { id: number; path: string }[];
+  const testFiles = files.filter((file) => isTestPath(file.path));
+  if (testFiles.length === 0 || symbolFile === undefined) return emptyPage();
+
+  const refFiles = new Set(
+    (
+      db
+        .prepare(
+          `SELECT DISTINCT file_id AS id
+             FROM symbol_refs
+            WHERE target_symbol_id = ?
+              AND kind IN (${CALLER_REFERENCE_KINDS.map(() => '?').join(', ')})`
+        )
+        .all(symbol.id, ...CALLER_REFERENCE_KINDS) as { id: number }[]
+    ).map((row) => row.id)
+  );
+
+  // Reverse import reachability from the symbol's file, up to three hops.
+  const reverseStmt = db.prepare(
+    `SELECT DISTINCT file_id AS id
+       FROM imports
+      WHERE resolved = 1
+        AND resolved_file_id IS NOT NULL
+        AND resolved_file_id = ?`
+  );
+  const importReachable = new Set<number>();
+  let frontier = new Set<number>([symbolFile.id]);
+  for (let hop = 0; hop < 3 && frontier.size > 0; hop++) {
+    const next = new Set<number>();
+    for (const id of frontier) {
+      for (const row of reverseStmt.all(id) as { id: number }[]) {
+        if (row.id === symbolFile.id || importReachable.has(row.id)) continue;
+        importReachable.add(row.id);
+        next.add(row.id);
+      }
+    }
+    frontier = next;
+  }
+
+  const symbolStem = fileStem(symbol.path);
+  const hits: TestHit[] = [];
+  for (const file of testFiles) {
+    if (refFiles.has(file.id) || importReachable.has(file.id)) {
+      hits.push({ path: file.path, reason: 'reachable' });
+    } else if (conventionStem(file.path) === symbolStem) {
+      hits.push({ path: file.path, reason: 'convention' });
+    }
+  }
+  hits.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+  const limit = normalizeLimit(opts.limit);
+  const offset = normalizeOffset(opts.offset);
+  const items = hits.slice(offset, offset + limit);
+  return { total: hits.length, items, omitted: hits.length - items.length };
+}
