@@ -13,11 +13,23 @@ import {
   getDecisions,
   getBugs,
   getPatterns,
+  findSymbol,
+  findUsages,
+  callGraph,
+  impactTool,
+  explainSymbol,
+  symbolHistoryTool,
   searchKnowledgeSchema,
   semanticSearchSchema,
   getEntitySchema,
   getBacklinksSchema,
   typeListSchema,
+  findSymbolSchema,
+  findUsagesSchema,
+  callGraphSchema,
+  impactSchema,
+  explainSymbolSchema,
+  symbolHistorySchema,
 } from './tools.js';
 
 export interface McpServeOptions {
@@ -26,7 +38,7 @@ export interface McpServeOptions {
 
 const DEFAULT_DB = '.deepindex.db';
 
-/** Create the MCP server with 7 read-only tools registered. */
+/** Create the MCP server with 13 read-only tools registered. */
 export function createMcpServer(db: Database.Database): McpServer {
   const server = new McpServer(
     // N-01: serverInfo must report the real package version (was a stale
@@ -41,6 +53,10 @@ export function createMcpServer(db: Database.Database): McpServer {
         'Use search_knowledge for keyword search, semantic_search for hybrid semantic ' +
         '(RRF-fused vector + lexical + file) search, get_decisions/get_bugs/get_patterns to browse by category, ' +
         'get_entity to fetch details by UUID or name, and get_backlinks to explore relationships. ' +
+        'For code intelligence, use find_symbol to locate declarations, find_usages for resolved ' +
+        'references, call_graph for direct callers/callees, impact for blast radius, explain_symbol ' +
+        'for a budgeted composite answer, and symbol_history for symbol or file commit timelines. ' +
+        'These code-intelligence tools are read-only too, and each may sync index metadata on read. ' +
         'All responses are JSON.',
     }
   );
@@ -97,6 +113,81 @@ export function createMcpServer(db: Database.Database): McpServer {
     'get_patterns',
     { title: 'Get patterns', description: 'List pattern entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
     (args) => ({ content: [{ type: 'text', text: JSON.stringify(getPatterns(db, args)) }] })
+  );
+
+  // v0.4.0 symbol intelligence: six additive read-only tools. Every handler
+  // syncs index metadata first (DI-06) and bounds its response.
+  server.registerTool(
+    'find_symbol',
+    {
+      title: 'Find symbol',
+      description:
+        'Find symbol declarations by name or substring, ranked and bounded. ' +
+        'Read-only; may sync index metadata first.',
+      inputSchema: findSymbolSchema,
+    },
+    (args) => ({ content: [{ type: 'text', text: JSON.stringify(findSymbol(db, args)) }] })
+  );
+
+  server.registerTool(
+    'find_usages',
+    {
+      title: 'Find usages',
+      description:
+        'Resolved occurrences of one symbol, with paging, kind filtering and an optional ' +
+        'unresolved-usage view. Ambiguous or unknown targets return an explicit error. ' +
+        'Read-only; may sync index metadata first.',
+      inputSchema: findUsagesSchema,
+    },
+    (args) => ({ content: [{ type: 'text', text: JSON.stringify(findUsages(db, args)) }] })
+  );
+
+  server.registerTool(
+    'call_graph',
+    {
+      title: 'Call graph',
+      description:
+        'Direct callers and/or callees of one symbol. Ambiguous or unknown targets return ' +
+        'an explicit error. Read-only; may sync index metadata first.',
+      inputSchema: callGraphSchema,
+    },
+    (args) => ({ content: [{ type: 'text', text: JSON.stringify(callGraph(db, args)) }] })
+  );
+
+  server.registerTool(
+    'impact',
+    {
+      title: 'Impact analysis',
+      description:
+        'Blast radius for one symbol: direct/transitive callers, affected files and tests, ' +
+        'and breaking-change classification. Read-only; may sync index metadata first.',
+      inputSchema: impactSchema,
+    },
+    (args) => ({ content: [{ type: 'text', text: JSON.stringify(impactTool(db, args)) }] })
+  );
+
+  server.registerTool(
+    'explain_symbol',
+    {
+      title: 'Explain symbol',
+      description:
+        'Composite explanation of one symbol: definitions, usages, call graph, impact, ' +
+        'history and risk, fitted to a token budget. Read-only; may sync index metadata first.',
+      inputSchema: explainSymbolSchema,
+    },
+    (args) => ({ content: [{ type: 'text', text: JSON.stringify(explainSymbol(db, args)) }] })
+  );
+
+  server.registerTool(
+    'symbol_history',
+    {
+      title: 'Symbol history',
+      description:
+        'Commit timeline for a symbol, or commit history for a file path. Requires exactly ' +
+        'one of symbol/path. Read-only; may sync index metadata first.',
+      inputSchema: symbolHistorySchema,
+    },
+    (args) => ({ content: [{ type: 'text', text: JSON.stringify(symbolHistoryTool(db, args)) }] })
   );
 
   return server;

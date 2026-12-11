@@ -52,14 +52,42 @@ describe('mcp', () => {
     rmSync(FIXTURE, { recursive: true, force: true });
   });
 
-  it('createMcpServer registers 7 read-only tools (MCP-02 + SRSR-02 semantic_search)', () => {
+  it('createMcpServer registers 13 read-only tools (7 existing + 6 symbol intelligence)', () => {
     const server = createMcpServer(db);
-    const tools = (server as unknown as { _registeredTools: Record<string, unknown> })._registeredTools;
+    const tools = (server as unknown as {
+      _registeredTools: Record<string, { description?: string }>;
+    })._registeredTools;
     const names = Object.keys(tools);
     expect(names).toEqual(
-      expect.arrayContaining(['search_knowledge', 'semantic_search', 'get_entity', 'get_backlinks', 'get_decisions', 'get_bugs', 'get_patterns'])
+      expect.arrayContaining([
+        'search_knowledge',
+        'semantic_search',
+        'get_entity',
+        'get_backlinks',
+        'get_decisions',
+        'get_bugs',
+        'get_patterns',
+        'find_symbol',
+        'find_usages',
+        'call_graph',
+        'impact',
+        'explain_symbol',
+        'symbol_history',
+      ])
     );
-    expect(names.length).toBe(7);
+    expect(names.length).toBe(13);
+    // Every new tool advertises read-only behavior and the sync-on-read caveat.
+    for (const name of [
+      'find_symbol',
+      'find_usages',
+      'call_graph',
+      'impact',
+      'explain_symbol',
+      'symbol_history',
+    ]) {
+      expect(tools[name]?.description).toMatch(/read-only/i);
+      expect(tools[name]?.description).toMatch(/sync/i);
+    }
   });
 
   it('semantic_search is registered (SRSR-02) and semanticSearch degrades to lexical-shaped hits', async () => {
@@ -164,6 +192,17 @@ describe('mcp', () => {
     expect(instructions).toMatch(/read-only/i);
     expect(instructions).toMatch(/sync/i);
     expect(instructions).toMatch(/index metadata/i);
+    // v0.4.0 symbol intelligence guidance is discoverable from the handshake.
+    for (const name of [
+      'find_symbol',
+      'find_usages',
+      'call_graph',
+      'impact',
+      'explain_symbol',
+      'symbol_history',
+    ]) {
+      expect(instructions).toContain(name);
+    }
     await client.close();
     await server.close();
   });
