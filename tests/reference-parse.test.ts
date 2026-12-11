@@ -352,4 +352,104 @@ describe('reference extraction', () => {
     const { references } = await parseFile('a.ts', 'helper();\n', '.ts');
     expect(references).toEqual([expect.objectContaining({ name: 'helper', kind: 'call' })]);
   });
+
+  it('emits no call for a subscript callee (TS)', async () => {
+    const { references } = await parseFile('a.ts', 'obj[key]();\n', '.ts');
+    expect(references.some((r) => r.kind === 'call')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'obj', kind: 'reference' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'key', kind: 'reference' }));
+  });
+
+  it('emits no call for a subscript callee (Python)', async () => {
+    const { references } = await parseFile('a.py', 'handlers[name]()\n', '.py');
+    expect(references.some((r) => r.kind === 'call')).toBe(false);
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'handlers', kind: 'reference' })
+    );
+    expect(references).toContainEqual(expect.objectContaining({ name: 'name', kind: 'reference' }));
+  });
+
+  it('emits no call for an index callee (Go)', async () => {
+    const { references } = await parseFile('a.go', 'package main\nfunc f() { fns[i]() }\n', '.go');
+    expect(references.some((r) => r.kind === 'call')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'fns', kind: 'reference' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'i', kind: 'reference' }));
+  });
+
+  it('excludes Python parameter declarations', async () => {
+    const src = `def f(handlers, name, x=1, y: int = 2):\n    pass\n`;
+    const { references } = await parseFile('a.py', src, '.py');
+    for (const name of ['handlers', 'name', 'x', 'y']) {
+      expect(references.some((r) => r.name === name), `${name} must not be a reference`).toBe(false);
+    }
+  });
+
+  it('excludes JS/TS destructuring bindings', async () => {
+    const src = `const { a: b } = obj;\nconst [first, second] = arr;\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    for (const name of ['a', 'b', 'first', 'second']) {
+      expect(references.some((r) => r.name === name), `${name} must not be a reference`).toBe(false);
+    }
+    expect(references).toContainEqual(expect.objectContaining({ name: 'obj' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'arr' }));
+  });
+
+  it('excludes interface, abstract method, and enum member declarations', async () => {
+    const src = `interface I { foo(): void; }\nabstract class A { abstract m(): void; }\nenum E { A, B }\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    for (const name of ['foo', 'm', 'A', 'B']) {
+      expect(references.some((r) => r.name === name), `${name} must not be a reference`).toBe(false);
+    }
+  });
+
+  it('excludes a type-parameter declaration but keeps its uses', async () => {
+    const src = `function f<T>(x: T) { return x as T; }\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references.some((r) => r.name === 'T' && r.startCol === 11)).toBe(false);
+    expect(references.some((r) => r.name === 'T' && r.startCol !== 11)).toBe(true);
+    expect(references.some((r) => r.name === 'x' && r.startCol === 14)).toBe(false);
+  });
+
+  it('resolves receiverType from a preceding TS local annotation', async () => {
+    const src = `function f() { const x: Service = new Service(); x.run(); }\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'run', receiver: 'x', receiverType: 'Service' })
+    );
+  });
+
+  it('resolves receiverType from a preceding Python annotated local', async () => {
+    const src = `def f():\n    s: Service = get()\n    s.run()\n`;
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'run', receiver: 's', receiverType: 'Service' })
+    );
+  });
+
+  it('resolves receiverType from a preceding Java local', async () => {
+    const src = `class A { void f() { Service x = new Service(); x.run(); } }\n`;
+    const { references } = await parseFile('a.java', src, '.java');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'run', receiver: 'x', receiverType: 'Service' })
+    );
+  });
+
+  it('resolves receiverType from a preceding Go var local', async () => {
+    const src = `package main\nfunc f() {\n\tvar x Service\n\tx.Run()\n}\n`;
+    const { references } = await parseFile('a.go', src, '.go');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Run', receiver: 'x', receiverType: 'Service' })
+    );
+  });
+
+  it('classifies only direct heritage names as extends/implements', async () => {
+    const src = `class A extends Base<T> implements I<J> {}\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(expect.objectContaining({ name: 'Base', kind: 'extends' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'I', kind: 'implements' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'T', kind: 'type' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'J', kind: 'type' }));
+    expect(references.some((r) => r.name === 'T' && r.kind === 'extends')).toBe(false);
+    expect(references.some((r) => r.name === 'J' && r.kind === 'implements')).toBe(false);
+  });
 });

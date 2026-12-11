@@ -725,6 +725,20 @@ const CONSTRUCTION_NODES: ReadonlySet<string> = new Set([
   'explicit_constructor_invocation',
 ]);
 
+/**
+ * Callee forms with no statically nameable function: `obj[key]()`, `handlers[name]()`,
+ * `fns[i]()`. Emitting the index identifier as a call would create a false call edge, so
+ * the whole callee is treated as a reference expression.
+ */
+const NON_NAMEABLE_CALLEE_NODES: ReadonlySet<string> = new Set([
+  'subscript_expression',
+  'subscript',
+  'index_expression',
+  'array_access',
+  'element_access',
+  'element_access_expression',
+]);
+
 /** Tag ancestors whose `name` field is the JSX element name. */
 const JSX_ELEMENT_NODES: ReadonlySet<string> = new Set([
   'jsx_self_closing_element',
@@ -896,17 +910,31 @@ function classifyReference(
   for (const ancestor of ancestors) {
     if (CONSTRUCTION_NODES.has(ancestor.type) && isInCallee(node, ancestor, CONSTRUCTED_FIELDS)) {
       const constructed = calleeNode(ancestor, CONSTRUCTED_FIELDS);
+      if (constructed && NON_NAMEABLE_CALLEE_NODES.has(constructed.type)) {
+        return { kind: 'reference' };
+      }
       const finalName = constructed ? finalReferenceNode(constructed, referenceTypes) : null;
       return finalName && sameNode(finalName, node) ? { kind: 'new' } : { kind: 'reference' };
     }
     if (callTypes.has(ancestor.type) && isInCallee(node, ancestor, CALLEE_FIELDS)) {
       const callee = calleeNode(ancestor, CALLEE_FIELDS);
-      const finalName = callee ? finalReferenceNode(callee, referenceTypes) : null;
+      if (!callee || NON_NAMEABLE_CALLEE_NODES.has(callee.type)) {
+        // The callee cannot be statically named; its identifiers are receiver/index
+        // references, never a call occurrence.
+        return { kind: 'reference' };
+      }
+      const finalName = finalReferenceNode(callee, referenceTypes);
       if (finalName && sameNode(finalName, node)) {
         return { kind: 'call', receiver: extractReceiver(node, ancestor) };
       }
       return { kind: 'reference' };
     }
+  }
+
+  // Generic arguments are type occurrences, even inside a heritage clause:
+  // `extends Base<T>` gives `Base: extends` but `T: type`, not `T: extends`.
+  if (ancestors.some((a) => a.type === 'type_arguments' || a.type === 'type_parameter')) {
+    return { kind: 'type' };
   }
 
   for (const ancestor of ancestors) {
@@ -954,29 +982,88 @@ function typeFromParameters(params: SyntaxNode, receiver: string): string | unde
   return undefined;
 }
 
-/** Local declarations before `beforeIndex` in a statement block. */
-function typeFromLocals(body: SyntaxNode, beforeIndex: number, receiver: string): string | undefined {
-  for (const statement of body.namedChildren) {
-    if (statement.startIndex >= beforeIndex) break;
-    const declarationType = statement.childForFieldName('type');
-    const declarators: SyntaxNode[] = [];
-    if (statement.type === 'lexical_declaration' || statement.type === 'variable_declaration') {
-      declarators.push(...statement.descendantsOfType('variable_declarator'));
-    } else if (statement.type === 'local_variable_declaration') {
-      declarators.push(...statement.descendantsOfType('variable_declarator'));
-    }
-    for (const declarator of declarators) {
-      const nameNode = declarator.childForFieldName('name');
-      if (nameNode?.text !== receiver) continue;
+/** Direct statements of a body (Go wraps them in a `statement_list`). */
+function bodyStatements(body: SyntaxNode): SyntaxNode[] {
+  const list = body.namedChildren.find((c) => c.type === 'statement_list');
+  return list ? list.namedChildren : body.namedChildren;
+}
+
+interface LocalBinding {
+  name: SyntaxNode | null;
+  typeText?: string;
+}
+
+/** Binding declarations introduced directly by one statement, with their annotation text. */
+function localDeclarations(statement: SyntaxNode): LocalBinding[] {
+  const out: LocalBinding[] = [];
+  const addDeclarators = (container: SyntaxNode, declarationType?: SyntaxNode | null): void => {
+    for (const declarator of container.descendantsOfType('variable_declarator')) {
       const typeNode =
         declarator.childForFieldName('type') ??
         declarator.descendantsOfType('type_annotation')[0] ??
-        declarationType;
-      const normalized = typeNode ? normalizeTypeName(typeNode.text) : undefined;
-      if (normalized) return normalized;
+        declarationType ??
+        undefined;
+      out.push({
+        name: declarator.childForFieldName('name'),
+        typeText: typeNode?.text,
+      });
+    }
+  };
+
+  switch (statement.type) {
+    case 'lexical_declaration':
+    case 'variable_declaration':
+      addDeclarators(statement);
+      break;
+    case 'local_variable_declaration':
+      addDeclarators(statement, statement.childForFieldName('type'));
+      break;
+    case 'var_declaration':
+      // Go: `var x Service`.
+      for (const spec of statement.descendantsOfType('var_spec')) {
+        out.push({
+          name: spec.childForFieldName('name'),
+          typeText: spec.childForFieldName('type')?.text,
+        });
+      }
+      break;
+    case 'expression_statement': {
+      // Python annotates through `s: Service = get()` -> expression_statement > assignment.
+      const inner = statement.namedChildren[0];
+      if (inner?.type === 'assignment') {
+        out.push({
+          name: inner.childForFieldName('left'),
+          typeText: inner.childForFieldName('type')?.text,
+        });
+      }
+      break;
+    }
+    case 'assignment':
+      out.push({
+        name: statement.childForFieldName('left'),
+        typeText: statement.childForFieldName('type')?.text,
+      });
+      break;
+    default:
+      break;
+  }
+  return out;
+}
+
+/** Local declarations strictly before `beforeIndex`, nearest first. */
+function typeFromLocals(body: SyntaxNode, beforeIndex: number, receiver: string): string | undefined {
+  let best: { startIndex: number; type: string } | undefined;
+  for (const statement of bodyStatements(body)) {
+    if (statement.startIndex >= beforeIndex || statement.endIndex > beforeIndex) continue;
+    for (const declaration of localDeclarations(statement)) {
+      if (declaration.name?.text !== receiver || !declaration.typeText) continue;
+      const normalized = normalizeTypeName(declaration.typeText);
+      if (normalized && (!best || statement.startIndex > best.startIndex)) {
+        best = { startIndex: statement.startIndex, type: normalized };
+      }
     }
   }
-  return undefined;
+  return best?.type;
 }
 
 /**
@@ -1009,21 +1096,49 @@ function findReceiverType(node: SyntaxNode, receiver: string): string | undefine
         (c) => c.type === 'statement_block' || c.type === 'block' || c.type === 'function_body'
       );
     if (body && isAncestorOrSelf(body, child)) {
-      const type = typeFromLocals(body, child.startIndex, receiver);
+      // Use the occurrence's own position: `child` has already advanced to `body` and
+      // would make the local-declaration window empty.
+      const type = typeFromLocals(body, node.startIndex, receiver);
       if (type) return type;
     }
   }
   return undefined;
 }
 
-/** Parameter binding names (and local declarators) are declarations, not usages. */
+/** Destructuring patterns: every identifier inside is a binding or a key, not a usage. */
+const BINDING_PATTERN_NODES: ReadonlySet<string> = new Set([
+  'object_pattern',
+  'array_pattern',
+  'pair_pattern',
+  'rest_pattern',
+  'assignment_pattern',
+  'list_splat_pattern',
+  'dictionary_splat_pattern',
+]);
+
+/** Parameter binding names, declarations, and destructuring patterns are not usages. */
 function isBindingName(node: SyntaxNode): boolean {
   const parent = node.parent;
   if (!parent) return false;
-  if (parent.type === 'variable_declarator') {
-    return sameNode(parent.childForFieldName('name'), node);
+
+  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+    if (BINDING_PATTERN_NODES.has(cur.type)) return true;
   }
-  if (parent.type === 'formal_parameter' || parent.type === 'parameter_declaration') {
+
+  // Type-parameter declarations: `function f<T>()`. Uses of `T` elsewhere stay references.
+  if (parent.type === 'type_parameter') {
+    return node.type === 'type_identifier' || sameNode(parent.childForFieldName('name'), node);
+  }
+
+  // Parameter bindings (Python plain `parameter`, annotated/default forms; Java/Go forms).
+  if (parent.type === 'parameters' && node.type === 'identifier') return true;
+  if (
+    parent.type === 'formal_parameter' ||
+    parent.type === 'parameter_declaration' ||
+    parent.type === 'parameter' ||
+    parent.type === 'default_parameter' ||
+    parent.type === 'typed_default_parameter'
+  ) {
     return sameNode(parent.childForFieldName('name'), node);
   }
   if (parent.type === 'typed_parameter') {
@@ -1034,19 +1149,45 @@ function isBindingName(node: SyntaxNode): boolean {
   if (parent.type === 'required_parameter' || parent.type === 'optional_parameter') {
     return node.type === 'identifier' && parent.namedChildren.some((c) => sameNode(c, node));
   }
-  // Object-literal keys and class/interface member names are declarations, not usages.
-  // Object-literal methods are deliberately not symbols (no phantom method), so the
-  // position-based symbol check cannot catch their names.
+
+  // Local/global declarations. Patterns are handled above.
+  if (parent.type === 'variable_declarator' || parent.type === 'var_spec') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  // Python annotated assignment (`s: Service = ...`) is a declaration.
+  if (parent.type === 'assignment') {
+    return (
+      sameNode(parent.childForFieldName('left'), node) &&
+      parent.childForFieldName('type') !== null
+    );
+  }
+  // Go `x := ...` binds the left-hand identifiers.
+  if (parent.type === 'expression_list' && parent.parent?.type === 'short_var_declaration') {
+    return sameNode(parent.parent.childForFieldName('left'), parent);
+  }
+
+  // Member/property declarations: object keys, interface/class members, enum members, JSX
+  // attribute names. Object-literal methods are deliberately not symbols (no phantom
+  // method), so the position-based symbol check cannot catch their names.
   if (parent.type === 'pair') return sameNode(parent.childForFieldName('key'), node);
-  if (parent.type === 'property_signature') return sameNode(parent.childForFieldName('name'), node);
+  if (
+    parent.type === 'property_signature' ||
+    parent.type === 'method_signature' ||
+    parent.type === 'abstract_method_signature' ||
+    parent.type === 'enum_assignment'
+  ) {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
   if (parent.type === 'jsx_attribute') return node.type === 'property_identifier';
   if (
     parent.type === 'public_field_definition' ||
     parent.type === 'field_definition' ||
-    parent.type === 'method_definition'
+    parent.type === 'method_definition' ||
+    parent.type === 'enum_body'
   ) {
     return node.type === 'property_identifier';
   }
+  if (parent.type === 'enum_constant') return sameNode(parent.childForFieldName('name'), node);
   return false;
 }
 
