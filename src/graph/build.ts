@@ -15,6 +15,7 @@ import {
 import { rustMissesInCrate } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
 import { REPARSE_REQUIRED_KEY } from './db.js';
+import { deleteRefsForFile, insertReferences, writeFingerprints } from './reference-graph.js';
 import { extractSql } from '../parser/sql-extractor.js';
 import { EXT_TO_LANG, langForExt } from '../parser/languages.js';
 
@@ -154,22 +155,33 @@ export async function buildGraph(
   const goModule = goModulePath(absRoot);
 
   // Second pass: parse + extract symbols/imports. All file rows exist now.
+  // Names already in the store, plus names discovered as this batch parses, keep plain
+  // type/reference occurrences. Calls, constructions and heritage are kept regardless
+  // (see `NON_FILTERABLE_KINDS` in parse.ts), so incremental builds retain callers of
+  // symbols in files this run did not re-parse.
+  const nameFilter = new Set<string>(
+    (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
+  );
   for (const { relPath, fileId, content, absPath, ext } of needsParse) {
+    // Occurrences with a NULL enclosing symbol do not cascade when symbols are deleted.
+    deleteRefsForFile(db, fileId);
     deleteSymbolsForFile.run(fileId);
     deleteImportsForFile.run(fileId);
     // CASCADE only fires when the file row is removed, not on re-parse, so
     // stale sql_queries/query_tables rows would accumulate across rebuilds.
     deleteQueriesForFile.run(fileId);
 
-    const { symbols, imports } = await parseFile(absPath, content, ext);
-    // Capture inserted symbol ids so @req annotations can link to them.
-    const insertedSymbols: { id: number; startLine: number }[] = [];
+    const { symbols, imports, references } = await parseFile(absPath, content, ext, { nameFilter });
+    // Capture inserted symbol ids so @req annotations, reference attribution and
+    // fingerprints can link back to them.
+    const insertedSymbols: { id: number; startLine: number; endLine: number }[] = [];
     for (const s of symbols) {
       const info = insertSymbol.run(
         fileId, s.name, s.kind, s.startLine, s.endLine, s.exported ? 1 : 0, s.complexity, s.docstring ?? '',
       );
-      insertedSymbols.push({ id: Number(info.lastInsertRowid), startLine: s.startLine });
+      insertedSymbols.push({ id: Number(info.lastInsertRowid), startLine: s.startLine, endLine: s.endLine });
       symbolCount++;
+      nameFilter.add(s.name);
     }
 
     // Link `@req REQ-XX` annotations to the nearest following symbol
@@ -230,6 +242,10 @@ export async function buildGraph(
       insertImport.run(fileId, imp.source, null, 0, 0);
       brokenImportCount++;
     }
+
+    // Persist occurrences unresolved; a later pass resolves targets and call edges.
+    insertReferences(db, fileId, references, insertedSymbols);
+    writeFingerprints(db, fileId, content, insertedSymbols);
 
     // SQL extraction: only run on code files (which may embed SQL strings) and
     // .sql files. Skip markdown/data/config files — their prose often contains
