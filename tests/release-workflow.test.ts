@@ -67,3 +67,28 @@ describe('release workflow', () => {
     expect(strip).toBeDefined();
   });
 });
+
+/**
+ * Supply-chain pinning (issue #23.3). A mutable tag (`@v4`) lets the action's
+ * owner move what the workflow runs without a commit here; the workflow files
+ * are not covered by any other test, so a new `uses:` could slip back to a tag.
+ */
+describe('workflow action pinning', () => {
+  const FILES = [
+    resolve(process.cwd(), '.github/workflows/ci.yml'),
+    resolve(process.cwd(), '.github/workflows/release.yml'),
+  ];
+
+  it('pins every referenced action to a full 40-character commit SHA', () => {
+    for (const file of FILES) {
+      const text = readFileSync(file, 'utf8');
+      const refs = [...text.matchAll(/^\s*(?:-\s*)?uses:\s*(\S+)/gm)].map((m) => m[1]!);
+      expect(refs.length, `${file} should reference at least one action`).toBeGreaterThan(0);
+      for (const ref of refs) {
+        expect(ref, `${file}: ${ref} must be a full commit SHA`).toMatch(
+          /^[^@\s]+@[0-9a-f]{40}$/
+        );
+      }
+    }
+  });
+});
