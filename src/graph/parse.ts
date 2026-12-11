@@ -806,10 +806,11 @@ function fieldChild(node: SyntaxNode, fields: readonly string[]): SyntaxNode | n
 }
 
 /** Whether `node` sits inside the callee/constructed-type portion of a call-like node. */
-function isInCallee(node: SyntaxNode, call: SyntaxNode, fields: readonly string[]): boolean {
+function calleeNode(call: SyntaxNode, fields: readonly string[]): SyntaxNode | null {
   const callee = fieldChild(call, fields);
-  if (callee) return isAncestorOrSelf(callee, node);
-  // Grammar without a useful field: everything except the argument list is the callee.
+  if (callee) return callee;
+  // Grammar without a useful field: the first non-argument child is the callee
+  // (`new Service(...)` -> the constructed type node).
   for (const child of call.namedChildren) {
     if (
       child.type === 'arguments' ||
@@ -818,14 +819,38 @@ function isInCallee(node: SyntaxNode, call: SyntaxNode, fields: readonly string[
     ) {
       continue;
     }
-    if (isAncestorOrSelf(child, node)) return true;
+    return child;
   }
-  return false;
+  return null;
+}
+
+function isInCallee(node: SyntaxNode, call: SyntaxNode, fields: readonly string[]): boolean {
+  const callee = calleeNode(call, fields);
+  return callee ? isAncestorOrSelf(callee, node) : false;
+}
+
+/**
+ * The final identifier of a callee/path expression, in document order. `obj.run` -> `run`;
+ * `A\B\foo` -> `foo`; `helper` -> `helper`. Only this node is the call/new/jsx occurrence:
+ * earlier path identifiers are receiver/namespace references and must not create call
+ * edges (no-false-certainty).
+ */
+function finalReferenceNode(
+  root: SyntaxNode,
+  referenceTypes: ReadonlySet<string>
+): SyntaxNode | null {
+  let last: SyntaxNode | null = null;
+  const walk = (node: SyntaxNode): void => {
+    if (referenceTypes.has(node.type)) last = node;
+    for (const child of node.namedChildren) walk(child);
+  };
+  walk(root);
+  return last;
 }
 
 /** Text before the final separator of a member/path callee (`obj` in `obj?.run()`). */
 function extractReceiver(node: SyntaxNode, call: SyntaxNode): string | undefined {
-  const callee = fieldChild(call, CALLEE_FIELDS);
+  const callee = calleeNode(call, CALLEE_FIELDS);
   if (callee && !sameNode(callee, node) && callee.text.endsWith(node.text)) {
     const prefix = callee.text.slice(0, callee.text.length - node.text.length);
     const receiver = prefix.replace(/(?:\\|::|\?\.|->|\.)+\s*$/, '').trim();
@@ -844,26 +869,43 @@ function extractReceiver(node: SyntaxNode, call: SyntaxNode): string | undefined
   return undefined;
 }
 
-function classifyReference(node: SyntaxNode, callTypes: ReadonlySet<string>): ClassifiedReference {
+function classifyReference(
+  node: SyntaxNode,
+  callTypes: ReadonlySet<string>,
+  referenceTypes: ReadonlySet<string>
+): ClassifiedReference {
   const ancestors: SyntaxNode[] = [];
   for (let cur = node.parent; cur; cur = cur.parent) ancestors.push(cur);
 
-  // A JSX element name: `<Service />`. Only the tag's `name` field is the element name —
-  // expressions inside attributes and children are ordinary references.
+  // A JSX element name: `<Service />`. Only the tag's final name identifier is the element
+  // name — expressions inside attributes/children and earlier path segments are ordinary
+  // references.
   for (const ancestor of ancestors) {
     if (!JSX_ELEMENT_NODES.has(ancestor.type)) continue;
     const name = ancestor.childForFieldName('name');
-    if (name && isAncestorOrSelf(name, node)) return { kind: 'jsx' };
+    if (name && isAncestorOrSelf(name, node)) {
+      const finalName = finalReferenceNode(name, referenceTypes);
+      return finalName && sameNode(finalName, node) ? { kind: 'jsx' } : { kind: 'reference' };
+    }
   }
 
   // Nearest call/construction first. Arguments are not callees, so a name passed to
-  // `helper(other)` keeps climbing (and ends up a plain reference).
+  // `helper(other)` keeps climbing (and ends up a plain reference). Within a callee path,
+  // only the FINAL identifier is the call/new: `s` in `s.run()` and `foo` in `foo::bar()`
+  // are receiver/namespace references, not calls (no-false-certainty).
   for (const ancestor of ancestors) {
     if (CONSTRUCTION_NODES.has(ancestor.type) && isInCallee(node, ancestor, CONSTRUCTED_FIELDS)) {
-      return { kind: 'new' };
+      const constructed = calleeNode(ancestor, CONSTRUCTED_FIELDS);
+      const finalName = constructed ? finalReferenceNode(constructed, referenceTypes) : null;
+      return finalName && sameNode(finalName, node) ? { kind: 'new' } : { kind: 'reference' };
     }
     if (callTypes.has(ancestor.type) && isInCallee(node, ancestor, CALLEE_FIELDS)) {
-      return { kind: 'call', receiver: extractReceiver(node, ancestor) };
+      const callee = calleeNode(ancestor, CALLEE_FIELDS);
+      const finalName = callee ? finalReferenceNode(callee, referenceTypes) : null;
+      if (finalName && sameNode(finalName, node)) {
+        return { kind: 'call', receiver: extractReceiver(node, ancestor) };
+      }
+      return { kind: 'reference' };
     }
   }
 
@@ -1040,7 +1082,7 @@ function collectReferences(
     if (referenceTypes.has(node.type)) {
       const position = `${node.startPosition.row + 1}:${node.startPosition.column}`;
       if (!declarationNames.has(position) && !isBindingName(node)) {
-        const classified = classifyReference(node, callTypes);
+        const classified = classifyReference(node, callTypes, referenceTypes);
         const keepRegardless = NON_FILTERABLE_KINDS.has(classified.kind);
         const filtered =
           opts.nameFilter !== undefined &&

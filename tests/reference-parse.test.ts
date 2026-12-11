@@ -188,7 +188,7 @@ describe('reference extraction', () => {
     );
   });
 
-  it('resolves receiverType from a parameter annotation', async () => {
+  it('resolves receiverType from a parameter annotation and keeps the receiver a reference', async () => {
     const src = `function f(s: Service) { s.run(); }\n`;
     const { references } = await parseFile('a.ts', src, '.ts');
     expect(references).toContainEqual(
@@ -199,6 +199,11 @@ describe('reference extraction', () => {
         receiverType: 'Service',
       })
     );
+    // Only the final identifier of the callee is the call; `s` is a receiver reference.
+    const receiverRefs = references.filter((r) => r.name === 's');
+    expect(receiverRefs).toHaveLength(1);
+    expect(receiverRefs[0]!.kind).toBe('reference');
+    expect(references.filter((r) => r.name === 's' && r.kind === 'call')).toHaveLength(0);
   });
 
   it('extracts a Python call', async () => {
@@ -288,6 +293,11 @@ describe('reference extraction', () => {
     expect(references).toContainEqual(
       expect.objectContaining({ name: 'bar', kind: 'call', startLine: 2 })
     );
+    // The namespace segment is a reference, never a call edge.
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'foo', kind: 'reference', startLine: 2 })
+    );
+    expect(references.filter((r) => r.name === 'foo' && r.kind === 'call')).toHaveLength(0);
   });
 
   it('classifies a JSX element name as jsx', async () => {
@@ -325,8 +335,21 @@ describe('reference extraction', () => {
   it('documents PHP per-segment name references', async () => {
     const src = `<?php\nA\\B\\foo();\n`;
     const { references } = await parseFile('a.php', src, '.php');
-    const names = references.filter((r) => r.kind === 'call').map((r) => r.name);
-    expect(names).toEqual(expect.arrayContaining(['A', 'B', 'foo']));
-    expect(names).not.toContain('A\\B\\foo');
+    // The grammar keeps each path segment as its own `name`; only the final one is a call.
+    for (const segment of ['A', 'B'] as const) {
+      expect(references).toContainEqual(
+        expect.objectContaining({ name: segment, kind: 'reference', startLine: 2 })
+      );
+      expect(references.filter((r) => r.name === segment && r.kind === 'call')).toHaveLength(0);
+    }
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'foo', kind: 'call', startLine: 2 })
+    );
+    expect(references.some((r) => r.name === 'A\\B\\foo')).toBe(false);
+  });
+
+  it('keeps a simple call as call (final identifier rule)', async () => {
+    const { references } = await parseFile('a.ts', 'helper();\n', '.ts');
+    expect(references).toEqual([expect.objectContaining({ name: 'helper', kind: 'call' })]);
   });
 });
