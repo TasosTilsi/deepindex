@@ -1,4 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
 
 describe('schema v8', () => {
@@ -31,6 +34,47 @@ describe('schema v8', () => {
     insert.run(Number(from.lastInsertRowid), Number(to.lastInsertRowid));
     insert.run(Number(from.lastInsertRowid), Number(to.lastInsertRowid));
     expect((db.prepare('SELECT COUNT(*) c FROM edges').get() as { c: number }).c).toBe(1);
+  });
+  it('migrates a v7 store with duplicate edges and recreates the v8 schema', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-ref-schema-'));
+    const dbPath = join(dir, 'test.db');
+    try {
+      // Build a store, then age it to v7: no v8 tables/index, but keep files/symbols/edges.
+      const oldDb = initDb(dbPath);
+      oldDb.exec('DROP INDEX idx_edges_unique');
+      oldDb.exec('DROP TABLE symbol_refs');
+      oldDb.exec('DROP TABLE symbol_fingerprints');
+      oldDb.prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts','h',1,1)").run();
+      const fileId = (oldDb.prepare('SELECT id FROM files').get() as { id: number }).id;
+      const from = oldDb
+        .prepare("INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'from', 'function', 1, 2, 1)")
+        .run(fileId);
+      const to = oldDb
+        .prepare("INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'to', 'function', 3, 4, 1)")
+        .run(fileId);
+      // Pre-v8 writers did not dedupe: the same triple can appear twice.
+      const insertEdge = oldDb.prepare(
+        "INSERT INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, 'imports')"
+      );
+      insertEdge.run(Number(from.lastInsertRowid), Number(to.lastInsertRowid));
+      insertEdge.run(Number(from.lastInsertRowid), Number(to.lastInsertRowid));
+      expect((oldDb.prepare('SELECT COUNT(*) c FROM edges').get() as { c: number }).c).toBe(2);
+      oldDb.pragma('user_version = 7');
+      closeDb();
+
+      // Reopening runs the v8 migration: it must not fail on the duplicate, must collapse it,
+      // must install the unique index, and must advance the version.
+      const migrated = initDb(dbPath);
+      expect((migrated.prepare('SELECT COUNT(*) c FROM edges').get() as { c: number }).c).toBe(1);
+      const indexes = migrated
+        .prepare("SELECT name FROM sqlite_master WHERE type='index'")
+        .all() as { name: string }[];
+      expect(indexes.some((i) => i.name === 'idx_edges_unique')).toBe(true);
+      expect(migrated.pragma('user_version', { simple: true })).toBe(8);
+    } finally {
+      closeDb();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
   it('cascades refs when a file is deleted', () => {
     const db = initDb(':memory:');

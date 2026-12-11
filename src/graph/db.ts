@@ -294,7 +294,15 @@ export function initDb(dbPath: string): Database.Database {
   db.exec(SCHEMA_V5);
   db.exec(SCHEMA_V6);
   db.exec(SCHEMA_V7);
-  db.exec(SCHEMA_V8);
+  const v = db.pragma('user_version', { simple: true }) as number;
+  // The v8 DDL includes a full-table dedupe DELETE on `edges` and a unique-index build. Running it
+  // on every open would take a write lock and scan the edge table on each CLI verb, hook, watcher
+  // and dashboard request — and could race concurrent readers with SQLITE_BUSY, since no
+  // busy_timeout is configured. Only migrate when the store is older than the current version; a
+  // steady-state v8 store performs no v8 DDL/DML here. `checked_at` stays outside this gate: its
+  // table_info guard is a cheap no-op on a migrated store and picks the column up after an
+  // interrupted open.
+  if (v < SCHEMA_VERSION) db.exec(SCHEMA_V8);
   // Idempotent column migration: `complexity` was added to the base CREATE
   // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
   // pre-existing .deepindex.db lacks the column. Add it if missing. This is the
@@ -319,7 +327,6 @@ export function initDb(dbPath: string): Database.Database {
   // not), so health no longer has to fall back to a neutral freshness value when a build is busy.
   // Idempotent column-add: existing DBs pick it up on open.
   addColumnIfMissing(db, 'files', 'checked_at', 'checked_at INTEGER NOT NULL DEFAULT 0');
-  const v = db.pragma('user_version', { simple: true }) as number;
   if (v < SCHEMA_VERSION) {
     // Order matters: the marker goes first. Bumping `user_version` and only then writing it meant
     // an interruption — or the swallowed failure inside markStoreStale — left a store that claims
