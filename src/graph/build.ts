@@ -59,13 +59,22 @@ export async function buildGraph(
   const start = Date.now();
   const absRoot = resolve(repoPath);
   const files = walk(absRoot, ignoredDirs(repoPath));
+
+  // Snapshot the symbol-name set BEFORE pruning. A definition that disappears only because its
+  // file was deleted must still count as a name-set change; otherwise unchanged files would keep
+  // plain usages of a symbol that no longer exists. (The parse filter below is rebuilt from the
+  // post-prune set — extra names are harmless, missing ones are not.)
+  const namesBefore = new Set<string>(
+    (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
+  );
+
   const relPaths = files.map((file) => relative(absRoot, file.absPath));
 
   // The walk is authoritative: a file that disappeared (or is no longer indexed because the
   // ignore rules changed) must not keep its symbols/imports/refs/fingerprints alive. Pruning
-  // runs before the parse pass so the symbol-name snapshot below already reflects removals —
-  // a deleted definition is a name-set change and therefore also arms the reference sweep.
-  pruneMissingFiles(db, new Set(relPaths));
+  // runs before the parse pass so the filter reflects removals, while `namesBefore` above keeps
+  // the pre-prune set for sweep-change detection.
+  pruneMissingFiles(db, new Set(relPaths), absRoot);
 
   const insertFile = db.prepare(
     `INSERT INTO files (path, hash, mtime, size, language, parsed_at)
@@ -185,14 +194,10 @@ export async function buildGraph(
   // Names already in the store, plus names discovered as this batch parses, keep plain
   // type/reference occurrences. Calls, constructions and heritage are kept regardless
   // (see `NON_FILTERABLE_KINDS` in parse.ts), so incremental builds retain callers of
-  // symbols in files this run did not re-parse.
-  // Snapshot before parsing: a name added, removed or renamed by this build invalidates the
-  // plain-usage completeness of files the hash cache skipped (and of earlier files on a fresh
-  // walk, where the filter starts empty). The snapshot feeds the reference-only sweep below.
-  const namesBefore = new Set<string>(
+  // symbols in files this run did not re-parse. This filter is the POST-prune set.
+  const nameFilter = new Set<string>(
     (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
   );
-  const nameFilter = new Set<string>(namesBefore);
   for (const { relPath, fileId, content, absPath, ext } of needsParse) {
     // Occurrences with a NULL enclosing symbol do not cascade when symbols are deleted.
     deleteRefsForFile(db, fileId);
@@ -309,21 +314,21 @@ export async function buildGraph(
 
   // Reference-only sweep. The hash cache means unchanged files keep the occurrences they got on
   // the build that last parsed them; plain `reference`/`type` occurrences are name-filtered, so a
-  // name added later (or a name that disappeared) leaves those files incomplete. Only files the
-  // parse loop skipped can be stale: when every walked file was parsed this run (a fresh build, or
-  // a forced reparse) the normal path just wrote every file's occurrences, so no sweep is needed.
-  // The persisted marker covers an upgrade/interrupted store that has file rows but no reference
-  // rows; it is set once extraction has completed and stays set for zero-reference repos.
+  // name added later (or a name that disappeared) leaves those files incomplete. The filter also
+  // grows in walk order on a fresh/forced parse, so an early file can miss usages of a symbol
+  // declared later in the walk — a fresh build must sweep too. When every walked file has already
+  // been parsed this is one redundant parse pass, accepted for correctness. The persisted marker
+  // covers an upgraded/interrupted store that has file rows but no reference rows, without
+  // re-sweeping a zero-reference repo forever.
   const namesAfter = new Set<string>(
     (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
   );
   const namesChanged =
     namesBefore.size !== namesAfter.size ||
     [...namesBefore].some((name) => !namesAfter.has(name));
-  const allParsed = needsParse.length === files.length;
   const referencesExtracted = hasReferencesMarker(db);
 
-  if (!allParsed && (namesChanged || !referencesExtracted)) {
+  if (namesChanged || !referencesExtracted) {
     await sweepReferences(db, files, absRoot, namesAfter);
     console.error(
       `deepindex: ${
@@ -371,11 +376,23 @@ export async function buildGraph(
  * would (correctly) refuse to orphan it. Surviving files whose imports targeted a pruned file
  * are repointed to a broken import first — the same verdict a re-parse would produce.
  *
- * Deletion is chunked to stay under SQLite's bound-variable limit. The empty-walk guard is a
- * safety net: a transient empty walk (bad cwd, unmounted volume) must never wipe a populated
- * store.
+ * Guards, in order: the root must be an existing directory; a zero-file walk never wipes a
+ * populated store; and a walk that would remove more than 75% of a store of at least 20 files is
+ * treated as partial/transient and skipped. Deletion is chunked to stay under SQLite's
+ * bound-variable limit.
  */
-function pruneMissingFiles(db: Database.Database, walkedPaths: ReadonlySet<string>): void {
+function pruneMissingFiles(
+  db: Database.Database,
+  walkedPaths: ReadonlySet<string>,
+  absRoot: string
+): void {
+  if (!isExistingDirectory(absRoot)) {
+    console.error(
+      `deepindex: warning: ${absRoot} is not an existing directory; refusing to prune the existing index`
+    );
+    return;
+  }
+
   const stored = db.prepare('SELECT path FROM files').all() as Array<{ path: string }>;
   if (stored.length === 0) return;
   if (walkedPaths.size === 0) {
@@ -387,6 +404,16 @@ function pruneMissingFiles(db: Database.Database, walkedPaths: ReadonlySet<strin
 
   const missing = stored.map((row) => row.path).filter((path) => !walkedPaths.has(path));
   if (missing.length === 0) return;
+
+  // A partial walk (wrong cwd, ignored mount, interrupted checkout) must not wipe most of a
+  // large store. Small stores still prune normally so deleting a few files is never blocked.
+  if (stored.length >= 20 && missing.length > stored.length * 0.75) {
+    console.error(
+      `deepindex: warning: refusing to prune ${missing.length} of ${stored.length} indexed files ` +
+        `because the walk found only ${walkedPaths.size}; this looks like a partial or transient walk`
+    );
+    return;
+  }
 
   const CHUNK = 500;
   const prune = db.transaction((paths: string[]) => {
@@ -401,6 +428,14 @@ function pruneMissingFiles(db: Database.Database, walkedPaths: ReadonlySet<strin
     }
   });
   prune(missing);
+}
+
+function isExistingDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 /**

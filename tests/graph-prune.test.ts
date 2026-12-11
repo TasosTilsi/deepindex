@@ -261,22 +261,9 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
   it('marks extraction complete and does not re-sweep a zero-reference repo', async () => {
     const repo = makeRepo({ 'a.ts': 'export function declarationOnly() { return 1; }\n' });
 
-    const buildAndDetectSweep = async (): Promise<boolean> => {
-      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
-      let swept = false;
-      try {
-        await buildGraph(repo.db, repo.dir);
-        swept = spy.mock.calls.some((call) =>
-          String(call[0]).includes('re-extracted references')
-        );
-      } finally {
-        spy.mockRestore();
-      }
-      return swept;
-    };
-
-    // Fresh build: every walked file is parsed, so the normal path already wrote occurrences.
-    expect(await buildAndDetectSweep()).toBe(false);
+    // The first build sweeps because the symbol-name set changes from empty, then records the
+    // marker. The repo legitimately has no occurrences.
+    await buildGraph(repo.db, repo.dir);
     expect(count(repo.db, 'SELECT COUNT(*) AS c FROM symbol_refs')).toBe(0);
     expect(
       repo.db
@@ -285,7 +272,15 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
     ).toBeDefined();
 
     // Unchanged rebuild: the marker, not the raw row count, suppresses a pointless sweep.
-    expect(await buildAndDetectSweep()).toBe(false);
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let swept = false;
+    try {
+      await buildGraph(repo.db, repo.dir);
+      swept = spy.mock.calls.some((call) => String(call[0]).includes('re-extracted references'));
+    } finally {
+      spy.mockRestore();
+    }
+    expect(swept).toBe(false);
   });
 
   it('sweeps when the extraction marker is missing even if symbol names are unchanged', async () => {
@@ -310,6 +305,135 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
         .prepare("SELECT value FROM metadata WHERE key = 'references_extracted_at'")
         .get()
     ).toBeDefined();
+  });
+
+  it('captures plain and type usages on a fresh build, including declarations walked later', async () => {
+    const repo = makeRepo({
+      'use.ts': [
+        'export const alias = Later;',
+        'export function make(): Later { return alias; }',
+        'Later;',
+      ].join('\n'),
+      // Root files are walked before subdirectories, so `Later` is declared after `use.ts`
+      // is parsed and cannot be in the initial (empty) name filter.
+      'later/later.ts': 'export class Later {}\n',
+      // An in-file usage of a name declared later in the same file is also missing from the
+      // initial global name set; the sweep must recover it.
+      'self.ts': ['export const early = Local;', 'export class Local {}'].join('\n'),
+    });
+    await buildGraph(repo.db, repo.dir);
+
+    const later = repo.db
+      .prepare(
+        `SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id
+          WHERE f.path = 'later/later.ts' AND s.name = 'Later'`
+      )
+      .get() as { id: number } | undefined;
+    expect(later).toBeDefined();
+
+    const useFileId = (
+      repo.db.prepare("SELECT id FROM files WHERE path = 'use.ts'").get() as { id: number }
+    ).id;
+    const refs = repo.db
+      .prepare(
+        `SELECT kind, target_symbol_id, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'Later' ORDER BY id`
+      )
+      .all(useFileId) as Array<{ kind: string; target_symbol_id: number | null; confidence: string }>;
+    expect(refs.map((ref) => ref.kind).sort()).toEqual(['reference', 'reference', 'type']);
+    for (const ref of refs) {
+      expect(ref.target_symbol_id).toBe(later!.id);
+      expect(ref.confidence).not.toBe('unresolved');
+    }
+
+    const local = repo.db
+      .prepare(
+        `SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id
+          WHERE f.path = 'self.ts' AND s.name = 'Local'`
+      )
+      .get() as { id: number } | undefined;
+    expect(local).toBeDefined();
+    const selfFileId = (
+      repo.db.prepare("SELECT id FROM files WHERE path = 'self.ts'").get() as { id: number }
+    ).id;
+    const inFileRef = repo.db
+      .prepare(
+        `SELECT target_symbol_id, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'Local' ORDER BY id LIMIT 1`
+      )
+      .get(selfFileId) as { target_symbol_id: number | null; confidence: string } | undefined;
+    expect(inFileRef).toBeDefined();
+    expect(inFileRef!.target_symbol_id).toBe(local!.id);
+    expect(inFileRef!.confidence).not.toBe('unresolved');
+  });
+
+  it('drops plain references to a definition removed with its deleted file', async () => {
+    const repo = makeRepo({
+      'use.ts': 'export const alias = Old;\n',
+      'old.ts': 'export class Old {}\n',
+    });
+    await buildGraph(repo.db, repo.dir);
+
+    const initial = repo.db
+      .prepare("SELECT target_symbol_id FROM symbol_refs WHERE name = 'Old' ORDER BY id LIMIT 1")
+      .get() as { target_symbol_id: number | null } | undefined;
+    expect(initial).toBeDefined();
+    expect(initial!.target_symbol_id).not.toBeNull();
+
+    repo.remove('old.ts');
+    await buildGraph(repo.db, repo.dir);
+
+    // The deleted definition is a name-set removal (the snapshot is taken before pruning), so
+    // the sweep re-extracts the unchanged file with the post-prune filter and drops the stale
+    // plain usage.
+    expect(count(repo.db, "SELECT COUNT(*) AS c FROM symbol_refs WHERE name = 'Old'")).toBe(0);
+    expect(count(repo.db, "SELECT COUNT(*) AS c FROM symbols WHERE name = 'Old'")).toBe(0);
+    expect(count(repo.db, "SELECT COUNT(*) AS c FROM files WHERE path = 'old.ts'")).toBe(0);
+  });
+
+  it('refuses to prune over 75% of a large store on a partial walk', async () => {
+    const initial: Record<string, string> = {};
+    for (let i = 0; i < 20; i++) {
+      initial[`f${i}.ts`] = `export function fn${i}() { return ${i}; }\n`;
+    }
+    const repo = makeRepo(initial);
+    await buildGraph(repo.db, repo.dir);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(20);
+
+    // 19 of 20 files vanish at once: 95% of the store, which looks like a partial walk.
+    for (let i = 1; i < 20; i++) repo.remove(`f${i}.ts`);
+
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let warned = false;
+    try {
+      await buildGraph(repo.db, repo.dir);
+      warned = spy.mock.calls.some((call) => String(call[0]).includes('partial or transient walk'));
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(warned).toBe(true);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(20);
+  });
+
+  it('refuses to prune when the repository root is not an existing directory', async () => {
+    const repo = makeRepo({ 'a.ts': 'export function keep() { return 1; }\n' });
+    await buildGraph(repo.db, repo.dir);
+    const filesBefore = count(repo.db, 'SELECT COUNT(*) AS c FROM files');
+
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let warned = false;
+    try {
+      await buildGraph(repo.db, join(repo.dir, 'does-not-exist'));
+      warned = spy.mock.calls.some((call) =>
+        String(call[0]).includes('not an existing directory')
+      );
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(warned).toBe(true);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(filesBefore);
   });
 
   it('refuses to prune an existing store when the walk finds no files', async () => {
