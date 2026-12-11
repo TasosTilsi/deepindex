@@ -114,10 +114,19 @@ describe('pinned npx install commands (DI-05)', () => {
     const d = mkdtempSync(join(tmpdir(), 'deepindex-claudepin-'));
     installHarness(d, 'claude-code');
     const settings = JSON.parse(readFileSync(join(d, '.claude', 'settings.json'), 'utf8'));
-    expect(settings.hooks.SessionStart).toBe(`npx -y ${PIN} hook session-start`);
-    expect(settings.hooks.UserPromptSubmit).toBe(`npx -y ${PIN} hook user-prompt-submit`);
-    expect(settings.hooks.PostToolUse).toBe(`npx -y ${PIN} hook post-tool-use`);
-    expect(settings.hooks.SessionEnd).toBe(`npx -y ${PIN} hook session-end`);
+    // Claude Code hook events are arrays of groups; SessionEnd is async so it
+    // does not block shutdown.
+    expect(settings.hooks.SessionStart[0].hooks[0]).toEqual({
+      type: 'command',
+      command: `npx -y ${PIN} hook session-start`,
+    });
+    expect(settings.hooks.UserPromptSubmit[0].hooks[0].command).toBe(`npx -y ${PIN} hook user-prompt-submit`);
+    expect(settings.hooks.PostToolUse[0].hooks[0].command).toBe(`npx -y ${PIN} hook post-tool-use`);
+    expect(settings.hooks.SessionEnd[0].hooks[0]).toEqual({
+      type: 'command',
+      command: `npx -y ${PIN} hook session-end`,
+      async: true,
+    });
     // Fresh installs stop writing mcpServers into settings.json — that entry
     // now lives in the project-shareable .mcp.json.
     expect(settings.mcpServers).toBeUndefined();

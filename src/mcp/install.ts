@@ -10,9 +10,68 @@ import { join } from 'node:path';
 import { npxArgs, npxCommand } from '../version.js';
 import { refuseSymlinkedTarget } from '../scaffold.js';
 
+interface HookCommand {
+  type: 'command';
+  command: string;
+  async?: boolean;
+}
+
+interface HookGroup {
+  hooks: HookCommand[];
+  matcher?: string;
+}
+
 interface Settings {
   mcpServers?: Record<string, unknown>;
   hooks?: Record<string, unknown>;
+}
+
+/** Claude Code's hook config is an event -> array of groups, each group
+ *  holding one or more commands. A bare command string (what this installer
+ *  used to write) is not a valid settings file. */
+function hookGroup(command: string, async = false): HookGroup[] {
+  return [{ hooks: [{ type: 'command', command, ...(async ? { async: true } : {}) }] }];
+}
+
+/** True when the deepindex command is already registered for this event.
+ *  Handles the legacy bare-string form so an old install is not duplicated. */
+function hasHookCommand(value: unknown, command: string): boolean {
+  if (!Array.isArray(value)) return value === command;
+  return value.some((group) => {
+    if (!group || typeof group !== 'object') return false;
+    const hooks = (group as { hooks?: unknown }).hooks;
+    if (!Array.isArray(hooks)) return false;
+    return hooks.some(
+      (hook) => hook && typeof hook === 'object' && (hook as { command?: unknown }).command === command
+    );
+  });
+}
+
+/** Normalize an event value to groups without throwing away what was there.
+ *  Anything already array-shaped is kept verbatim; a legacy bare command is
+ *  wrapped in the group shape Claude Code expects; other values are kept as
+ *  an opaque group so no user handler is lost. */
+function normalizeGroups(value: unknown): HookGroup[] {
+  if (value === undefined || value === null) return [];
+  if (Array.isArray(value)) return value as HookGroup[];
+  if (typeof value === 'string') return hookGroup(value);
+  return [value as HookGroup];
+}
+
+/** Additive merge: append our group only when this exact command is absent. */
+function mergeHookEvent(
+  value: unknown,
+  command: string,
+  async = false
+): { groups: HookGroup[]; changed: boolean } {
+  const groups = normalizeGroups(value);
+  if (hasHookCommand(value, command)) {
+    // The command was already there; normalizing a legacy string to groups is
+    // still a settings change.
+    return { groups, changed: !Array.isArray(value) };
+  }
+  groups.push(...hookGroup(command, async));
+  return { groups, changed: true };
 }
 
 /** Additively install the deepindex MCP server into root .mcp.json and the
@@ -23,6 +82,9 @@ export function installClaudeSettings(projectRoot: string): {
   path: string;
   mcpAdded: boolean;
   hooksAdded: boolean;
+  /** True when hooks were added or rewritten; Claude Code reads hooks at
+   *  startup, so the user must restart it before they take effect. */
+  restartRequired: boolean;
   /** Set when the write was refused: a symbolic link, or a settings file that cannot be parsed. */
   refused?: string;
 } {
@@ -32,7 +94,13 @@ export function installClaudeSettings(projectRoot: string): {
   const symlinkedMcp = refuseSymlinkedTarget(mcpJsonPath);
   const symlinkedSettings = refuseSymlinkedTarget(join(projectRoot, '.claude', 'settings.json'));
   if (symlinkedMcp || symlinkedSettings) {
-    return { path: mcpJsonPath, mcpAdded: false, hooksAdded: false, refused: symlinkedMcp ?? symlinkedSettings ?? '' };
+    return {
+      path: mcpJsonPath,
+      mcpAdded: false,
+      hooksAdded: false,
+      restartRequired: false,
+      refused: symlinkedMcp ?? symlinkedSettings ?? '',
+    };
   }
   let mcp: { mcpServers?: Record<string, unknown> } = {};
   let mcpWritable = true;
@@ -71,20 +139,29 @@ export function installClaudeSettings(projectRoot: string): {
         path: settingsPath,
         mcpAdded: false,
         hooksAdded: false,
+        restartRequired: false,
         refused: `${settingsPath} is not valid JSON (JSONC or comments?). Refusing to replace it — fix or remove the file, then re-run.`,
       };
     }
   }
 
-  const hooksAdded = !settings.hooks?.SessionStart;
-  settings.hooks = {
-    ...(settings.hooks ?? {}),
-    SessionStart: npxCommand('hook', 'session-start'),
-    UserPromptSubmit: npxCommand('hook', 'user-prompt-submit'),
-    PostToolUse: npxCommand('hook', 'post-tool-use'),
-    SessionEnd: npxCommand('hook', 'session-end'),
-  };
+  const hookSpecs: Array<{ event: string; command: string; async?: boolean }> = [
+    { event: 'SessionStart', command: npxCommand('hook', 'session-start') },
+    { event: 'UserPromptSubmit', command: npxCommand('hook', 'user-prompt-submit') },
+    { event: 'PostToolUse', command: npxCommand('hook', 'post-tool-use') },
+    // SessionEnd runs while the session is shutting down; async keeps it from
+    // blocking Claude Code's exit path.
+    { event: 'SessionEnd', command: npxCommand('hook', 'session-end'), async: true },
+  ];
+  const mergedHooks: Record<string, unknown> = { ...(settings.hooks ?? {}) };
+  let hooksChanged = false;
+  for (const spec of hookSpecs) {
+    const merged = mergeHookEvent(mergedHooks[spec.event], spec.command, spec.async);
+    mergedHooks[spec.event] = merged.groups;
+    if (merged.changed) hooksChanged = true;
+  }
+  settings.hooks = mergedHooks;
 
   writeFileSync(settingsPath, JSON.stringify(settings, null, 2) + '\n');
-  return { path: settingsPath, mcpAdded, hooksAdded };
+  return { path: settingsPath, mcpAdded, hooksAdded: hooksChanged, restartRequired: hooksChanged };
 }
