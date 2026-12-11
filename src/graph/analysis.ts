@@ -4,9 +4,12 @@
 
 import type Database from 'better-sqlite3';
 import type {
+  ArchitectureReport,
   CallHit,
+  CoChangeHit,
   CycleReport,
   DeadSymbol,
+  Hotspot,
   ImpactReport,
   Page,
   ReferenceKind,
@@ -594,4 +597,254 @@ export function findCycles(
     return left < right ? -1 : left > right ? 1 : 0;
   });
   return cycles.slice(0, normalizeLimit(opts.limit));
+}
+
+// ---------------------------------------------------------------------------
+// Hotspots, module architecture and co-change.
+
+export interface ListOptions {
+  /** Maximum rows returned. Defaults to 20, clamped to 200. */
+  limit?: number;
+  /** Rows skipped. Defaults to 0. */
+  offset?: number;
+}
+
+interface HotspotRow extends SymbolRow {
+  fanIn: number;
+  complexity: number;
+  churn: number;
+}
+
+/**
+ * Ranked complexity/risk hotspots.
+ *
+ * `score = fanIn * complexity * (1 + churn)`, where `fanIn` counts incoming symbol
+ * edges (all kinds), `complexity` is the stored symbol complexity and `churn` counts
+ * commits touching the symbol's file. Ordered by score desc, then path, then id.
+ */
+export function hotspots(
+  db: Database.Database,
+  opts: ListOptions = {}
+): Page<Hotspot> {
+  const total = (
+    db.prepare('SELECT COUNT(*) AS total FROM symbols').get() as { total: number }
+  ).total;
+
+  const rows = db
+    .prepare(
+      `SELECT ${SYMBOL_COLUMNS},
+              COALESCE(fan.fan_in, 0) AS fanIn,
+              COALESCE(s.complexity, 0) AS complexity,
+              COALESCE(churn.churn, 0) AS churn
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+         LEFT JOIN (
+           SELECT to_symbol_id AS id, COUNT(*) AS fan_in
+             FROM edges
+            GROUP BY to_symbol_id
+         ) fan ON fan.id = s.id
+         LEFT JOIN (
+           SELECT file_id AS id, COUNT(*) AS churn
+             FROM commit_files
+            GROUP BY file_id
+         ) churn ON churn.id = s.file_id
+        ORDER BY (COALESCE(fan.fan_in, 0) * COALESCE(s.complexity, 0)
+                  * (1 + COALESCE(churn.churn, 0))) DESC,
+                 f.path ASC, s.id ASC
+        LIMIT ? OFFSET ?`
+    )
+    .all(normalizeLimit(opts.limit), normalizeOffset(opts.offset)) as HotspotRow[];
+
+  const items = rows.map((row) => ({
+    symbol: mapSymbol(row),
+    score: row.fanIn * row.complexity * (1 + row.churn),
+    fanIn: row.fanIn,
+    complexity: row.complexity,
+    churn: row.churn,
+  }));
+  return { total, items, omitted: total - items.length };
+}
+
+export interface ArchitectureOptions {
+  /** Maximum entries per category (files, modules, entry points). Defaults to 200. */
+  limit?: number;
+}
+
+const DEFAULT_ARCHITECTURE_LIMIT = 200;
+
+function normalizeArchitectureLimit(limit: number | undefined): number {
+  if (limit === undefined || !Number.isFinite(limit) || limit < 0) {
+    return DEFAULT_ARCHITECTURE_LIMIT;
+  }
+  return Math.min(Math.floor(limit), MAX_LIMIT);
+}
+
+/**
+ * File dependency edges, per-module rollups and entry points.
+ *
+ * Files are the source side of resolved imports with their (deduped, sorted) target
+ * paths. Modules group files by their first two directory segments (`.` for root
+ * files); each module reports its file count and distinct outgoing/incoming import
+ * edges. Entry points are exported symbols in conventional entry files or in files
+ * that nothing imports. `limit` applies per category.
+ */
+export function architecture(
+  db: Database.Database,
+  opts: ArchitectureOptions = {}
+): ArchitectureReport {
+  const limit = normalizeArchitectureLimit(opts.limit);
+
+  const edgeRows = db
+    .prepare(
+      `SELECT f.path AS source, target.path AS target
+         FROM imports i
+         JOIN files f ON f.id = i.file_id
+         JOIN files target ON target.id = i.resolved_file_id
+        WHERE i.resolved = 1
+          AND i.resolved_file_id IS NOT NULL
+        ORDER BY f.path ASC, target.path ASC`
+    )
+    .all() as { source: string; target: string }[];
+
+  const fileImports = new Map<string, Set<string>>();
+  for (const row of edgeRows) {
+    let targets = fileImports.get(row.source);
+    if (targets === undefined) {
+      targets = new Set();
+      fileImports.set(row.source, targets);
+    }
+    targets.add(row.target);
+  }
+  const files = [...fileImports.entries()]
+    .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+    .slice(0, limit)
+    .map(([path, targets]) => ({ path, imports: [...targets].sort() }));
+
+  const allFiles = db
+    .prepare('SELECT path FROM files ORDER BY path ASC')
+    .all() as { path: string }[];
+  const moduleFileCounts = new Map<string, number>();
+  for (const file of allFiles) {
+    const name = moduleKey(file.path);
+    moduleFileCounts.set(name, (moduleFileCounts.get(name) ?? 0) + 1);
+  }
+
+  const outgoing = new Map<string, Set<string>>();
+  const incoming = new Map<string, Set<string>>();
+  for (const row of edgeRows) {
+    const sourceModule = moduleKey(row.source);
+    const targetModule = moduleKey(row.target);
+    const edgeKey = `${row.source}\u0000${row.target}`;
+
+    let out = outgoing.get(sourceModule);
+    if (out === undefined) {
+      out = new Set();
+      outgoing.set(sourceModule, out);
+    }
+    out.add(edgeKey);
+
+    let inc = incoming.get(targetModule);
+    if (inc === undefined) {
+      inc = new Set();
+      incoming.set(targetModule, inc);
+    }
+    inc.add(edgeKey);
+  }
+
+  const modules = [...moduleFileCounts.keys()]
+    .sort()
+    .slice(0, limit)
+    .map((name) => ({
+      name,
+      files: moduleFileCounts.get(name)!,
+      outgoing: outgoing.get(name)?.size ?? 0,
+      incoming: incoming.get(name)?.size ?? 0,
+    }));
+
+  const importedFiles = new Set(edgeRows.map((row) => row.target));
+  const entryRows = db
+    .prepare(
+      `SELECT ${SYMBOL_COLUMNS}
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        WHERE s.exported = 1
+        ORDER BY f.path ASC, s.id ASC`
+    )
+    .all() as SymbolRow[];
+  const entryPoints = entryRows
+    .filter((row) => isEntryFile(row.path) || !importedFiles.has(row.path))
+    .slice(0, limit)
+    .map(mapSymbol);
+
+  return { files, entryPoints, modules };
+}
+
+export interface CoChangeOptions {
+  /** Minimum shared commits. Defaults to 3. */
+  minCount?: number;
+  /** Maximum rows returned. Defaults to 20, clamped to 200. */
+  limit?: number;
+  /** Rows skipped. Defaults to 0. */
+  offset?: number;
+}
+
+const DEFAULT_MIN_COUNT = 3;
+
+function normalizeMinCount(minCount: number | undefined): number {
+  if (minCount === undefined || !Number.isFinite(minCount) || minCount < 0) {
+    return DEFAULT_MIN_COUNT;
+  }
+  return Math.floor(minCount);
+}
+
+/**
+ * Files that change together with the queried file, by shared commit.
+ *
+ * `count` is the number of commits touching both files and `support` is
+ * `count / commitsTouchingInput`. Results need at least `minCount` shared commits
+ * (default 3) and are ordered by count desc, then path asc.
+ */
+export function coChange(
+  db: Database.Database,
+  path: string,
+  opts: CoChangeOptions = {}
+): Page<CoChangeHit> {
+  const file = db
+    .prepare('SELECT id FROM files WHERE path = ?')
+    .get(path) as { id: number } | undefined;
+  if (file === undefined) return emptyPage();
+
+  const commitsTouchingInput = (
+    db
+      .prepare('SELECT COUNT(*) AS total FROM commit_files WHERE file_id = ?')
+      .get(file.id) as { total: number }
+  ).total;
+
+  const rows = db
+    .prepare(
+      `SELECT f.path AS path, COUNT(*) AS count
+         FROM commit_files self
+         JOIN commit_files other
+           ON other.commit_sha = self.commit_sha
+          AND other.file_id != self.file_id
+         JOIN files f ON f.id = other.file_id
+        WHERE self.file_id = ?
+        GROUP BY other.file_id
+       HAVING COUNT(*) >= ?
+        ORDER BY count DESC, f.path ASC`
+    )
+    .all(file.id, normalizeMinCount(opts.minCount)) as {
+    path: string;
+    count: number;
+  }[];
+
+  const total = rows.length;
+  const items = rows
+    .slice(normalizeOffset(opts.offset), normalizeOffset(opts.offset) + normalizeLimit(opts.limit))
+    .map((row) => ({
+      path: row.path,
+      count: row.count,
+      support: commitsTouchingInput === 0 ? 0 : row.count / commitsTouchingInput,
+    }));
+  return { total, items, omitted: total - items.length };
 }

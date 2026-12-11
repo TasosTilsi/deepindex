@@ -9,7 +9,15 @@ import {
   addEdge,
   addCommitFile,
 } from './helpers/ref-db.js';
-import { impact, testsFor, deadCode, findCycles } from '../src/graph/analysis.js';
+import {
+  impact,
+  testsFor,
+  deadCode,
+  findCycles,
+  hotspots,
+  architecture,
+  coChange,
+} from '../src/graph/analysis.js';
 
 describe('impact (task 3.1)', () => {
   let db: Database.Database;
@@ -390,6 +398,187 @@ describe('findCycles (task 3.2)', () => {
       'src/a.ts',
       'src/m.ts',
     ]);
+  });
+});
+
+describe('hotspots (task 3.3)', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('scores fanIn * complexity * (1 + churn) and orders by score, path, id', () => {
+    const aFile = addFile(db, 'src/a.ts');
+    const a = addSymbol(db, aFile, 'a');
+    const bFile = addFile(db, 'src/b.ts');
+    const b = addSymbol(db, bFile, 'b');
+    addSymbol(db, addFile(db, 'src/c.ts'), 'c');
+    const x = addSymbol(db, addFile(db, 'src/x.ts'), 'x');
+    const y = addSymbol(db, addFile(db, 'src/y.ts'), 'y');
+
+    addEdge(db, x, a, 'calls');
+    addEdge(db, y, a, 'extends');
+    addEdge(db, x, b, 'calls');
+    db.prepare('UPDATE symbols SET complexity = ? WHERE id IN (?, ?)').run(5, a, b);
+    addCommitFile(db, 'c1', aFile, '2024-01-01');
+    addCommitFile(db, 'c2', bFile, '2024-01-02');
+    addCommitFile(db, 'c3', bFile, '2024-01-03');
+
+    const page = hotspots(db);
+
+    expect(page.total).toBe(5);
+    expect(page.items.map((h) => [h.symbol.name, h.score])).toEqual([
+      ['a', 20],
+      ['b', 15],
+      ['c', 0],
+      ['x', 0],
+      ['y', 0],
+    ]);
+    expect(page.items[0]).toMatchObject({ fanIn: 2, complexity: 5, churn: 1 });
+    expect(page.items[1]).toMatchObject({ fanIn: 1, complexity: 5, churn: 2 });
+  });
+
+  it('pages truthfully', () => {
+    for (let i = 0; i < 5; i++) {
+      addSymbol(db, addFile(db, `src/f${i}.ts`), `f${i}`);
+    }
+
+    const page = hotspots(db, { limit: 2, offset: 1 });
+
+    expect(page.total).toBe(5);
+    expect(page.items).toHaveLength(2);
+    expect(page.omitted).toBe(3);
+  });
+});
+
+describe('architecture (task 3.3)', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function fixture(): void {
+    const aFile = addFile(db, 'src/app/a.ts');
+    addSymbol(db, aFile, 'a');
+    const bFile = addFile(db, 'src/lib/b.ts');
+    addSymbol(db, bFile, 'b');
+    const cFile = addFile(db, 'src/core/c.ts');
+    addSymbol(db, cFile, 'c');
+    const mainFile = addFile(db, 'src/main.ts');
+    addSymbol(db, mainFile, 'boot');
+    addSymbol(db, mainFile, 'internal', { exported: false });
+    addSymbol(db, addFile(db, 'src/isolated.ts'), 'iso');
+    // A root-level file exercises the `.` module rollup.
+    addSymbol(db, addFile(db, 'root.ts'), 'rootHelper', { exported: false });
+    addImport(db, aFile, bFile);
+    addImport(db, bFile, cFile);
+  }
+
+  it('reports file import edges, module rollups and entry points', () => {
+    fixture();
+
+    const report = architecture(db);
+
+    expect(report.files).toEqual([
+      { path: 'src/app/a.ts', imports: ['src/lib/b.ts'] },
+      { path: 'src/lib/b.ts', imports: ['src/core/c.ts'] },
+    ]);
+    expect(report.modules).toEqual([
+      { name: '.', files: 1, outgoing: 0, incoming: 0 },
+      { name: 'src', files: 2, outgoing: 0, incoming: 0 },
+      { name: 'src/app', files: 1, outgoing: 1, incoming: 0 },
+      { name: 'src/core', files: 1, outgoing: 0, incoming: 1 },
+      { name: 'src/lib', files: 1, outgoing: 1, incoming: 1 },
+    ]);
+    expect(report.entryPoints.map((s) => s.path)).toEqual([
+      'src/app/a.ts',
+      'src/isolated.ts',
+      'src/main.ts',
+    ]);
+  });
+
+  it('applies the limit per category', () => {
+    fixture();
+
+    const report = architecture(db, { limit: 1 });
+
+    expect(report.files).toHaveLength(1);
+    expect(report.modules).toHaveLength(1);
+    expect(report.entryPoints).toHaveLength(1);
+  });
+});
+
+describe('coChange (task 3.3)', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function fixture(): void {
+    const a = addFile(db, 'src/app/a.ts');
+    const b = addFile(db, 'src/app/b.ts');
+    const c = addFile(db, 'src/core/c.ts');
+    addCommitFile(db, 'c1', a, '2024-01-01');
+    addCommitFile(db, 'c1', b, '2024-01-01');
+    addCommitFile(db, 'c2', a, '2024-01-02');
+    addCommitFile(db, 'c2', b, '2024-01-02');
+    addCommitFile(db, 'c3', a, '2024-01-03');
+    addCommitFile(db, 'c3', b, '2024-01-03');
+    addCommitFile(db, 'c3', c, '2024-01-03');
+    addCommitFile(db, 'c4', a, '2024-01-04');
+  }
+
+  it('counts co-occurrences with the default threshold of 3 and computes support', () => {
+    fixture();
+
+    const page = coChange(db, 'src/app/a.ts');
+
+    expect(page.total).toBe(1);
+    expect(page.omitted).toBe(0);
+    expect(page.items).toEqual([
+      { path: 'src/app/b.ts', count: 3, support: 0.75 },
+    ]);
+  });
+
+  it('honours minCount, ordering and paging', () => {
+    fixture();
+
+    const all = coChange(db, 'src/app/a.ts', { minCount: 1 });
+    expect(all.total).toBe(2);
+    expect(all.items).toEqual([
+      { path: 'src/app/b.ts', count: 3, support: 0.75 },
+      { path: 'src/core/c.ts', count: 1, support: 0.25 },
+    ]);
+
+    const first = coChange(db, 'src/app/a.ts', { minCount: 1, limit: 1 });
+    expect(first.total).toBe(2);
+    expect(first.items).toEqual([{ path: 'src/app/b.ts', count: 3, support: 0.75 }]);
+    expect(first.omitted).toBe(1);
+  });
+
+  it('returns an empty page for an unknown file', () => {
+    fixture();
+
+    expect(coChange(db, 'src/missing.ts')).toEqual({
+      total: 0,
+      items: [],
+      omitted: 0,
+    });
   });
 });
 
