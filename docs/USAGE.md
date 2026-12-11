@@ -86,8 +86,11 @@ deepindex analyze architecture --json
 deepindex analyze similar parseConfig
 ```
 
-`find`/`usages`/`callers`/`callees`/`impact`/`history`/`analyze` page their results; `find` and
-the analysis pages clamp `--limit` to the same bounded ranges as the library API.
+Paging is not uniform across the verbs. `usages`, `callers`, `callees`, and the paged analysis
+kinds (`dead-code`, `hotspots`, `similar`) return `Page<T>` (`total`/`items`/`omitted`; the
+library also pages `testsFor`, `coChange`, and `fileHistory`). `find` returns a symbol array;
+`impact`, `history`, and `architecture` return report objects; `analyze cycles` returns an
+array. `--limit`/`--offset` clamp to the same bounded ranges as the library API.
 
 ### Confidence: no false certainty
 
@@ -98,18 +101,21 @@ Each resolved link is labelled:
   proven.
 - **`unresolved`** — no safe target. Stored, but never returned as a caller.
 
-Callers/callees walk only resolved call/construction/inheritance occurrences. Unsupported
-constructs and languages without call-node config degrade to identifier occurrences or to
-nothing — never to guessed calls. Methods are captured where the grammar exposes them, so
-member calls can resolve. `impact` reports the weakest link in the chain and `explain` reports
-the weakest confidence across all evidence it returned.
+Callers/callees walk only resolved call/construction/inheritance occurrences. Languages with no
+per-language call-node list use the shared `COMMON_CALL_NODES` fallback; unsupported constructs
+and anything the fallback cannot match stay identifier occurrences or `unresolved` — never a
+guessed call, and every retained link keeps its `exact`/`heuristic`/`unresolved` label. Methods
+are captured where the grammar exposes them, so member calls can resolve. `impact` reports the
+weakest link in the chain and `explain` reports the weakest confidence across all evidence it
+returned.
 
 ### Explain budgets
 
 `explain` approximates tokens as `chars / 4`. The default budget is **4,000** and the hard cap
 is **20,000**; values below the default are honoured (`0` reduces every optional section to its
-skeleton). Sections are always emitted in a fixed order, and each list reports
-`total`/`omitted`. `budget.usedTokens` is the real approximate cost of the serialized response
+skeleton). Sections are always emitted in a fixed order; paged sections (usages, callers,
+callees) report `total`/`omitted`, while array sections (definitions, impact callers/files/
+tests) report their length. `budget.usedTokens` is the real approximate cost of the serialized response
 (excluding the `budget` field), `budget.dropped` records how many items each section lost, and
 `budget.truncated` is true when any section was cut **or** when the mandatory skeleton alone is
 over budget. Snippets are off by default and capped to three lines per hit. History is on by
@@ -118,9 +124,10 @@ default (10 commits); `--no-history` skips git entirely.
 ### History semantics
 
 `history <symbol>` runs `git log -L` over the indexed symbol span only while the stored file
-hash still matches `HEAD` and the repository is not shallow. A dirty working tree, an index
-behind `HEAD`, a moved symbol, a shallow clone, or a non-git directory **degrades to file-level
-history** from the indexed commit graph, and every row is labelled `confidence: 'file-level'`.
+hash equals `HEAD:<path>` and the repository is not shallow. Any difference for **that file**
+(a dirty edit to it, an index behind `HEAD`, a moved symbol), or a shallow/non-git repository,
+**degrades to file-level history** from the indexed commit graph, and every row is labelled
+`confidence: 'file-level'`. Unrelated dirty files do not affect span history.
 It never throws and never claims `exact` for a span that no longer matches. `authors`,
 `firstSeen`, and `lastChanged` describe the full known history, not just the returned page.
 `explain` asks for 10 commits; the standalone `history` verb defaults to 50 (`--limit`, max 200).
@@ -131,8 +138,9 @@ It never throws and never claims `exact` for a span that no longer matches. `aut
   segments (`.` for root files). This supersedes the earlier "first path segment" wording.
 - **Breaking change** — `likely`: exported/public symbol with a transitive caller in another
   module or a conventional entry/route file. `possible`: exported/public with same-module
-  callers, or callers whose confidence is `heuristic`. `unlikely`: unexported, or all callers in
-  the same file.
+  callers, callers whose confidence is `heuristic`, **or an exported symbol with no callers at
+  all** (it is exported surface, though no observed call breaks). `unlikely`: unexported, or all
+  callers in the same file.
 - **Hotspots** — `score = fanIn × complexity × (1 + churn)`, ordered by score desc, then path/id.
 - **Dead code** — exported symbols with no resolved incoming reference, whose file *is*
   imported by another file. Entry files (`main`, `index`, `cli`, `app`, `server`), route/handler
@@ -411,8 +419,9 @@ curl "http://127.0.0.1:7331/api/hotspots?limit=20&project=myrepo"
 
 Open `http://127.0.0.1:7331/` in a browser for the read-only dashboard with a project
 selector in the nav: Dashboard, Knowledge Graph, Entities, Relations, Episodes, Search,
-Data Flow, Symbols (detail, usages, callers/callees, impact, timeline), and Architecture
-(entry points, module rollups, import cycles, hotspots). `/api/symbol`, `/api/impact`, and
+Data Flow, Symbols, and Architecture (entry points, module rollups, import cycles, hotspots).
+A symbol detail panel opened from Search shows usages, callers/callees, impact summary, and the
+history timeline; Symbols rows are a browse list, not detail links. `/api/symbol`, `/api/impact`, and
 `/api/history` take a symbol `id`; a malformed/missing id is `400`, an unknown id is `404`.
 
 ## MCP Server
@@ -442,8 +451,9 @@ The MCP server exposes **13 read-only tools**.
 None of them modifies the working tree, git history, or remotes. Every query tool may first run
 an **incremental git-sync on read** (the same sync `search`/`retrieve` perform); that only
 updates DeepIndex's own index metadata — commits, entities, and backlinks in the local SQLite
-store — never repository contents. Results are bounded and paged (`total`/`omitted`). All
-logging goes to stderr (stdout is the protocol).
+store — never repository contents. Results are bounded; `find_usages`, `call_graph`, and
+`symbol_history` use `Page<T>` (`total`/`omitted`), while `find_symbol` and `impact` return
+bounded arrays/objects. All logging goes to stderr (stdout is the protocol).
 
 ## Harness Integration
 

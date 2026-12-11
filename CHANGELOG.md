@@ -32,21 +32,24 @@ pre-release backlog items (#23), and the Claude Code hook corrections (#25) reco
   BFS consumers keep import-only defaults.
 - **CLI** — `find`, `usages`, `callers`, `callees`, `impact`, `explain`, `history`, `analyze
   <dead-code|cycles|hotspots|architecture|similar>`; shared target grammar (id, `#id`,
-  `path:name`, `path#name`, bare name, `Class.method`), `--json`/text, paged output, exit `2`
-  for no index / unknown or ambiguous target / invalid option.
+  `path:name`, `path#name`, bare name, `Class.method`), `--json`/text, paged output where
+  applicable, exit `2` for no index / unknown or ambiguous target / invalid option.
 - **MCP** — six new read-only tools (`find_symbol`, `find_usages`, `call_graph`, `impact`,
   `explain_symbol`, `symbol_history`), bringing the server to **13** read-only tools. Results
-  are bounded and paged; handlers may sync index metadata on read.
+  are bounded; the paged tools return `total`/`omitted`, and handlers may sync index metadata
+  on read.
 - **Dashboard** — `/api/symbols/search`, `/api/symbol`, `/api/impact`, `/api/history`,
-  `/api/architecture`, `/api/hotspots`; Symbols detail/usages/callers/timeline, and an
-  Architecture view (entry points, module rollups, cycles, hotspots).
+  `/api/architecture`, `/api/hotspots`; a symbol detail panel opened from Search (usages,
+  callers/callees, impact, timeline), and an Architecture view (entry points, module rollups,
+  cycles, hotspots).
 - **Analysis** — impact/blast radius, affected tests, dead exports, import cycles (Tarjan SCC),
   hotspots (`fanIn × complexity × (1 + churn)`), architecture (two-segment module key),
   co-change, similar symbols. `Page.omitted` is `total − items.length` (includes rows before
   `offset`).
 - **History** — `git log -L` over the indexed span only while the file hash matches `HEAD` and
-  the repo is not shallow; dirty/behind/moved/shallow/non-git degrades to indexed file-level
-  history with `confidence: 'file-level'`. `authors`/`firstSeen`/`lastChanged` describe the
+  the repo is not shallow; a hash mismatch for that file (dirty edit, index behind HEAD, moved
+  symbol) or a shallow/non-git repo degrades to indexed file-level history with
+  `confidence: 'file-level'`. `authors`/`firstSeen`/`lastChanged` describe the
   full known history. `explain` asks for 10 commits by default; the history verb defaults to 50.
 - **Explain** — fixed section order, history on by default, snippets off by default. Budget is
   `chars / 4`, default 4,000, hard cap 20,000; the mandatory skeleton is measured first and may
@@ -316,7 +319,7 @@ test-first (`docs/ISSUES.md`, DI-01…DI-09 and N-01).
 - Local-only inference with an explicit `--fetch-model` opt-in as the single network path,
   and a lexical fallback whenever the vector layer is unavailable.
 
-[Unreleased]: https://github.com/TasosTilsi/deepindex/compare/v0.3.4...HEAD
+[0.4.0]: https://github.com/TasosTilsi/deepindex/compare/v0.3.4...v0.4.0
 [0.3.4]: https://github.com/TasosTilsi/deepindex/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/TasosTilsi/deepindex/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/TasosTilsi/deepindex/compare/v0.3.1...v0.3.2

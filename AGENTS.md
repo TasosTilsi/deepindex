@@ -13,7 +13,7 @@ Self-healing, token-efficient context engineering framework for AI coding harnes
 | `vitest.config.ts` | Vitest config; runs `tests/**/*.test.ts` in node env; CI=1 enables v8 coverage gate |
 | `pnpm-workspace.yaml` | pnpm workspace definition |
 | `.gitignore` | Ignored paths (node_modules, dist, *.db, tooling dirs) |
-| `dashboard/` | React + Vite web dashboard (9 views, incl. Symbols detail/timeline and Architecture) |
+| `dashboard/` | React + Vite web dashboard (9 views, incl. an Architecture view and a symbol detail panel opened from Search) |
 | `docs/` | README, USAGE, DESIGN, ADRs |
 
 ## Subdirectories

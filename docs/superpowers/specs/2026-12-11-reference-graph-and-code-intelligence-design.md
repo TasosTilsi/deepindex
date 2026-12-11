@@ -1,7 +1,7 @@
 # DeepIndex v0.4.0 — Reference Graph & Code Intelligence
 
 **Date:** 2026-12-11
-**Status:** Implemented — shipped in `0.4.0` (schema v8)
+**Status:** Implemented — pending 0.4.0 publish
 **Release:** `0.4.0`
 
 ## Intent
@@ -363,7 +363,7 @@ export function fileHistory(db, repoRoot, path, opts?): SymbolHistory['commits']
   `--follow` (git rejects `--follow` with `-L`). `-L` follows content across renames by itself;
   a rename is reported as `modified`, not claimed as `renamed`.
 - Verify the indexed file still matches `HEAD` (compare the stored hash with `git show HEAD:<path>`).
-  If it differs — dirty working tree, index behind HEAD, symbol moved — degrade to file-level
+  If it differs — a dirty edit to that file, index behind HEAD, symbol moved — degrade to file-level
   history and label every commit `confidence: 'file-level'`. Never claim `exact` for a span that
   no longer matches.
 - Fall back to the indexed `commits`/`commit_files` tables when git is unavailable, the repo is
