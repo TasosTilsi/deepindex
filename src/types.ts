@@ -108,6 +108,8 @@ export interface HealthConfig {
 
 // Phase 2: retrieval
 export interface RetrieveSymbol {
+  /** Symbol id; additive, for consumers that need identity. */
+  id?: number;
   name: string;
   kind: string;
   startLine: number;
@@ -120,6 +122,10 @@ export interface RetrieveHit {
   score: number;
   symbols: RetrieveSymbol[];
   summary: string;
+  /** `symbol_refs` rows located in this file (all occurrence kinds). */
+  usageCount: number;
+  /** Resolved `symbol_refs` rows targeting symbols declared in this file. */
+  callerCount: number;
 }
 
 // Phase 2: repair
