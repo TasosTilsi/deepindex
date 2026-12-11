@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { waitFor } from './helpers/wait.js';
 
 const FIXTURE = resolve(process.cwd(), 'fixtures/sample-repo');
 // A fixed port collides with whatever else is listening (another checkout of this suite, a local
@@ -141,21 +142,24 @@ describe('cli', { timeout: 30_000 }, () => {
         { cwd: process.cwd() }
       );
       try {
-        // Wait for "listening" line.
-        await new Promise<void>((res, rej) => {
-          const onData = (chunk: Buffer) => {
-            const s = chunk.toString();
-            if (s.includes('listening')) {
-              child.stdout?.off('data', onData);
-              res();
+        // Readiness is the server answering, not a stdout line: poll the real
+        // health endpoint, so a socket that is listening but cannot serve fails
+        // here with the condition that was awaited rather than on the first
+        // request.
+        await waitFor(
+          async () => {
+            if (child.exitCode !== null) {
+              throw new Error(`serve child exited early with code=${child.exitCode}`);
             }
-          };
-          child.stdout?.on('data', onData);
-          child.once('exit', (code) =>
-            rej(new Error(`serve child exited early with code=${code}`))
-          );
-          setTimeout(() => rej(new Error('serve startup timeout (5s)')), 5000);
-        });
+            try {
+              const probe = await fetch(`http://127.0.0.1:${SERVE_PORT}/api/health`);
+              return probe.ok;
+            } catch {
+              return false;
+            }
+          },
+          { timeoutMs: 5000, description: 'serve health endpoint' }
+        );
 
         const res = await fetch(`http://127.0.0.1:${SERVE_PORT}/context`, {
           method: 'POST',
@@ -171,10 +175,12 @@ describe('cli', { timeout: 30_000 }, () => {
         expect(Array.isArray(body.neighborhood)).toBe(true);
       } finally {
         child.kill('SIGTERM');
-        await new Promise<void>((r) => {
-          child.once('exit', () => r());
-          setTimeout(r, 1500);
-        });
+        // Poll for the exit instead of sleeping a fixed 1500 ms; timing out is
+        // not a test failure here, it just ends the graceful-shutdown wait.
+        await waitFor(
+          () => child.exitCode !== null || child.signalCode !== null,
+          { timeoutMs: 1500, description: 'serve child exit' }
+        ).catch(() => {});
       }
     }
   );
@@ -213,24 +219,23 @@ describe('cli', { timeout: 30_000 }, () => {
       let stdout = '';
       child.stdout?.on('data', (d) => (stdout += d.toString()));
       try {
-        // Wait for chokidar's initial scan to finish ("watching" signal).
-        await new Promise<void>((res, rej) => {
-          const onData = (chunk: Buffer) => {
-            const s = chunk.toString();
-            if (s.includes('watching')) {
-              child.stdout?.off('data', onData);
-              res();
+        // Ready when chokidar's initial scan has finished ("watching") and the
+        // process is still alive.
+        await waitFor(
+          () => {
+            if (child.exitCode !== null) {
+              throw new Error(`watch child exited early with code=${child.exitCode}`);
             }
-          };
-          child.stdout?.on('data', onData);
-          child.once('exit', (code) =>
-            rej(new Error(`watch child exited early with code=${code}`))
-          );
-          setTimeout(() => rej(new Error('watch ready timeout (5s)')), 5000);
-        });
+            return stdout.includes('watching');
+          },
+          { timeoutMs: 5000, description: 'watch ready' }
+        );
         writeFileSync(join(watchDir, 'f.ts'), 'export const a = 1;\n');
-        // Give it time to debounce + emit.
-        await new Promise((r) => setTimeout(r, 1500));
+        // Don't sleep through the debounce: wait for the event itself.
+        await waitFor(() => stdout.includes('invalidated: f.ts'), {
+          timeoutMs: 5000,
+          description: 'watcher invalidated f.ts',
+        });
         // The watcher is rooted at watchDir, so "invalidated: f.ts" is the
         // expected path (D-04).
         expect(stdout).toContain('invalidated: f.ts');
