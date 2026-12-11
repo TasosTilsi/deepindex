@@ -891,12 +891,23 @@ Expected: FAIL — current code uses `parsed_at` and returns `0.5`.
 - [ ] **Step 3: Bump the version** and ensure release tests pass.
 - [ ] **Step 4: Commit** (`docs: v0.4.0 code intelligence release notes`).
 
-### Task 11.3: Final verification and measurements
+### Task 11.3: Final verification and pre-publish testing matrix
 
-- [ ] **Step 1: Run** `pnpm exec tsc --noEmit && pnpm test && CI=1 pnpm test && pnpm smoke && pnpm --dir dashboard build`.
-- [ ] **Step 2: Measure** cold build time and reference counts on `fixtures/sample-repo` and this repository; confirm the build-time guard (≤ 2× baseline) and record numbers in the release notes.
-- [ ] **Step 3: Check** `npm pack --dry-run` includes the new fixtures/docs it should and excludes databases.
-- [ ] **Step 4: Commit** (`chore(release): verify v0.4.0`).
+Nothing is published to npm until every step below passes. Record commands and exact output in the release report.
+
+- [ ] **Step 1: Static + unit gates.** `pnpm exec tsc --noEmit`; `pnpm exec tsc -p tsconfig.test.json --noEmit`; `pnpm test`; `CI=1 pnpm test` (coverage ≥ 70% lines on `src/`).
+- [ ] **Step 2: Flake check.** Run the full suite twice more back-to-back (`pnpm test` ×2). Any intermittent failure blocks the release; fix the test or the code, do not rerun-until-green.
+- [ ] **Step 3: Smoke + dashboard.** `pnpm smoke` and `pnpm --dir dashboard build`.
+- [ ] **Step 4: Real end-to-end on the fixture repo.** Build a fresh DB, then exercise every new surface against `fixtures/sample-repo` and this repository:
+  - `deepindex index <repo>`, `find`, `usages`, `callers`, `callees`, `impact`, `explain`, `history`, `analyze dead-code|cycles|hotspots|architecture|similar`;
+  - MCP: start the server over stdio and call `find_symbol`, `find_usages`, `call_graph`, `impact`, `explain_symbol`, `symbol_history`, plus one existing tool;
+  - serve: `POST /context` and the new `/api/symbols/search`, `/api/symbol`, `/api/impact`, `/api/architecture`, `/api/hotspots` endpoints;
+  - dashboard: load the built assets and confirm the new views render without console errors.
+- [ ] **Step 5: Tarball install test.** `npm pack`, install the tarball into a fresh temp project with `npm install <tarball>` (and once with `--omit=optional`), then run `deepindex --version`, `index`, `find`, `explain`, and `mcp serve` from the installed binary. Verify `.tree-sitter/*.wasm`, docs, and fixtures needed at runtime are present and no `.db`/`.superpowers` artifacts are shipped.
+- [ ] **Step 6: Upgrade path.** Create a v7-schema store (or use the upgrade test helper), open it with the new build, run `index`, and verify the forced re-parse, refs, edges, health, and all new queries work.
+- [ ] **Step 7: Determinism + performance.** Run the same index twice on identical input and compare ref/edge/fingerprint counts and query results byte-for-byte. Measure cold build time on `fixtures/sample-repo` and this repository; confirm ≤ 2× the 0.3.5 baseline and record the numbers.
+- [ ] **Step 8: Release sanity.** `npm publish --dry-run` lists the intended files; `package.json` version is `0.4.0`; ADR/docs updated; no secrets or local paths in the tarball.
+- [ ] **Step 9: Commit** (`chore(release): verify v0.4.0 pre-publish`).
 
 ---
 
