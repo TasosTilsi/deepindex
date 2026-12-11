@@ -17,6 +17,11 @@ import {
   apiRelations,
   apiEntity,
   apiActivity,
+  apiSymbolSearch,
+  apiSymbol,
+  apiImpact,
+  apiArchitecture,
+  apiHotspots,
   handleApi,
 } from '../src/dashboard/api.js';
 import { registerProject } from '../src/registry.js';
@@ -29,6 +34,7 @@ describe('dashboard api', () => {
   let db: Database.Database;
   let tmpDir: string;
   let GIT_FIXTURE: string;
+  let sampleSymbol: { id: number; name: string };
 
   beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'deepindex-dash-'));
@@ -36,6 +42,9 @@ describe('dashboard api', () => {
     GIT_FIXTURE = createGitFixture();
     gitIndex(db, GIT_FIXTURE);
     await buildGraph(db, SAMPLE_FIXTURE);
+    sampleSymbol = db
+      .prepare('SELECT id, name FROM symbols ORDER BY id LIMIT 1')
+      .get() as { id: number; name: string };
   });
 
   afterAll(() => {
@@ -276,5 +285,93 @@ describe('dashboard api', () => {
     const r = apiProjects(regPath);
     expect(r.projects.length).toBeGreaterThan(0);
     expect(r.projects[0].name).toBe('p1');
+  });
+
+  // --- v0.4.0 code-intelligence surface (Task 8.1) ---
+
+  it('apiSymbolSearch returns typed symbol defs; empty query is empty', () => {
+    const r = apiSymbolSearch(db, sampleSymbol.name);
+    expect(r.symbols.length).toBeGreaterThan(0);
+    const s = r.symbols[0];
+    expect(s).toHaveProperty('id');
+    expect(s).toHaveProperty('path');
+    expect(s).toHaveProperty('startLine');
+    expect(typeof s.exported).toBe('boolean');
+    expect(apiSymbolSearch(db, '   ')).toEqual({ symbols: [] });
+    expect(apiSymbolSearch(db, sampleSymbol.name, 5000).symbols.length).toBeLessThanOrEqual(200);
+  });
+
+  it('apiSymbol returns context for a known id and null for unknown', () => {
+    const ctx = apiSymbol(db, sampleSymbol.id);
+    expect(ctx).not.toBeNull();
+    expect(ctx && 'symbol' in ctx).toBe(true);
+    if (ctx && 'symbol' in ctx) {
+      expect(ctx.symbol.id).toBe(sampleSymbol.id);
+      expect(Array.isArray(ctx.definitions)).toBe(true);
+      expect(ctx.usages).toHaveProperty('items');
+      expect(ctx.callers).toHaveProperty('items');
+      expect(ctx.callees).toHaveProperty('items');
+    }
+    expect(apiSymbol(db, 99_999_999)).toBeNull();
+  });
+
+  it('apiImpact returns a report for a known id and null for unknown', () => {
+    const r = apiImpact(db, sampleSymbol.id);
+    expect(r).not.toBeNull();
+    expect(r).toHaveProperty('breakingChange');
+    expect(Array.isArray(r?.directCallers)).toBe(true);
+    expect(apiImpact(db, 99_999_999)).toBeNull();
+  });
+
+  it('apiArchitecture merges the report with import cycles', () => {
+    const r = apiArchitecture(db, 5);
+    expect(Array.isArray(r.files)).toBe(true);
+    expect(r.files.length).toBeLessThanOrEqual(5);
+    expect(Array.isArray(r.entryPoints)).toBe(true);
+    expect(Array.isArray(r.modules)).toBe(true);
+    expect(Array.isArray(r.cycles)).toBe(true);
+    for (const cycle of r.cycles) {
+      expect(cycle.kind).toBeDefined();
+      expect(Array.isArray(cycle.files)).toBe(true);
+    }
+  });
+
+  it('apiHotspots returns a bounded, scored page', () => {
+    const r = apiHotspots(db, 3);
+    expect(r.total).toBeGreaterThan(0);
+    expect(r.items.length).toBeLessThanOrEqual(3);
+    expect(r.items[0]).toHaveProperty('score');
+    expect(r.items[0].symbol).toHaveProperty('path');
+  });
+
+  it('handleApi routes the symbol and architecture endpoints with 400/404 handling', async () => {
+    const search = await handleApi(db, `/api/symbols/search?q=${encodeURIComponent(sampleSymbol.name)}`);
+    expect(search.status).toBe(200);
+    expect((search.body as { symbols: unknown[] }).symbols.length).toBeGreaterThan(0);
+    const empty = await handleApi(db, '/api/symbols/search?q=');
+    expect(empty.status).toBe(200);
+    expect(empty.body).toEqual({ symbols: [] });
+
+    const sym = await handleApi(db, `/api/symbol?id=${sampleSymbol.id}`);
+    expect(sym.status).toBe(200);
+    expect((await handleApi(db, '/api/symbol?id=not-a-number')).status).toBe(400);
+    expect((await handleApi(db, '/api/symbol?id=99999999')).status).toBe(404);
+
+    expect((await handleApi(db, `/api/impact?id=${sampleSymbol.id}`)).status).toBe(200);
+    expect((await handleApi(db, '/api/impact?id=abc')).status).toBe(400);
+    expect((await handleApi(db, '/api/impact?id=99999999')).status).toBe(404);
+
+    expect((await handleApi(db, '/api/architecture?limit=2')).status).toBe(200);
+    expect((await handleApi(db, '/api/hotspots?limit=2')).status).toBe(200);
+  });
+
+  it('handleApi clamps new-endpoint limits', async () => {
+    const big = await handleApi(db, `/api/symbols/search?q=${encodeURIComponent(sampleSymbol.name)}&limit=9999`);
+    expect(big.status).toBe(200);
+    expect((big.body as { symbols: unknown[] }).symbols.length).toBeLessThanOrEqual(200);
+    const hot = await handleApi(db, '/api/hotspots?limit=-1');
+    expect(hot.status).toBe(200);
+    expect((hot.body as { items: unknown[] }).items.length).toBeLessThanOrEqual(20);
+    expect((await handleApi(db, '/api/architecture?limit=abc')).status).toBe(200);
   });
 });
