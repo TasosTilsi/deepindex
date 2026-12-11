@@ -162,7 +162,11 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
       // its methods are captured too (they are exported with the class). This
       // also covers anonymous `export default class {}` bodies, which have no
       // symbol of their own.
-      if (child.type === 'class_declaration' || child.type === 'class') {
+      if (
+        child.type === 'class_declaration' ||
+        child.type === 'abstract_class_declaration' ||
+        child.type === 'class'
+      ) {
         for (let i = 0; i < child.childCount; i++) {
           const c = child.child(i);
           if (c) collectSymbols(c, out, langKey);
@@ -173,7 +177,14 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
   }
 
   const normalized = config.nodeMap[kind];
-  if (normalized) {
+  // TS/JS `method_definition` also matches object-literal members (`{ m() {} }`).
+  // Those are values, not declarations: emitting one would create a phantom
+  // method carrying the surrounding object's exported state.
+  const objectLiteralMethod =
+    kind === 'method_definition' &&
+    (langKey === 'typescript' || langKey === 'javascript') &&
+    !isClassBodyMethod(node);
+  if (normalized && !objectLiteralMethod) {
     const sym = nodeToSymbol(node, langKey);
     if (sym) out.push(sym);
   } else if (kind === 'lexical_declaration') {
@@ -272,7 +283,28 @@ function isExportedByDefault(node: SyntaxNode, config: LanguageConfig, name: str
 }
 
 function isClassLike(node: SyntaxNode): boolean {
-  return node.type === 'class_declaration' || node.type === 'class' || node.type === 'object';
+  return (
+    node.type === 'class_declaration' ||
+    node.type === 'abstract_class_declaration' ||
+    node.type === 'class' ||
+    // Still a visibility boundary for a class expression nested inside an object literal.
+    node.type === 'object'
+  );
+}
+
+/**
+ * TS/JS `method_definition` is used for both class members and object-literal
+ * members. A method is a declaration only when a `class_body` is reached before
+ * any object literal/pattern.
+ */
+function isClassBodyMethod(node: SyntaxNode): boolean {
+  let cur: SyntaxNode | null = node.parent;
+  while (cur) {
+    if (cur.type === 'class_body') return true;
+    if (cur.type === 'object' || cur.type === 'object_pattern') return false;
+    cur = cur.parent;
+  }
+  return false;
 }
 
 /**

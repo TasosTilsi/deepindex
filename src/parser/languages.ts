@@ -43,6 +43,8 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     extensions: ['.ts', '.tsx', '.mts', '.cts'],
     nodeMap: {
       'class_declaration': 'class',
+      // Abstract classes declare a type whose methods are still real symbols.
+      'abstract_class_declaration': 'class',
       'function_declaration': 'method',
       // Methods, including constructors, are `method_definition` in the TS grammar.
       'method_definition': 'method',
@@ -131,7 +133,8 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     },
     nameFields: ['name'],
     callNodes: ['call_expression'],
-    referenceNodes: ['identifier', 'type_identifier'],
+    // `field_identifier` covers selectors (`x.M`) and method-declaration names.
+    referenceNodes: ['identifier', 'type_identifier', 'field_identifier'],
     importNodes: ['import_declaration'],
   },
   rust: {
@@ -183,7 +186,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'scoped_call_expression',
       'object_creation_expression',
     ],
-    referenceNodes: ['name', 'qualified_name'],
+    referenceNodes: ['name'],
     importNodes: [
       'require_expression',
       'require_once_expression',
@@ -219,7 +222,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     },
     nameFields: ['name'],
     callNodes: ['invocation_expression', 'object_creation_expression'],
-    referenceNodes: ['identifier', 'generic_name'],
+    referenceNodes: ['identifier'],
     importNodes: ['using_directive'],
   },
   swift: {

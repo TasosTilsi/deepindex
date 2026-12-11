@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { parseFile } from '../src/graph/parse.js';
+import { LANGUAGE_CONFIGS } from '../src/parser/languages.js';
 
 describe('declaration name spans', () => {
   it('records the declaration-name span', async () => {
@@ -74,6 +75,35 @@ describe('method symbols', () => {
     expect(method.exported).toBe(true);
   });
 
+  it('captures an exported abstract class and its exported methods', async () => {
+    const src = 'export abstract class Base {\n  run() { return 1; }\n}\n';
+    const { symbols } = await parseFile('a.ts', src, '.ts');
+    const cls = symbols.find((s) => s.name === 'Base')!;
+    const method = symbols.find((s) => s.name === 'run')!;
+    expect(cls).toBeDefined();
+    expect(cls.kind).toBe('class');
+    expect(cls.exported).toBe(true);
+    expect(method).toBeDefined();
+    expect(method.exported).toBe(true);
+  });
+
+  it('does not mark a method of a non-exported abstract class exported', async () => {
+    const src = 'abstract class Base {\n  run() { return 1; }\n}\n';
+    const { symbols } = await parseFile('a.ts', src, '.ts');
+    const cls = symbols.find((s) => s.name === 'Base')!;
+    const method = symbols.find((s) => s.name === 'run')!;
+    expect(cls).toBeDefined();
+    expect(method).toBeDefined();
+    expect(method.exported).toBe(false);
+  });
+
+  it('does not emit object-literal methods as phantom symbols', async () => {
+    const src = 'const o = { helper() { return 1; } };\nfoo({ m() {} });\n';
+    const { symbols } = await parseFile('a.ts', src, '.ts');
+    expect(symbols.some((s) => s.name === 'helper')).toBe(false);
+    expect(symbols.some((s) => s.name === 'm')).toBe(false);
+  });
+
   it('does not mark a method of a non-exported TS class exported', async () => {
     const src = 'class Hidden {\n  run() { return 1; }\n}\n';
     const { symbols } = await parseFile('a.ts', src, '.ts');
@@ -93,5 +123,22 @@ describe('method symbols', () => {
     expect(hidden).toBeDefined();
     expect(hidden.kind).toBe('method');
     expect(hidden.exported).toBe(false);
+  });
+});
+
+describe('language reference config', () => {
+  it('lists atomic reference node types, never composite wrappers', () => {
+    const wrappers = new Set(['generic_name', 'qualified_name']);
+    for (const [lang, cfg] of Object.entries(LANGUAGE_CONFIGS)) {
+      for (const nodeType of cfg.referenceNodes ?? []) {
+        expect(wrappers.has(nodeType), `${lang} referenceNodes must not contain ${nodeType}`).toBe(
+          false
+        );
+      }
+    }
+  });
+
+  it('seeds Go selector fields as references', () => {
+    expect(LANGUAGE_CONFIGS.go.referenceNodes).toContain('field_identifier');
   });
 });
