@@ -14,6 +14,7 @@ import type {
   Page,
   ReferenceKind,
   ResolutionConfidence,
+  SimilarSymbol,
   SymbolDef,
   TestHit,
 } from '../types.js';
@@ -846,5 +847,102 @@ export function coChange(
       count: row.count,
       support: commitsTouchingInput === 0 ? 0 : row.count / commitsTouchingInput,
     }));
+  return { total, items, omitted: total - items.length };
+}
+
+// ---------------------------------------------------------------------------
+// Similar symbols (SimHash fingerprints).
+
+export interface SimilarSymbolsOptions {
+  /** Minimum similarity. Defaults to 0.7; negative/invalid values fall back. */
+  threshold?: number;
+  /** Maximum rows returned. Defaults to 20, clamped to 200. */
+  limit?: number;
+  /** Rows skipped. Defaults to 0. */
+  offset?: number;
+}
+
+const DEFAULT_SIMILARITY_THRESHOLD = 0.7;
+const HASH_BITS = 64;
+
+function normalizeThreshold(threshold: number | undefined): number {
+  if (
+    threshold === undefined ||
+    !Number.isFinite(threshold) ||
+    threshold < 0
+  ) {
+    return DEFAULT_SIMILARITY_THRESHOLD;
+  }
+  return Math.min(threshold, 1);
+}
+
+function parseHash(hash: string): bigint | null {
+  const normalized = hash.trim().toLowerCase().replace(/^0x/, '');
+  if (!/^[0-9a-f]{1,16}$/.test(normalized)) return null;
+  return BigInt(`0x${normalized}`);
+}
+
+function hamming64(left: bigint, right: bigint): number {
+  let bits = left ^ right;
+  let distance = 0;
+  while (bits > 0n) {
+    distance += Number(bits & 1n);
+    bits >>= 1n;
+  }
+  return distance;
+}
+
+/**
+ * Symbols whose stored 64-bit SimHash fingerprint is similar to the target's.
+ *
+ * `similarity = 1 - hamming64(a, b) / 64`; the target is always excluded, the
+ * default threshold is 0.7 and results are ordered by similarity desc, then path
+ * and id. Ambiguous, unknown or fingerprint-less targets return an empty page.
+ */
+export function similarSymbols(
+  db: Database.Database,
+  target: string | number,
+  opts: SimilarSymbolsOptions = {}
+): Page<SimilarSymbol> {
+  const resolution = resolveSymbolTarget(db, target);
+  if (resolution.kind !== 'symbol') return emptyPage();
+
+  const targetRow = db
+    .prepare('SELECT hash FROM symbol_fingerprints WHERE symbol_id = ?')
+    .get(resolution.symbol.id) as { hash: string } | undefined;
+  if (targetRow === undefined) return emptyPage();
+  const targetHash = parseHash(targetRow.hash);
+  if (targetHash === null) return emptyPage();
+
+  const rows = db
+    .prepare(
+      `SELECT sf.hash AS hash, ${SYMBOL_COLUMNS}
+         FROM symbol_fingerprints sf
+         JOIN symbols s ON s.id = sf.symbol_id
+         JOIN files f ON f.id = s.file_id
+        WHERE sf.symbol_id != ?
+        ORDER BY s.id ASC`
+    )
+    .all(resolution.symbol.id) as (SymbolRow & { hash: string })[];
+
+  const threshold = normalizeThreshold(opts.threshold);
+  const hits: SimilarSymbol[] = [];
+  for (const row of rows) {
+    const hash = parseHash(row.hash);
+    if (hash === null) continue;
+    const similarity = 1 - hamming64(targetHash, hash) / HASH_BITS;
+    if (similarity >= threshold) hits.push({ symbol: mapSymbol(row), similarity });
+  }
+
+  hits.sort((a, b) => {
+    if (a.similarity !== b.similarity) return b.similarity - a.similarity;
+    return compareSymbolPathId(a.symbol, b.symbol);
+  });
+
+  const total = hits.length;
+  const items = hits.slice(
+    normalizeOffset(opts.offset),
+    normalizeOffset(opts.offset) + normalizeLimit(opts.limit)
+  );
   return { total, items, omitted: total - items.length };
 }

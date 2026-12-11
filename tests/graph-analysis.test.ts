@@ -17,6 +17,7 @@ import {
   hotspots,
   architecture,
   coChange,
+  similarSymbols,
 } from '../src/graph/analysis.js';
 
 describe('impact (task 3.1)', () => {
@@ -575,6 +576,83 @@ describe('coChange (task 3.3)', () => {
     fixture();
 
     expect(coChange(db, 'src/missing.ts')).toEqual({
+      total: 0,
+      items: [],
+      omitted: 0,
+    });
+  });
+});
+
+describe('similarSymbols (task 3.4)', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function addFingerprint(symbolId: number, hash: string): void {
+    db.prepare(
+      'INSERT INTO symbol_fingerprints (symbol_id, hash, token_count) VALUES (?, ?, ?)'
+    ).run(symbolId, hash, 10);
+  }
+
+  function fixture(): number {
+    const target = addSymbol(db, addFile(db, 'src/a.ts'), 'target');
+    addFingerprint(target, '0000000000000000');
+    addFingerprint(addSymbol(db, addFile(db, 'src/b.ts'), 'identical'), '0000000000000000');
+    addFingerprint(addSymbol(db, addFile(db, 'src/aa.ts'), 'nearA'), '0000000000000001');
+    addFingerprint(addSymbol(db, addFile(db, 'src/c.ts'), 'nearC'), '0000000000000001');
+    addFingerprint(addSymbol(db, addFile(db, 'src/far.ts'), 'far'), 'ffffffffffffffff');
+    addFingerprint(addSymbol(db, addFile(db, 'src/below.ts'), 'below'), '00000000000fffff');
+    return target;
+  }
+
+  it('scores identical and one-bit-different hashes and excludes the target', () => {
+    fixture();
+
+    const page = similarSymbols(db, 'target');
+
+    expect(page.total).toBe(3);
+    expect(page.omitted).toBe(0);
+    expect(page.items.map((hit) => [hit.symbol.name, hit.similarity])).toEqual([
+      ['identical', 1],
+      ['nearA', 63 / 64],
+      ['nearC', 63 / 64],
+    ]);
+    expect(page.items.some((hit) => hit.symbol.name === 'target')).toBe(false);
+  });
+
+  it('honours a custom threshold and paging', () => {
+    fixture();
+
+    const strict = similarSymbols(db, 'target', { threshold: 0.99 });
+    expect(strict.total).toBe(1);
+    expect(strict.items.map((hit) => hit.symbol.name)).toEqual(['identical']);
+
+    const loose = similarSymbols(db, 'target', { threshold: 0.68 });
+    expect(loose.total).toBe(4);
+    expect(loose.items.map((hit) => hit.symbol.name)).toContain('below');
+
+    const first = similarSymbols(db, 'target', { limit: 2 });
+    expect(first.total).toBe(3);
+    expect(first.items).toHaveLength(2);
+    expect(first.omitted).toBe(1);
+  });
+
+  it('returns an empty page for ambiguous, unknown and fingerprint-less targets', () => {
+    const a = addFile(db, 'src/x.ts');
+    const b = addFile(db, 'src/y.ts');
+    addSymbol(db, a, 'dup');
+    addSymbol(db, b, 'dup');
+    addSymbol(db, a, 'noFingerprint');
+
+    expect(similarSymbols(db, 'dup')).toEqual({ total: 0, items: [], omitted: 0 });
+    expect(similarSymbols(db, 'missing')).toEqual({ total: 0, items: [], omitted: 0 });
+    expect(similarSymbols(db, 'noFingerprint')).toEqual({
       total: 0,
       items: [],
       omitted: 0,
