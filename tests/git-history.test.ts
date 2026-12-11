@@ -91,13 +91,43 @@ describe('fetchSymbolLog', () => {
     expect(log.some((c) => c.change === 'introduced')).toBe(true);
   });
 
-  it('caps the result at limit', () => {
-    const log = fetchSymbolLog(repo, 'src/math.ts', 1, 1, 1);
-    expect(log).toHaveLength(1);
-    expect(log[0].message).toBe('fix: adjust add body');
+  it('labels a capital-Revert subject as reverted (case-insensitive)', () => {
+    const upperRepo = createRepo();
+    cleanup.push(upperRepo);
+    commitFile(upperRepo, 'src/div.ts', 'export function div(a: number, b: number) { return a / b; }\n', 'feat: add div function');
+    commitFile(upperRepo, 'src/div.ts', 'export function div(a: number, b: number) { return a / b / 1; }\n', 'Revert: undo div tweak');
+
+    const log = fetchSymbolLog(upperRepo, 'src/div.ts', 1, 1);
+    expect(log).toHaveLength(2);
+    expect(log[0]).toMatchObject({ message: 'Revert: undo div tweak', change: 'reverted' });
+    expect(log[1].change).toBe('introduced');
   });
 
-  it('defaults the limit to 50', () => {
+  it('reads a multi-line span (endLine > startLine)', () => {
+    const multiRepo = createRepo();
+    cleanup.push(multiRepo);
+    const sumV1 = 'export function sum(a: number, b: number) {\n  return a + b;\n}\n';
+    const sumV2 = 'export function sum(a: number, b: number) {\n  return a + b + 0;\n}\n';
+    commitFile(multiRepo, 'src/sum.ts', sumV1, 'feat: add sum function');
+    commitFile(multiRepo, 'src/sum.ts', sumV2, 'fix: adjust sum body');
+    commitFile(multiRepo, 'src/sum-unrelated.ts', 'export const unrelated = 1;\n', 'chore: unrelated file');
+
+    const log = fetchSymbolLog(multiRepo, 'src/sum.ts', 1, 3);
+    expect(log).toHaveLength(2);
+    expect(log[0]).toMatchObject({ message: 'fix: adjust sum body', change: 'modified' });
+    expect(log[1]).toMatchObject({ message: 'feat: add sum function', change: 'introduced' });
+  });
+
+  it('caps the result at limit without mislabelling a truncated oldest commit as introduced', () => {
+    const log = fetchSymbolLog(repo, 'src/math.ts', 1, 1, 1);
+    expect(log).toHaveLength(1);
+    expect(log[0]).toMatchObject({ message: 'fix: adjust add body', change: 'modified' });
+    // The same span read in full still labels its oldest commit introduced.
+    const full = fetchSymbolLog(repo, 'src/math.ts', 1, 1);
+    expect(full[full.length - 1].change).toBe('introduced');
+  });
+
+  it('defaults the limit to 50 and treats non-positive/non-finite limits as the default', () => {
     // A repo with more than 50 touching commits must not return all of them.
     const many = createRepo();
     cleanup.push(many);
@@ -105,8 +135,31 @@ describe('fetchSymbolLog', () => {
     for (let i = 1; i <= 55; i++) {
       commitFile(many, 'src/many.ts', `export const value = ${i};\n`, `chore: bump value ${i}`);
     }
-    const log = fetchSymbolLog(many, 'src/many.ts', 1, 1);
-    expect(log).toHaveLength(50);
+    expect(fetchSymbolLog(many, 'src/many.ts', 1, 1)).toHaveLength(50);
+    expect(fetchSymbolLog(many, 'src/many.ts', 1, 1, 0)).toHaveLength(50);
+    expect(fetchSymbolLog(many, 'src/many.ts', 1, 1, -3)).toHaveLength(50);
+    expect(fetchSymbolLog(many, 'src/many.ts', 1, 1, Number.NaN)).toHaveLength(50);
+    expect(fetchSymbolLog(many, 'src/many.ts', 1, 1, Number.POSITIVE_INFINITY)).toHaveLength(50);
+  });
+
+  it('accepts SHA-256 commit ids', (ctx) => {
+    const root = mkdtempSync(join(tmpdir(), 'deepindex-history-sha256-'));
+    cleanup.push(root);
+    mkdirSync(join(root, 'src'), { recursive: true });
+    try {
+      git(root, ['init', '-q', '-b', 'main', '--object-format=sha256']);
+    } catch {
+      ctx.skip();
+      return;
+    }
+    git(root, ['config', 'user.email', 'history@example.com']);
+    git(root, ['config', 'user.name', AUTHOR]);
+    commitFile(root, 'src/hash.ts', 'export const hash = 1;\n', 'feat: add hash');
+
+    const log = fetchSymbolLog(root, 'src/hash.ts', 1, 1);
+    expect(log).toHaveLength(1);
+    expect(log[0].sha).toMatch(/^[0-9a-f]{64}$/);
+    expect(log[0].change).toBe('introduced');
   });
 
   it('returns [] for a non-git directory without throwing', () => {

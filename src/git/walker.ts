@@ -158,6 +158,11 @@ export const SYMBOL_LOG_DEFAULT_LIMIT = 50;
  * `--no-patch` keeps the headers and drops the patches (validated on git 2.47.3) and
  * the line scan below also ignores any non-header lines, so either shape parses.
  *
+ * `introduced` means the oldest RETURNED commit is the start of the tracked span:
+ * when `limit` truncates a longer history, that commit is labelled `modified`
+ * instead, because older history exists. Non-finite and non-positive limits fall
+ * back to the default; a positive limit caps the result.
+ *
  * Never throws: missing path, non-git directory, shallow history and rename edge
  * cases all return `[]`.
  */
@@ -170,14 +175,17 @@ export function fetchSymbolLog(
 ): RawSymbolCommit[] {
   if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return [];
   if (startLine < 1 || endLine < startLine) return [];
-  if (!Number.isFinite(limit)) return [];
-  const cap = Math.floor(limit);
-  if (cap < 1) return [];
+  const cap =
+    Number.isFinite(limit) && limit > 0
+      ? Math.max(1, Math.floor(limit))
+      : SYMBOL_LOG_DEFAULT_LIMIT;
 
+  // Ask git for one extra commit so a full page tells us whether older history
+  // exists: if it does, the oldest commit we return is not the introduction.
   const raw = git(repoRoot, [
     'log',
     '-n',
-    String(cap),
+    String(cap + 1),
     '--no-patch',
     '--format=%H%x1f%an%x1f%aI%x1f%s',
     '-L',
@@ -189,11 +197,12 @@ export function fetchSymbolLog(
   const parsed: Array<Omit<RawSymbolCommit, 'change'>> = [];
   for (const line of raw.split('\n')) {
     // A header line is sha \x1f author \x1f ISO date \x1f subject. Patch lines have
-    // no \x1f (or too few fields) and their first field is not a 40-hex sha.
+    // no \x1f (or too few fields) and their first field is not a commit id. Both
+    // SHA-1 (40 hex) and SHA-256 (64 hex) repositories are accepted.
     const fields = line.split('\x1f');
     if (fields.length < 4) continue;
     const sha = fields[0] ?? '';
-    if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(sha)) continue;
     parsed.push({
       sha,
       author: fields[1] ?? '',
@@ -202,11 +211,12 @@ export function fetchSymbolLog(
     });
   }
 
+  const truncated = parsed.length > cap;
   const capped = parsed.slice(0, cap);
   return capped.map((commit, index) => {
     let change: RawSymbolCommit['change'];
     if (/^revert/i.test(commit.message)) change = 'reverted';
-    else if (index === capped.length - 1) change = 'introduced';
+    else if (index === capped.length - 1) change = truncated ? 'modified' : 'introduced';
     else change = 'modified';
     return { ...commit, change };
   });
