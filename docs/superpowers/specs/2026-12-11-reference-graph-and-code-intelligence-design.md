@@ -1,8 +1,8 @@
 # DeepIndex v0.4.0 — Reference Graph & Code Intelligence
 
 **Date:** 2026-12-11
-**Status:** Proposed — pending human approval
-**Target release:** `0.4.0` (schema v8)
+**Status:** Implemented — shipped in `0.4.0` (schema v8)
+**Release:** `0.4.0`
 
 ## Intent
 
@@ -295,13 +295,13 @@ export interface ImpactReport {
   affectedFiles: { path: string; reason: 'caller' | 'importer' }[];
   affectedTests: { path: string; reason: string }[];
   exportedSurface: boolean;          // exported/public
-  crossModule: boolean;              // callers outside the symbol's directory
+  crossModule: boolean;              // callers in a different two-segment module
   breakingChange: 'likely' | 'possible' | 'unlikely';
   confidence: ResolutionConfidence;  // weakest link in the chain
 }
 export function impact(db, symbol, opts?): ImpactReport;
 export function testsFor(db, symbol, opts?): { tests: { path: string; reason: string }[] };
-export function deadCode(db, opts?): { symbols: SymbolDef[]; reason: string }[];
+export function deadCode(db, opts?): Page<DeadSymbol>; // one symbol per entry; limit/offset page, total counts symbols
 export function findCycles(db, opts?): { files: string[]; kind: 'import' | 'call' }[];
 export function hotspots(db, opts?): { symbol: SymbolDef; score: number; fanIn: number;
   complexity: number; churn: number }[];
@@ -317,7 +317,7 @@ export function similarSymbols(db, symbol, opts?): { symbol: SymbolDef; similari
 **Classification semantics** (fixed, documented, deterministic):
 
 - `breakingChange: 'likely'` — exported/public symbol with any transitive caller in a different
-  top-level module (first path segment) or in a conventional entry/route file.
+  module (first two path segments; `.` for root files) or in a conventional entry/route file.
 - `breakingChange: 'possible'` — exported/public with same-module callers, or callers whose
   resolution confidence is `heuristic`.
 - `breakingChange: 'unlikely'` — unexported, or all callers in the same file.
@@ -390,7 +390,7 @@ export interface ExplainResult {
   requirements: string[];
   risk: { level: 'low' | 'medium' | 'high'; reasons: string[] };
   confidence: ResolutionConfidence;
-  budget: { usedTokens: number; truncated: boolean };
+  budget: { usedTokens: number; truncated: boolean; dropped?: Record<string, number> };
 }
 export function explain(db, repoRoot, target, opts?): ExplainResult;
 ```
@@ -399,8 +399,11 @@ export function explain(db, repoRoot, target, opts?): ExplainResult;
 - **History is on by default** (10 commits), because the acceptance criterion is a single call that
   answers *why*; callers that need speed pass `history: false` / `--no-history`. The MCP tool and
   CLI flag expose the same default.
-- Token budget approximated as `chars / 4`; default 4,000, hard cap 20,000. Snippets off by
-  default; when on, line-anchored and capped to 3 lines per hit.
+- Token budget approximated as `chars / 4`; default 4,000, hard cap 20,000. The mandatory skeleton
+  is measured first and may exceed a tiny budget (then `truncated: true` with the truthful cost).
+  `usedTokens` is the real serialized cost excluding the `budget` field; `dropped` records how many
+  items each section lost. Snippets off by default; when on, line-anchored and capped to 3 lines
+  per hit.
 - `explain` is read-only and may call `syncSafe` in the MCP handler, as existing tools do.
 
 ## Surface changes
@@ -445,7 +448,7 @@ New verbs (each with `--json`, paging, and stable ordering):
 - Symbol detail panel: definitions, usages, callers/callees, impact summary, history timeline.
 - Search view: symbol hits alongside existing entity/file hits (additive).
 - New Architecture view: entry points, module dependency map, cycles, hotspots.
-- New read-only endpoints: `/api/symbols/search`, `/api/symbol`, `/api/impact`,
+- New read-only endpoints: `/api/symbols/search`, `/api/symbol`, `/api/impact`, `/api/history`,
   `/api/architecture`, `/api/hotspots`. Existing endpoints unchanged.
 - No write endpoints; no new runtime dependencies.
 

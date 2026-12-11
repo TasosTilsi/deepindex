@@ -4,11 +4,12 @@
 
 DeepIndex is a **context engineering framework** for AI coding harnesses. It turns a repository into a persistent, queryable, self-repairing knowledge store. The core idea: **deterministic-first, LLM-optional** — all indexing and retrieval works without an LLM; LLM is configurable enrichment only.
 
-The system is built around a **single SQLite database** (schema v7) that holds three interlinked knowledge layers:
+The system is built around a **single SQLite database** (schema v8) that holds four interlinked knowledge layers:
 
-1. **Symbol/import graph** — what the code is.
+1. **Symbol/import/reference graph** — what the code is, where it is used, and what calls what.
 2. **Data-flow graph** — how data moves through the code.
 3. **Temporal knowledge graph** — why the code is the way it is (from git history).
+4. **Code-intelligence views** — impact, tests, dead exports, cycles, hotspots, architecture, similar symbols, and budgeted explanations computed from the layers above.
 
 ---
 
@@ -31,7 +32,7 @@ The system is built around a **single SQLite database** (schema v7) that holds t
         └───────────────┴──────────┬───────────┴────────────────┘
                                    │
                           ┌────────▼────────┐
-                          │   SQLite (v5)   │
+                          │   SQLite (v8)   │
                           │  one .db store  │
                           └─────────────────┘
 ```
@@ -40,22 +41,24 @@ The system is built around a **single SQLite database** (schema v7) that holds t
 
 | Interface | Description |
 |-----------|-------------|
-| **CLI** | `deepindex` — all verbs (index, retrieve, health, signal, repair, serve, watch, search, mcp, install; `git-index`/`git-sync`/`sync-requirements`/`check-req-coverage`/`build-graph` and the data-flow verbs are hidden helpers — see USAGE). |
+| **CLI** | `deepindex` — all verbs (index, retrieve, health, signal, repair, serve, watch, search, mcp, install; code-intelligence verbs `find`/`usages`/`callers`/`callees`/`impact`/`explain`/`history`/`analyze`; `git-index`/`git-sync`/`sync-requirements`/`check-req-coverage`/`build-graph` and the data-flow verbs are hidden helpers — see USAGE). |
 | **HTTP server** | `deepindex serve` — POST `/context` (adapter), GET `/api/*` (dashboard), GET `/` (dashboard static). |
 | **Adapter** | Pure-function `adaptClaudeCode` — returns merged context (symbols + data-flow + entities). |
-| **MCP server** | 7 read-only tools over the merged store (stdio, stderr-only logging). |
+| **MCP server** | 13 read-only tools over the merged store (stdio, stderr-only logging, sync-on-read). |
 | **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session lifecycle integration. |
-| **Dashboard** | React + Vite read-only web dashboard (5 views). |
+| **Dashboard** | React + Vite read-only web dashboard (9 views, including Symbols detail/timeline and Architecture). |
 
 ---
 
-## Data Model (SQLite schema v7)
+## Data Model (SQLite schema v8)
 
-### Symbol/import graph
-- **`files`** — repo-relative path (unique), sha256 hash, mtime, size, language.
-- **`symbols`** — name, kind, start/end line, exported, complexity, `file_id` FK.
-- **`imports`** — source, resolved flag, `resolved_file_id` FK.
-- **`edges`** — `from_symbol_id` → `to_symbol_id`, kind (imports/calls/extends).
+### Symbol/import/reference graph
+- **`files`** — repo-relative path (unique), sha256 hash, mtime, size, language, `checked_at` (monotonic freshness).
+- **`symbols`** — name, kind, start/end line, exported, complexity, docstring, `file_id` FK.
+- **`imports`** — source, resolved flag, `resolved_file_id` FK, external classification.
+- **`edges`** — `from_symbol_id` → `to_symbol_id`, kind (`imports`/`calls`/`extends`/`implements`), unique on the triple.
+- **`symbol_refs`** — one row per identifier occurrence of an indexed name: kind, span, optional enclosing/from symbol, `receiver`, `receiver_type`, resolved `target_symbol_id`, `confidence` (`exact`/`heuristic`/`unresolved`).
+- **`symbol_fingerprints`** — per-symbol 64-bit SimHash and token count; no source bodies.
 - **`requirement_code_links`** — `symbol_id` ↔ `req_id` (from `@req` annotations).
 
 ### Data-flow
@@ -90,11 +93,27 @@ Entity search uses **FTS5** (`searchEntities`) with query sanitization (`ftsQuer
 
 ---
 
+## Code Intelligence
+
+Built from `symbol_refs` + `edges`; every surface shares the same read-only query core.
+
+- **Extraction** — tree-sitter walk per file using each language's `callNodes`/`referenceNodes`/`importNodes`. Call, construction, and inheritance occurrences are stored for every parsed file; other usages are name-filtered. Declaration names and import subtrees are excluded. Methods are captured where the grammar exposes them. Raw occurrences are capped at 20,000 per file.
+- **Resolution** — deterministic: same-file or uniquely-imported = `exact`; unique exported global or receiver-typed method = `heuristic`; otherwise `unresolved` (never guessed). Re-resolved on every build; a symbol-name-set change triggers one reference-only sweep over unchanged files.
+- **Target grammar** — `123` / `#123`, `path/to/file.ts:name` / `path#name`, `name`, or `Class.method`. Ambiguous bare names return candidates; no surface picks one silently.
+- **Query** — `findSymbols`, `symbolContext`, `callers`, `callees`, `callPath`.
+- **Analysis** — `impact` (direct/transitive callers, affected files/tests, breaking-change signal), `testsFor`, `deadCode`, `findCycles` (Tarjan SCC over resolved imports), `hotspots`, `architecture`, `coChange`, `similarSymbols`. `breakingChange` is `likely` for an exported symbol with a caller in another module, `possible` for same-module or heuristic callers, `unlikely` otherwise. Modules use the **first two path segments** (`.` for root files). `hotspots.score = fanIn × complexity × (1 + churn)`. Dead-code findings exclude entry points and files nothing imports, and cannot see dynamic/reflective use; re-export barrels can produce false positives.
+- **Paging** — every list is a `Page<T> = { total, items, omitted }`. `omitted` counts every matching row not on this page, including rows before `offset`; it is `total − items.length`.
+- **History** — `symbolHistory` uses `git log -L` over the indexed span only while the stored file hash equals `HEAD` and the repo is not shallow; dirty/behind/moved/shallow/non-git degrades to indexed file-level history (`confidence: 'file-level'`). `authors`/`firstSeen`/`lastChanged` describe the full known history, not the returned page. `explain` asks for 10 commits by default.
+- **Explain** — fixed section order, history on by default, snippets off by default. Budget is approximated as `chars / 4`, default 4,000, hard cap 20,000. The mandatory skeleton is measured first and may exceed a tiny budget; `budget.usedTokens` is the real serialized cost excluding the `budget` field, and `budget.dropped` records per-section cuts. `truncated` is true when any section was cut or the skeleton alone is over budget.
+- **Pruning** — the walk is authoritative. A zero-file walk is refused, and a walk that would remove more than 75% of a store of at least 20 files is refused with a warning (partial/transient walks must not wipe the index).
+
+---
+
 ## Health & Repair
 
 ### Health score
 Deterministic score (0–100) from four dimensions:
-- **Freshness** — how current the index is.
+- **Freshness** — share of indexed files checked within the last 24h (`files.checked_at`); an empty store scores `1.0`.
 - **Consistency** — import resolution, broken imports.
 - **Coverage** — how much of the repo is indexed.
 - **Confidence** — test/lint/coverage signals.
@@ -123,7 +142,7 @@ The score gates LLM calls: below a threshold, repair runs.
 
 ## Phases
 
-The project was built in 7 GSD phases:
+The project was built in 9 GSD phases:
 
 | Phase | Deliverable |
 |-------|-------------|
@@ -134,6 +153,8 @@ The project was built in 7 GSD phases:
 | 5 | Merge: Git-History Knowledge Graph |
 | 6 | Merge: Unified Interfaces (MCP, hooks, CLI/HTTP) |
 | 7 | UI Dashboard |
+| 8 | Semantic retrieval & embeddings (hybrid search) |
+| 9 | Reference graph & code intelligence (schema v8, 0.4.0) |
 
 ---
 

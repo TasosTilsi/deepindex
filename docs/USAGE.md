@@ -12,16 +12,30 @@ The `deepindex` binary is the CLI. It reads/writes a single SQLite database (def
 
 ## Upgrading
 
-The import classification (which specifiers count as broken) is written when a file is
-parsed, and the incremental indexer skips files whose hash is unchanged. After upgrading:
+**0.4.0 (schema v8) needs no manual rebuild.** Opening an older store marks it stale, and the
+next build re-parses every file once so raw reference occurrences exist. The same build then
+resolves them; later builds are incremental again. `deepindex index . --rebuild` remains an
+optional escape hatch, not an upgrade step:
 
 ```bash
-deepindex index . --rebuild
+deepindex index .
 ```
 
-Without it an existing index keeps the previous readings: on one repository an incremental
-re-index left 310 imports unresolved where a full rebuild left 1, and the score reflected
-the stale rows rather than the code.
+Sanctioned meaning changes in 0.4.0 (each documented and tested):
+
+- `health.dimensions.freshness` now reads `files.checked_at` — the share of indexed files
+  checked within the last 24h. An empty store scores `1.0` (previously `parsed_at` with a `0.5`
+  fallback).
+- Derived git relationships are capped at **200 per file**, so very large histories write fewer
+  `relates_to`/`fixes` rows.
+- **Method symbols are now captured** (TypeScript/JavaScript, Go, and where a grammar exposes
+  them), so symbol counts, retrieve seeds, dashboard counts, and call edges rise.
+
+Existing `retrieve`, `search`, `semantic_search`, CLI, MCP, and dashboard output shapes stay
+backward compatible; the new fields and surfaces are additive.
+
+The older note about import classification still applies if you jump from a pre-0.3.5 store:
+that fix is also covered by the forced re-parse above, so no separate `--rebuild` is required.
 
 ## Indexing
 
@@ -36,6 +50,105 @@ deepindex index <repo> --rebuild
 `deepindex index` walks the repo, parses supported files via tree-sitter, and populates the SQLite store. Re-running skips unchanged files (hash-based invalidation). **It also indexes git history** into the knowledge graph (entities + backlinks) in the same pass.
 
 **Supported languages (32):** TypeScript, JavaScript, Python, Java, C, C++, Go, Rust, PHP, Ruby, C#, Swift, Kotlin, Scala, Bash, Dart, Lua, Elixir, Objective-C, HTML, CSS, JSON, YAML, Markdown, Vue, Svelte, Perl, R, Haskell, Clojure, Erlang, Zig.
+
+## Code Intelligence
+
+`deepindex index` also extracts raw symbol occurrences and resolves them into a reference/call
+graph. The new verbs read that graph. Every verb is read-only, deterministic, uses the same
+symbol-target grammar, and accepts `--json` for machine output.
+
+**Target grammar** (`<symbol>` below): a numeric id (`123` or `#123`), a path-qualified name
+(`src/config.ts:parseConfig` or `src/config.ts#parseConfig`), a bare name, or `Class.method`.
+A bare name with more than one definition is reported as **ambiguous with its candidates**;
+no verb silently picks one.
+
+| Verb | What it answers |
+|------|-----------------|
+| `deepindex find <query>` | Ranked symbol declarations matching a name/substring. |
+| `deepindex usages <symbol>` | Resolved occurrences (path, line, column, kind, enclosing symbol, receiver, confidence). `--calls-only` keeps call/new/jsx occurrences. |
+| `deepindex callers <symbol>` | Direct callers over the resolved call graph. |
+| `deepindex callees <symbol>` | Direct callees over the resolved call graph. |
+| `deepindex impact <symbol>` | Blast radius: direct/transitive callers, affected files and tests, breaking-change signal. `--depth` defaults to 3 (max 10). |
+| `deepindex explain <symbol>` | One budgeted composite answer: definitions, usages, callers, callees, impact, risk, data-flow, requirements, and history. |
+| `deepindex history <target>` | Symbol timeline plus linked decisions/bugs/patterns/requirements. `--path` treats the target as a file path. |
+| `deepindex analyze <kind> [target]` | `dead-code`, `cycles`, `hotspots`, `architecture`, or `similar <symbol>`. |
+
+```bash
+deepindex find parseConfig --limit 5 --json
+deepindex usages parseConfig --limit 20 --offset 0
+deepindex callers parseConfig
+deepindex impact parseConfig --depth 3
+deepindex explain parseConfig --budget 4000 --json
+deepindex explain parseConfig --no-history
+deepindex history src/config.ts --path
+deepindex analyze hotspots --limit 20
+deepindex analyze architecture --json
+deepindex analyze similar parseConfig
+```
+
+`find`/`usages`/`callers`/`callees`/`impact`/`history`/`analyze` page their results; `find` and
+the analysis pages clamp `--limit` to the same bounded ranges as the library API.
+
+### Confidence: no false certainty
+
+Each resolved link is labelled:
+
+- **`exact`** — same-file definition, or a definition reached through a resolved import.
+- **`heuristic`** — a unique global name, or a receiver-based method match. Plausible, not
+  proven.
+- **`unresolved`** — no safe target. Stored, but never returned as a caller.
+
+Callers/callees walk only resolved call/construction/inheritance occurrences. Unsupported
+constructs and languages without call-node config degrade to identifier occurrences or to
+nothing — never to guessed calls. Methods are captured where the grammar exposes them, so
+member calls can resolve. `impact` reports the weakest link in the chain and `explain` reports
+the weakest confidence across all evidence it returned.
+
+### Explain budgets
+
+`explain` approximates tokens as `chars / 4`. The default budget is **4,000** and the hard cap
+is **20,000**; values below the default are honoured (`0` reduces every optional section to its
+skeleton). Sections are always emitted in a fixed order, and each list reports
+`total`/`omitted`. `budget.usedTokens` is the real approximate cost of the serialized response
+(excluding the `budget` field), `budget.dropped` records how many items each section lost, and
+`budget.truncated` is true when any section was cut **or** when the mandatory skeleton alone is
+over budget. Snippets are off by default and capped to three lines per hit. History is on by
+default (10 commits); `--no-history` skips git entirely.
+
+### History semantics
+
+`history <symbol>` runs `git log -L` over the indexed symbol span only while the stored file
+hash still matches `HEAD` and the repository is not shallow. A dirty working tree, an index
+behind `HEAD`, a moved symbol, a shallow clone, or a non-git directory **degrades to file-level
+history** from the indexed commit graph, and every row is labelled `confidence: 'file-level'`.
+It never throws and never claims `exact` for a span that no longer matches. `authors`,
+`firstSeen`, and `lastChanged` describe the full known history, not just the returned page.
+`explain` asks for 10 commits; the standalone `history` verb defaults to 50 (`--limit`, max 200).
+
+### Analysis semantics
+
+- **Module key** — `crossModule` and `architecture.modules` group by the first **two** path
+  segments (`.` for root files). This supersedes the earlier "first path segment" wording.
+- **Breaking change** — `likely`: exported/public symbol with a transitive caller in another
+  module or a conventional entry/route file. `possible`: exported/public with same-module
+  callers, or callers whose confidence is `heuristic`. `unlikely`: unexported, or all callers in
+  the same file.
+- **Hotspots** — `score = fanIn × complexity × (1 + churn)`, ordered by score desc, then path/id.
+- **Dead code** — exported symbols with no resolved incoming reference, whose file *is*
+  imported by another file. Entry files (`main`, `index`, `cli`, `app`, `server`), route/handler
+  conventions and files nothing imports are excluded. Dynamic/reflective usage is invisible and
+  re-export-only barrels can cause false positives.
+- **`Page.omitted`** — every matching row not on the returned page, including rows skipped by
+  `offset`; it is `total − items.length`.
+- **Similar symbols** — `similarity = 1 − hamming64(hashA, hashB) / 64`, default threshold 0.7.
+- **Co-change** — shared-commit count and support; needs at least 3 shared commits by default.
+
+### Pruning guard
+
+The repository walk is authoritative: deleted files are pruned (cascading symbols, imports,
+refs, fingerprints). Two guards prevent a transient walk from wiping a store: a zero-file walk
+is refused, and a walk that would remove more than **75% of a store with at least 20 files** is
+refused with a warning. Small stores still prune normally.
 
 ## Git-History Knowledge Graph
 
@@ -80,7 +193,7 @@ score = round(100 * (0.3*freshness + 0.3*consistency + 0.2*coverage + 0.2*confid
 
 | Dimension | Meaning | Neutral value |
 | --- | --- | --- |
-| `freshness` | share of indexed files parsed in the last 24h | 0.5 |
+| `freshness` | share of indexed files **checked** in the last 24h (`files.checked_at`, written for every walked file on every build) | 1.0 for an empty store |
 | `consistency` | resolved ÷ **in-repo** imports (external specifiers are not counted — they can never have a target here) | 0.5 with no internal imports |
 | `coverage` | `tests_rate × lint_factor`, both from signals | 0.25 with no signals |
 | `confidence` | `0.5 × importsResolvedRate + 0.5 × testsPassRate` | 0.5 |
@@ -286,9 +399,21 @@ curl http://127.0.0.1:7331/api/entities?project=myrepo
 curl http://127.0.0.1:7331/api/dataflow?project=myrepo
 curl "http://127.0.0.1:7331/api/search?q=auth&project=myrepo"
 curl http://127.0.0.1:7331/api/symbols?project=myrepo
+
+# 0.4.0 code-intelligence endpoints (read-only)
+curl "http://127.0.0.1:7331/api/symbols/search?q=parseConfig&project=myrepo"
+curl "http://127.0.0.1:7331/api/symbol?id=42&project=myrepo"
+curl "http://127.0.0.1:7331/api/impact?id=42&project=myrepo"
+curl "http://127.0.0.1:7331/api/history?id=42&limit=50&project=myrepo"
+curl "http://127.0.0.1:7331/api/architecture?project=myrepo"
+curl "http://127.0.0.1:7331/api/hotspots?limit=20&project=myrepo"
 ```
 
-Open `http://127.0.0.1:7331/` in a browser for the read-only dashboard (Overview, Knowledge Graph, Data Flow, Search, Symbols) with a project selector in the nav.
+Open `http://127.0.0.1:7331/` in a browser for the read-only dashboard with a project
+selector in the nav: Dashboard, Knowledge Graph, Entities, Relations, Episodes, Search,
+Data Flow, Symbols (detail, usages, callers/callees, impact, timeline), and Architecture
+(entry points, module rollups, import cycles, hotspots). `/api/symbol`, `/api/impact`, and
+`/api/history` take a symbol `id`; a malformed/missing id is `400`, an unknown id is `404`.
 
 ## MCP Server
 
@@ -300,7 +425,25 @@ deepindex mcp serve
 deepindex mcp install
 ```
 
-The MCP server exposes 7 read-only tools: `search_knowledge`, `semantic_search`, `get_entity`, `get_backlinks`, `get_decisions`, `get_bugs`, `get_patterns`. They never modify the working tree, git history, or remotes. A query tool may first run an **incremental git-sync** (the same sync-on-read `search`/`retrieve` perform); that only updates DeepIndex's own index metadata — commits, entities, and backlinks in the local SQLite store — never repository contents. All logging goes to stderr (stdout is the protocol).
+The MCP server exposes **13 read-only tools**.
+
+| Tool | Purpose |
+|------|---------|
+| `search_knowledge` | FTS5 keyword search over entities. |
+| `semantic_search` | Hybrid semantic (vector + lexical + file) search. |
+| `get_entity`, `get_backlinks`, `get_decisions`, `get_bugs`, `get_patterns` | Entity detail, relationship traversal, and category browsing. |
+| `find_symbol` | Ranked symbol declarations. |
+| `find_usages` | Paged resolved occurrences of one symbol. |
+| `call_graph` | Direct callers and/or callees. |
+| `impact` | Blast radius, affected tests, breaking-change signal. |
+| `explain_symbol` | Budgeted composite answer (history on by default). |
+| `symbol_history` | Symbol timeline or file commit history. |
+
+None of them modifies the working tree, git history, or remotes. Every query tool may first run
+an **incremental git-sync on read** (the same sync `search`/`retrieve` perform); that only
+updates DeepIndex's own index metadata — commits, entities, and backlinks in the local SQLite
+store — never repository contents. Results are bounded and paged (`total`/`omitted`). All
+logging goes to stderr (stdout is the protocol).
 
 ## Harness Integration
 
@@ -385,6 +528,12 @@ deepindex watch --debounce 250
 | `health <repo>` | score ≥ `repair_below` | score **below** `repair_below` | **no index** (`--db` file missing) or repo path not found |
 | `retrieve <query>` | results printed (possibly none) | query error | no index, or invalid `--top-k` |
 | `search <query>` | results printed (possibly none) | query error | no index, or invalid `--limit`/`--mode` |
+| `find <query>` | results printed (possibly none) | runtime error | no index, or invalid `--limit` |
+| `usages` / `callers` / `callees` | results printed (possibly none) | runtime error | no index, unknown/ambiguous symbol, or invalid `--limit`/`--offset` |
+| `impact <symbol>` | report printed | runtime error | no index, unknown/ambiguous symbol, or invalid `--depth` |
+| `explain <symbol>` | report printed | runtime error | no index, unknown/ambiguous symbol, or invalid `--budget` |
+| `history <target>` | timeline or file history printed (possibly none) | runtime error | no index, unknown/ambiguous symbol, or invalid `--limit` |
+| `analyze <kind> [target]` | report printed (possibly none) | runtime error | no index, unknown kind, unknown/ambiguous target, or invalid `--limit`/`--offset` |
 | `embed [repo]` | embedded — **or semantic layer unavailable** (deliberate: a missing optional dependency is a warning + lexical fallback, never a failure) | other errors | repo path not found / no index |
 | `git-index` / `git-sync <repo>` | synced | sync error | repo path not found |
 | `mcp serve` | runs until stdin closes | server error | no index |

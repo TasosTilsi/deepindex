@@ -1,4 +1,4 @@
-// Phase 6: MCP tools — 6 read-only tools over the merged store (D-07/D-11).
+// Phase 6: MCP tools — 13 read-only tools over the merged store (D-07/D-11).
 // All logging to stderr only (never stdout — corrupts MCP protocol).
 
 import type Database from 'better-sqlite3';

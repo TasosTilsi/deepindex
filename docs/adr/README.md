@@ -14,3 +14,4 @@ This directory records the significant architecture decisions for DeepIndex, in 
 | [0008](0008-semantic-search-deferred.md) | Semantic Search Deferred | Accepted |
 | [0009](0009-ui-dashboard.md) | UI Dashboard (React + Vite, taste-skill) | Accepted |
 | [0010](0010-semantic-retrieval.md) | Semantic Retrieval (local embeddings, hybrid search) | Accepted |
+| [0011](0011-reference-and-call-graph.md) | AST Reference & Call Graph for Code Intelligence | Accepted |

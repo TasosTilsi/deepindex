@@ -1,15 +1,21 @@
 <!-- Parent: ../AGENTS.md -->
-<!-- Generated: 2026-08-09 | Updated: 2026-08-09 -->
+<!-- Generated: 2026-08-09 | Updated: 2026-12-12 -->
 
 # tests
 
 ## Purpose
-Vitest unit suites. One test file per src module, exercising parse/build/query, cache/fingerprint, health/retrieve/repair/reflect, and the phase-3 watcher, adapter, and CLI against in-memory or temp-file SQLite databases and `fixtures/sample-repo`.
+Vitest unit suites. One test file per src module, exercising parse/build/query, the v8 reference/call graph, code-intelligence query/analysis/history/explain, cache/fingerprint, health/retrieve/repair/reflect, and the watcher, adapter, MCP, dashboard API, and CLI against in-memory or temp-file SQLite databases and `fixtures/sample-repo`.
 
 ## Key Files
 | File | Description |
 |------|-------------|
 | `graph.test.ts` | Graph subsystem: build stats, symbols/imports/edges, resolution, BFS |
+| `ref-schema.test.ts` | Schema v8 shape: `symbol_refs`, `symbol_fingerprints`, `checked_at`, unique edge index, migration |
+| `reference-parse.test.ts`, `reference-resolution.test.ts` | Occurrence extraction, confidence, receiver rule, re-resolution, call edges |
+| `graph-query.test.ts`, `graph-queries.test.ts`, `graph-analysis.test.ts` | Target resolution, paging, usages/callers/callees, impact/tests/dead-code/cycles/hotspots/architecture |
+| `git-history.test.ts` | Exact span vs file-level history, shallow/dirty degradation, linked entities |
+| `explain.test.ts` | Section order, budget truncation, skeleton semantics, snippets |
+| `cross-surface.test.ts` | CLI ↔ MCP ↔ dashboard ↔ library agreement and determinism on one temp-indexed repo |
 | `cache.test.ts` | cacheSet/Get/Delete/Stats, version bumping, eviction |
 | `fingerprint.test.ts` | sha256 + fingerprint confidence computation |
 | `health.test.ts` | getHealth scoring, signals, `.deepindex.toml` config loader |
@@ -34,6 +40,7 @@ None.
 ### Testing Requirements
 - `pnpm test` — all suites green.
 - Any src behavior change must carry a matching test update in this directory.
+- Code-intelligence tests should use `helpers/ref-db.ts` for synthetic v8 stores; integration tests should use `buildGraph` on a temp repo. Keep results deterministic (stable ids/paths), and use a non-git cwd when calling MCP handlers so `syncSafe` cannot perturb a fixture.
 
 ### Common Patterns
 - `beforeEach`/`afterEach` creating and closing a fresh `initDb` per test.

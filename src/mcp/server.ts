@@ -1,4 +1,4 @@
-// Phase 6: MCP stdio server (D-07). 7 read-only tools over the merged store.
+// Phase 6: MCP stdio server (D-07). 13 read-only tools over the merged store.
 // stderr-only logging — never write to stdout (corrupts MCP protocol).
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';

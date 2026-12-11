@@ -8,10 +8,66 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries reference the issue that drove the change. Every measured number in this file comes
 from a recorded run in the repository named in the entry; nothing is estimated.
 
-## [Unreleased] — 0.3.5
+## [0.4.0] — 2026-12-12
 
-Version bumped, not yet tagged or published. Closes the fifteen issues opened after the
-0.3.4 integration (#3–#17), each with a failing test on record before the fix.
+Reference graph & code intelligence. Schema v8 adds raw symbol occurrences, resolved
+references/calls, and SimHash fingerprints; new CLI verbs, six MCP tools, dashboard endpoints
+and an Architecture view expose them. Also ships the post-0.3.4 fixes (#3–#17), the
+pre-release backlog items (#23), and the Claude Code hook corrections (#25) recorded below.
+
+### Added — reference graph and code intelligence
+
+- **Schema v8** adds `symbol_refs` (one row per identifier occurrence: kind, span, enclosing
+  symbol, receiver, resolved target, confidence), `symbol_fingerprints` (64-bit SimHash +
+  token count, never source bodies), `files.checked_at`, and a unique index on
+  `(from_symbol_id, to_symbol_id, kind)`. An older store is marked stale and re-parses once on
+  the next build, so **`--rebuild` is not required**; the store self-heals.
+- **Reference/call extraction** reuses `LANGUAGE_CONFIGS`: call, construction, inheritance and
+  identifier occurrences are collected per file (calls regardless of the current name set),
+  declaration names and import subtrees excluded, 20,000 refs/file cap. Methods are captured
+  (TS/JS, Go, and where a grammar exposes them), so member calls can resolve.
+- **Deterministic resolution** labels every link `exact` (same file / resolved import),
+  `heuristic` (unique global or receiver-typed method), or `unresolved` (never guessed).
+  Resolved call-like refs also populate `edges` kinds `calls`/`extends`/`implements`; existing
+  BFS consumers keep import-only defaults.
+- **CLI** — `find`, `usages`, `callers`, `callees`, `impact`, `explain`, `history`, `analyze
+  <dead-code|cycles|hotspots|architecture|similar>`; shared target grammar (id, `#id`,
+  `path:name`, `path#name`, bare name, `Class.method`), `--json`/text, paged output, exit `2`
+  for no index / unknown or ambiguous target / invalid option.
+- **MCP** — six new read-only tools (`find_symbol`, `find_usages`, `call_graph`, `impact`,
+  `explain_symbol`, `symbol_history`), bringing the server to **13** read-only tools. Results
+  are bounded and paged; handlers may sync index metadata on read.
+- **Dashboard** — `/api/symbols/search`, `/api/symbol`, `/api/impact`, `/api/history`,
+  `/api/architecture`, `/api/hotspots`; Symbols detail/usages/callers/timeline, and an
+  Architecture view (entry points, module rollups, cycles, hotspots).
+- **Analysis** — impact/blast radius, affected tests, dead exports, import cycles (Tarjan SCC),
+  hotspots (`fanIn × complexity × (1 + churn)`), architecture (two-segment module key),
+  co-change, similar symbols. `Page.omitted` is `total − items.length` (includes rows before
+  `offset`).
+- **History** — `git log -L` over the indexed span only while the file hash matches `HEAD` and
+  the repo is not shallow; dirty/behind/moved/shallow/non-git degrades to indexed file-level
+  history with `confidence: 'file-level'`. `authors`/`firstSeen`/`lastChanged` describe the
+  full known history. `explain` asks for 10 commits by default; the history verb defaults to 50.
+- **Explain** — fixed section order, history on by default, snippets off by default. Budget is
+  `chars / 4`, default 4,000, hard cap 20,000; the mandatory skeleton is measured first and may
+  exceed a tiny budget; `usedTokens` is the real serialized cost and `dropped` records
+  per-section cuts.
+- **Pruning guard** — a zero-file walk is refused, and a walk that would remove more than 75%
+  of a store with at least 20 files is refused with a warning.
+- **Public API** — `src/index.ts` exports the query, analysis, history, and explain surface and
+  its types. `tests/cross-surface.test.ts` proves CLI, MCP, dashboard, and library agreement.
+
+### Changed — sanctioned meaning changes in 0.4.0
+
+- `health.dimensions.freshness` reads `files.checked_at` (share checked within 24h; empty
+  store = `1.0`) instead of `parsed_at` with a `0.5` fallback.
+- Derived git relationships are capped at 200 per file, so very large histories write fewer
+  `relates_to`/`fixes` rows.
+- Method symbols are captured, so symbol counts, retrieve seeds, dashboard counts, and call
+  edges rise.
+
+Everything else — `retrieve` ranking, search outputs, existing MCP tools, existing dashboard
+endpoints — stays backward compatible. New fields and surfaces are additive.
 
 ### Fixed
 
