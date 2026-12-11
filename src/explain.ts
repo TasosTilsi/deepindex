@@ -1,9 +1,11 @@
 // Composite `explain` query: one deterministic, read-only answer to
 // "what is this symbol and why does it matter?".
 //
-// Sections are always emitted in a fixed order. The variable-size list sections
-// are truncated at item boundaries to honor a caller token budget; fixed metadata
-// (target/impact summary/dataflow/risk/confidence) is always included.
+// Sections are always emitted in a fixed order. Every variable-size list section
+// (definitions, usages, callers, callees, impact callers/transitive callers/
+// affected files/affected tests, history commits) participates in the token
+// budget. Fixed metadata is always included; when it alone exceeds the budget the
+// response reports the truthful cost and `truncated: true`.
 
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -38,9 +40,13 @@ export interface ExplainAmbiguity {
 
 export type ExplainOutcome = ExplainResult | ExplainAmbiguity | null;
 
-/** Missing/invalid/zero budgets fall back to the default; positive values are capped. */
+/**
+ * Missing/non-finite/negative budgets fall back to the default. Zero is a real
+ * budget: it reduces every optional section to its skeleton and reports the
+ * truthful (larger) response cost with `truncated: true`.
+ */
 function normalizeBudgetTokens(value: number | undefined): number {
-  if (value === undefined || !Number.isFinite(value) || value <= 0) {
+  if (value === undefined || !Number.isFinite(value) || value < 0) {
     return DEFAULT_BUDGET_TOKENS;
   }
   return Math.min(Math.floor(value), MAX_BUDGET_TOKENS);
@@ -51,14 +57,19 @@ function tokenCost(value: unknown): number {
   return Math.ceil(JSON.stringify(value).length / 4);
 }
 
-type UsageHitWithSnippet = UsageHit & { snippet?: string[] };
+/** The actual response cost, excluding the `budget` field itself. */
+function responseTokens(result: ExplainResult): number {
+  const { budget, ...withoutBudget } = result;
+  void budget;
+  return tokenCost(withoutBudget);
+}
 
 /**
  * Add up to three line-anchored (`<n>: <text>`) context lines to each usage hit.
  * A file is read at most once per call; unreadable files and out-of-range hits
  * simply carry no `snippet` property.
  */
-function withSnippets(repoRoot: string, hits: readonly UsageHit[]): UsageHitWithSnippet[] {
+function withSnippets(repoRoot: string, hits: readonly UsageHit[]): UsageHit[] {
   const cache = new Map<string, string[] | null>();
 
   const readLines = (path: string): string[] | null => {
@@ -76,7 +87,7 @@ function withSnippets(repoRoot: string, hits: readonly UsageHit[]): UsageHitWith
     return lines;
   };
 
-  return hits.map((hit) => {
+  return hits.map((hit): UsageHit => {
     const lines = readLines(hit.path);
     if (lines === null) return { ...hit };
     // `UsageHit.line` is 1-based; centre a three-line window on it.
@@ -132,7 +143,11 @@ function requirementLinks(db: Database.Database, symbolId: number): string[] {
   return rows.map((row) => row.req_id);
 }
 
-/** Whether the symbol sits in the top 10% of the hotspot ranking. */
+/**
+ * Whether the symbol sits in the top 10% of the hotspot ranking AND has a
+ * positive score. A zero score means the symbol is cold even in a tiny repo and
+ * must not be reported as a hotspot.
+ */
 function isTopHotspot(db: Database.Database, symbolId: number): boolean {
   const total = (
     db.prepare('SELECT COUNT(*) AS total FROM symbols').get() as { total: number }
@@ -145,7 +160,13 @@ function isTopHotspot(db: Database.Database, symbolId: number): boolean {
       limit: Math.min(HOTSPOT_PAGE_SIZE, threshold - offset),
       offset,
     });
-    if (page.items.some((hotspot) => hotspot.symbol.id === symbolId)) return true;
+    if (
+      page.items.some(
+        (hotspot) => hotspot.symbol.id === symbolId && hotspot.score > 0
+      )
+    ) {
+      return true;
+    }
     if (page.items.length === 0) break;
   }
   return false;
@@ -155,14 +176,17 @@ function isTopHotspot(db: Database.Database, symbolId: number): boolean {
  * Risk is high when any high trigger fires, medium when any medium trigger
  * fires, and low otherwise. `reasons` lists only the triggers for the level
  * that won, in a fixed order.
+ *
+ * Fan-in is `transitiveCallers.total`: the count of distinct callers across all
+ * depths. `directCallers` is the depth-1 page and is already contained in that
+ * total, so adding it again would halve every threshold.
  */
 function assessRisk(
   db: Database.Database,
   symbol: SymbolDef,
   report: ImpactReport
 ): ExplainResult['risk'] {
-  // The frozen contract defines fan-in as direct plus transitive callers.
-  const fanIn = report.directCallers.length + report.transitiveCallers.total;
+  const fanIn = report.transitiveCallers.total;
   const topHotspot = isTopHotspot(db, symbol.id);
 
   const high: string[] = [];
@@ -179,20 +203,29 @@ function assessRisk(
   return { level: 'low', reasons: [] };
 }
 
-/** Weakest link across all retrieved evidence: heuristic if any part is heuristic. */
+const CONFIDENCE_RANK: Record<ResolutionConfidence, number> = {
+  exact: 3,
+  heuristic: 2,
+  unresolved: 1,
+};
+
+/** Weakest link across all retrieved evidence (exact > heuristic > unresolved). */
 function weakestConfidence(
   confidences: readonly ResolutionConfidence[]
 ): ResolutionConfidence {
-  return confidences.some((confidence) => confidence !== 'exact')
-    ? 'heuristic'
-    : 'exact';
+  let weakest: ResolutionConfidence = 'exact';
+  for (const confidence of confidences) {
+    if (CONFIDENCE_RANK[confidence] < CONFIDENCE_RANK[weakest]) weakest = confidence;
+  }
+  return weakest;
 }
 
 /**
- * One truncatable list section. `cost(count)` measures the section containing its
- * first `count` items; `apply` commits a truncation.
+ * One truncatable list section. `cost(count)` always measures against the
+ * original full item list; `apply(count)` writes the prefix into the result.
  */
 interface BudgetSection {
+  name: string;
   fullCount: number;
   fullCost: number;
   cost(count: number): number;
@@ -200,11 +233,13 @@ interface BudgetSection {
 }
 
 function arraySection<T>(
+  name: string,
   items: readonly T[],
   setItems: (kept: T[]) => void
 ): BudgetSection {
   const cost = (count: number): number => tokenCost(items.slice(0, count));
   return {
+    name,
     fullCount: items.length,
     fullCost: cost(items.length),
     cost,
@@ -214,46 +249,92 @@ function arraySection<T>(
   };
 }
 
-function pageSection<T>(page: Page<T>): BudgetSection {
+function pageSection<T>(name: string, page: Page<T>): BudgetSection {
+  const items = [...page.items];
   const cost = (count: number): number =>
     tokenCost({
       total: page.total,
-      items: page.items.slice(0, count),
+      items: items.slice(0, count),
       omitted: page.total - count,
     });
   return {
-    fullCount: page.items.length,
-    fullCost: cost(page.items.length),
+    name,
+    fullCount: items.length,
+    fullCost: cost(items.length),
     cost,
     apply(count) {
-      page.items = page.items.slice(0, count);
+      page.items = items.slice(0, count);
       page.omitted = page.total - count;
     },
   };
 }
 
 /**
- * Allocate the budget proportionally across the list sections and truncate each
- * at an item boundary. `usedTokens` approximates the six budgeted list sections
- * (the only variable-size parts of the answer); fixed metadata is always included
- * and is not counted.
+ * Transitive callers are a list of depth groups. Truncation keeps a prefix of the
+ * flattened depth order and rebuilds groups, dropping empty tails. The frozen
+ * `total` is never overwritten, so the section remains truthful.
+ */
+function transitiveSection(
+  name: string,
+  transitive: ImpactReport['transitiveCallers']
+): BudgetSection {
+  const groups = transitive.byDepth.map((group) => ({
+    depth: group.depth,
+    symbols: [...group.symbols],
+  }));
+
+  const rebuild = (count: number): ImpactReport['transitiveCallers']['byDepth'] => {
+    const byDepth: ImpactReport['transitiveCallers']['byDepth'] = [];
+    let remaining = count;
+    for (const group of groups) {
+      if (remaining <= 0) break;
+      const take = Math.min(remaining, group.symbols.length);
+      if (take > 0) {
+        byDepth.push({ depth: group.depth, symbols: group.symbols.slice(0, take) });
+        remaining -= take;
+      }
+    }
+    return byDepth;
+  };
+
+  const cost = (count: number): number =>
+    tokenCost({ total: transitive.total, byDepth: rebuild(count) });
+  const fullCount = groups.reduce((sum, group) => sum + group.symbols.length, 0);
+
+  return {
+    name,
+    fullCount,
+    fullCost: cost(fullCount),
+    cost,
+    apply(count) {
+      transitive.byDepth = rebuild(count);
+    },
+  };
+}
+
+/**
+ * Allocate the budget proportionally across every optional list section and
+ * truncate each at an item boundary.
+ *
+ * `usedTokens` is the actual approximate cost of the whole response excluding the
+ * `budget` field. `truncated` is true when any section was cut or when even the
+ * mandatory skeleton is over budget. `dropped` records budget cuts per section.
  */
 function applyBudget(
   sections: readonly BudgetSection[],
-  budgetTokens: number
-): { usedTokens: number; truncated: boolean } {
-  const totalDemand = sections.reduce((sum, section) => sum + section.fullCost, 0);
-  if (sections.length === 0 || totalDemand <= budgetTokens) {
-    return { usedTokens: totalDemand, truncated: false };
-  }
+  budgetTokens: number,
+  measure: () => number
+): ExplainResult['budget'] {
+  // Reduce to the mandatory skeleton so its true cost can be measured.
+  for (const section of sections) section.apply(0);
+  const skeletonCost = measure();
 
   const baseCosts = sections.map((section) => section.cost(0));
-  const baseTotal = baseCosts.reduce((sum, cost) => sum + cost, 0);
-  const available = Math.max(0, budgetTokens - baseTotal);
   const variableDemand = sections.map((section, index) =>
     Math.max(0, section.fullCost - (baseCosts[index] ?? 0))
   );
   const variableTotal = variableDemand.reduce((sum, value) => sum + value, 0);
+  const available = Math.max(0, budgetTokens - skeletonCost);
 
   const allocations = sections.map(() => 0);
   if (available > 0 && variableTotal > 0) {
@@ -277,24 +358,60 @@ function applyBudget(
     }
   }
 
-  let truncated = false;
-  let usedTokens = 0;
-  sections.forEach((section, index) => {
+  const kept = sections.map((section, index) => {
     const allowance = (baseCosts[index] ?? 0) + (allocations[index] ?? 0);
-    let keep = section.fullCount;
-    if (section.fullCost > allowance) {
-      keep = 0;
-      for (let count = 0; count <= section.fullCount; count++) {
-        if (section.cost(count) <= allowance) keep = count;
-        else break;
-      }
-      section.apply(keep);
-      truncated = true;
+    if (section.fullCost <= allowance) return section.fullCount;
+    let count = 0;
+    for (let candidate = 0; candidate <= section.fullCount; candidate++) {
+      if (section.cost(candidate) <= allowance) count = candidate;
+      else break;
     }
-    usedTokens += section.cost(keep);
+    return count;
   });
+  sections.forEach((section, index) => section.apply(kept[index] ?? 0));
 
-  return { usedTokens, truncated };
+  let usedTokens = measure();
+
+  // The proportional estimate can overshoot slightly because token costs are
+  // rounded per section. When the skeleton itself fits, trim deterministically
+  // until the real serialized response fits too.
+  if (usedTokens > budgetTokens && skeletonCost <= budgetTokens) {
+    const order = sections
+      .map((_, index) => index)
+      .sort(
+        (left, right) =>
+          (kept[right] ?? 0) - (kept[left] ?? 0) || left - right
+      );
+    for (const index of order) {
+      if (usedTokens <= budgetTokens) break;
+      const section = sections[index];
+      if (section === undefined) continue;
+      let low = 0;
+      let high = kept[index] ?? 0;
+      while (low < high) {
+        const mid = Math.ceil((low + high) / 2);
+        section.apply(mid);
+        if (measure() <= budgetTokens) low = mid;
+        else high = mid - 1;
+      }
+      section.apply(low);
+      kept[index] = low;
+      usedTokens = measure();
+    }
+  }
+
+  const dropped: Record<string, number> = {};
+  sections.forEach((section, index) => {
+    const cut = section.fullCount - (kept[index] ?? 0);
+    if (cut > 0) dropped[section.name] = cut;
+  });
+  const truncated = Object.keys(dropped).length > 0 || usedTokens > budgetTokens;
+
+  return {
+    usedTokens,
+    truncated,
+    ...(Object.keys(dropped).length > 0 ? { dropped } : {}),
+  };
 }
 
 /**
@@ -370,25 +487,36 @@ export function explain(
   };
 
   const sections: BudgetSection[] = [
-    arraySection(result.definitions, (kept) => {
+    arraySection('definitions', result.definitions, (kept) => {
       result.definitions = kept;
     }),
-    pageSection(result.usages),
-    pageSection(result.callers),
-    pageSection(result.callees),
-    arraySection(result.impact.directCallers, (kept) => {
+    pageSection('usages', result.usages),
+    pageSection('callers', result.callers),
+    pageSection('callees', result.callees),
+    arraySection('impactCallers', result.impact.directCallers, (kept) => {
       result.impact.directCallers = kept;
+    }),
+    transitiveSection('impactTransitive', result.impact.transitiveCallers),
+    arraySection('affectedFiles', result.impact.affectedFiles, (kept) => {
+      result.impact.affectedFiles = kept;
+    }),
+    arraySection('affectedTests', result.impact.affectedTests, (kept) => {
+      result.impact.affectedTests = kept;
     }),
   ];
   const historyResult = result.history;
   if (historyResult !== undefined) {
     sections.push(
-      arraySection(historyResult.commits, (kept) => {
+      arraySection('historyCommits', historyResult.commits, (kept) => {
         historyResult.commits = kept;
       })
     );
   }
 
-  result.budget = applyBudget(sections, normalizeBudgetTokens(opts.budgetTokens));
+  result.budget = applyBudget(
+    sections,
+    normalizeBudgetTokens(opts.budgetTokens),
+    () => responseTokens(result)
+  );
   return result;
 }

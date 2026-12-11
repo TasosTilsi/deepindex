@@ -188,6 +188,8 @@ export interface UsageHit {
   enclosing?: SymbolDef;
   receiver?: string;
   confidence: ResolutionConfidence;
+  /** Line-anchored context lines (`<n>: <text>`) when `explain` is asked for snippets. */
+  snippet?: string[];
 }
 
 /** One caller/callee edge reached through the call graph. */
@@ -329,5 +331,10 @@ export interface ExplainResult {
   requirements: string[];
   risk: { level: 'low' | 'medium' | 'high'; reasons: string[] };
   confidence: ResolutionConfidence;
-  budget: { usedTokens: number; truncated: boolean };
+  budget: {
+    usedTokens: number;
+    truncated: boolean;
+    /** Items cut per section by the budget; absent when nothing was cut. */
+    dropped?: Record<string, number>;
+  };
 }
