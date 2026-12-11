@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
@@ -14,9 +14,24 @@ import {
   getDecisions,
   getBugs,
   getPatterns,
+  findSymbol,
+  findUsages,
+  callGraph,
+  impactTool,
+  explainSymbol,
+  symbolHistoryTool,
+  findSymbolSchema,
+  findUsagesSchema,
+  callGraphSchema,
+  impactSchema,
+  explainSymbolSchema,
+  symbolHistorySchema,
 } from '../src/mcp/tools.js';
 import type { HybridHit } from '../src/semantic/search-hybrid.js';
+import type { ExplainResult, Page, SymbolCommit, SymbolHistory } from '../src/types.js';
 import { createGitFixture } from './helpers/git-fixture.js';
+import { makeRefDb, addFile, addSymbol, addRef, addCommitFile } from './helpers/ref-db.js';
+import { z } from 'zod';
 import type Database from 'better-sqlite3';
 
 describe('mcp', () => {
@@ -182,6 +197,236 @@ describe('mcp', () => {
       process.chdir(prevCwd);
       staleDb.close();
       rmSync(staleDir, { recursive: true, force: true });
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+// Task 6.1: symbol intelligence handlers. These run against a deterministic
+// synthetic store (tests/helpers/ref-db.ts) with the working directory moved to
+// a non-git temp dir, so `syncSafe` is a cheap no-op and history falls back to
+// the indexed commit graph.
+describe('mcp symbol intelligence tools', () => {
+  let db: Database.Database;
+  let workdir: string;
+  let previousCwd: string;
+
+  beforeAll(() => {
+    workdir = mkdtempSync(join(tmpdir(), 'deepindex-mcp-symbols-'));
+    // A tiny real repo keeps `syncSafe` quiet and cheap (one commit, no paths
+    // that collide with the synthetic files), so history stays synthetic.
+    writeFileSync(join(workdir, 'README.txt'), 'synthetic workdir\n');
+    for (const args of [
+      ['init', '-q', '-b', 'main'],
+      ['config', 'user.email', 'test@example.com'],
+      ['config', 'user.name', 'Test'],
+      ['add', '-A'],
+      ['commit', '-q', '-m', 'chore: synthetic workdir'],
+    ]) {
+      execFileSync('git', args, { cwd: workdir, stdio: 'ignore' });
+    }
+  });
+
+  afterAll(() => {
+    rmSync(workdir, { recursive: true, force: true });
+  });
+
+  beforeEach(() => {
+    db = makeRefDb();
+    const math = addFile(db, 'src/math.ts');
+    const add = addSymbol(db, math, 'add');
+    addSymbol(db, math, 'count');
+    const use = addFile(db, 'src/use.ts');
+    const useSymbol = addSymbol(db, use, 'use');
+    // Three call occurrences from one caller symbol: paging must report a
+    // truthful total while returning only the requested rows.
+    for (const line of [3, 4, 5]) {
+      addRef(db, use, add, { name: 'add', kind: 'call', fromSymbolId: useSymbol, line });
+    }
+    // Two definitions with the same bare name → ambiguous, never guessed.
+    const dupA = addFile(db, 'src/dup-a.ts');
+    const dupB = addFile(db, 'src/dup-b.ts');
+    addSymbol(db, dupA, 'dup');
+    addSymbol(db, dupB, 'dup');
+    addCommitFile(db, 'a'.repeat(40), math, '2026-01-01T00:00:00Z');
+    addCommitFile(db, 'b'.repeat(40), math, '2026-02-01T00:00:00Z');
+
+    previousCwd = process.cwd();
+    process.chdir(workdir);
+  });
+
+  afterEach(() => {
+    process.chdir(previousCwd);
+    db.close();
+  });
+
+  it('findSymbol returns bounded definitions and filters by kind', () => {
+    const all = findSymbol(db, { query: 'add' });
+    expect(all.definitions).toHaveLength(1);
+    expect(all.definitions[0]!.name).toBe('add');
+    expect(JSON.parse(JSON.stringify(all))).toEqual(all);
+
+    const bounded = findSymbol(db, { query: 'a', limit: 1 });
+    expect(bounded.definitions).toHaveLength(1);
+    expect(findSymbol(db, { query: 'add', kind: 'class' }).definitions).toEqual([]);
+    expect(findSymbol(db, { query: 'add', kind: 'function' }).definitions).toHaveLength(1);
+  });
+
+  it('findUsages returns symbol + a truthful usage page', () => {
+    const result = findUsages(db, { symbol: 'add', limit: 2 });
+    expect('error' in result).toBe(false);
+    if ('error' in result) return;
+    expect(result.symbol.name).toBe('add');
+    expect(result.usages.total).toBe(3);
+    expect(result.usages.items).toHaveLength(2);
+    expect(result.usages.omitted).toBe(1);
+    expect(result.usages.items[0]).toMatchObject({ path: 'src/use.ts', kind: 'call' });
+  });
+
+  it('findUsages reports unknown and ambiguous targets explicitly', () => {
+    expect(findUsages(db, { symbol: 'missing' })).toEqual({
+      error: 'not found',
+      symbol: 'missing',
+    });
+    const ambiguous = findUsages(db, { symbol: 'dup' });
+    expect(ambiguous).toHaveProperty('error', 'ambiguous');
+    if (!('candidates' in ambiguous)) throw new Error('expected candidates');
+    expect(ambiguous.candidates).toHaveLength(2);
+  });
+
+  it('callGraph returns caller/callee pages and never hides resolution errors', () => {
+    const callersOnly = callGraph(db, { symbol: 'add', direction: 'callers', limit: 2 });
+    expect('error' in callersOnly).toBe(false);
+    if ('error' in callersOnly) return;
+    expect(callersOnly.callees).toBeUndefined();
+    expect(callersOnly.callers).toMatchObject({ total: 3, omitted: 1 });
+    expect(callersOnly.callers!.items).toHaveLength(2);
+
+    const both = callGraph(db, { symbol: 'use', depth: 2 });
+    expect('error' in both).toBe(false);
+    if ('error' in both) return;
+    expect(both.callers).toMatchObject({ total: 0, omitted: 0 });
+    expect(both.callees).toMatchObject({ total: 3, omitted: 0 });
+
+    expect(callGraph(db, { symbol: 'missing' })).toEqual({
+      error: 'not found',
+      symbol: 'missing',
+    });
+    expect(callGraph(db, { symbol: 'dup' })).toHaveProperty('error', 'ambiguous');
+  });
+
+  it('impactTool returns a blast-radius report or an explicit error', () => {
+    const report = impactTool(db, { symbol: 'add', depth: 2 });
+    expect('error' in report).toBe(false);
+    if ('error' in report) return;
+    expect(report.symbol.name).toBe('add');
+    expect(report.directCallers).toHaveLength(1);
+    expect(report.transitiveCallers.total).toBe(1);
+    expect(report.affectedFiles).toContainEqual({ path: 'src/use.ts', reason: 'caller' });
+
+    expect(impactTool(db, { symbol: 'missing' })).toEqual({
+      error: 'not found',
+      symbol: 'missing',
+    });
+    expect(impactTool(db, { symbol: 'dup' })).toHaveProperty('error', 'ambiguous');
+  });
+
+  it('explainSymbol honors the budget and defaults history on', () => {
+    const generous = explainSymbol(db, { symbol: 'add', budget: 20_000 });
+    expect('error' in generous).toBe(false);
+    if ('error' in generous) return;
+    expect(generous.budget.usedTokens).toBeLessThanOrEqual(20_000);
+    expect(generous.history).toBeDefined();
+    expect(generous.budget.truncated).toBe(false);
+
+    const tiny = explainSymbol(db, { symbol: 'add', budget: 1 }) as ExplainResult;
+    expect(tiny.budget.truncated).toBe(true);
+
+    const noHistory = explainSymbol(db, { symbol: 'add', history: false }) as ExplainResult;
+    expect(noHistory.history).toBeUndefined();
+
+    expect(explainSymbol(db, { symbol: 'missing' })).toEqual({
+      error: 'not found',
+      symbol: 'missing',
+    });
+    expect(explainSymbol(db, { symbol: 'dup' })).toHaveProperty('error', 'ambiguous');
+  });
+
+  it('symbolHistoryTool works with path or symbol and rejects neither/both', () => {
+    const byPath = symbolHistoryTool(db, { path: 'src/math.ts', limit: 1 });
+    expect('error' in byPath).toBe(false);
+    if ('error' in byPath) return;
+    const page = byPath.history as Page<SymbolCommit>;
+    expect(page.total).toBe(2);
+    expect(page.items).toHaveLength(1);
+    expect(page.omitted).toBe(1);
+
+    const bySymbol = symbolHistoryTool(db, { symbol: 'add' });
+    expect('error' in bySymbol).toBe(false);
+    if ('error' in bySymbol) return;
+    const history = bySymbol.history as SymbolHistory;
+    expect(history.symbol.name).toBe('add');
+    expect(history.commits.length).toBeGreaterThan(0);
+
+    expect(symbolHistoryTool(db, {})).toEqual({ error: 'missing argument' });
+    expect(symbolHistoryTool(db, { symbol: 'add', path: 'src/math.ts' })).toEqual({
+      error: 'missing argument',
+    });
+    expect(symbolHistoryTool(db, { symbol: 'missing' })).toEqual({
+      error: 'not found',
+      symbol: 'missing',
+    });
+    expect(symbolHistoryTool(db, { symbol: 'dup' })).toHaveProperty('error', 'ambiguous');
+  });
+
+  it('exports zod schemas with bounded defaults', () => {
+    expect(findSymbolSchema.limit.parse(undefined)).toBe(20);
+    expect(findUsagesSchema.limit.parse(undefined)).toBe(20);
+    expect(findUsagesSchema.offset.parse(undefined)).toBe(0);
+    expect(callGraphSchema.limit.parse(undefined)).toBe(20);
+    expect(callGraphSchema.direction.parse(undefined)).toBe('both');
+    expect(impactSchema.depth.parse(undefined)).toBe(3);
+    expect(explainSymbolSchema.budget.parse(undefined)).toBe(4000);
+    expect(explainSymbolSchema.history.parse(undefined)).toBe(true);
+    expect(explainSymbolSchema.include_snippets.parse(undefined)).toBe(false);
+    expect(symbolHistorySchema.limit.parse(undefined)).toBe(20);
+    expect(z.object(findUsagesSchema).parse({ symbol: 7 })).toMatchObject({ symbol: 7 });
+  });
+});
+
+// DI-06 analogue for symbol history: a commit made after the initial index must
+// be visible to a tool that syncs on read.
+describe('mcp symbol history sync-on-read', () => {
+  it('symbolHistoryTool observes a commit made after the initial index', async () => {
+    const repo = createGitFixture();
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-mcp-sync-'));
+    const syncDb = initDb(join(dir, 'sync.db'));
+    const { buildGraph } = await import('../src/graph/build.js');
+    await buildGraph(syncDb, repo);
+    gitIndex(syncDb, repo);
+
+    writeFileSync(
+      join(repo, 'src', 'math.ts'),
+      'export function add(a: number, b: number): number { return a + b; }\n' +
+        'export function sub(a: number, b: number): number { return a - b; }\n'
+    );
+    execFileSync('git', ['add', '-A'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-q', '-m', 'feat: add sub helper'], {
+      cwd: repo,
+      stdio: 'ignore',
+    });
+
+    const previousCwd = process.cwd();
+    process.chdir(repo);
+    try {
+      const result = symbolHistoryTool(syncDb, { path: 'src/math.ts' });
+      expect('error' in result).toBe(false);
+      const page = result.history as Page<SymbolCommit>;
+      expect(page.items.some((commit) => commit.message.includes('add sub helper'))).toBe(true);
+    } finally {
+      process.chdir(previousCwd);
+      syncDb.close();
+      rmSync(dir, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
   });
