@@ -2,9 +2,10 @@ import { describe, it, expect, afterEach } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { initDb, closeDb } from '../src/graph/db.js';
+import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
-import { resolveReferences } from '../src/graph/reference-graph.js';
+import { buildReferenceEdges, resolveReferences } from '../src/graph/reference-graph.js';
+import { getDependencies, getDependents } from '../src/graph/symbol-graph.js';
 import type Database from 'better-sqlite3';
 
 interface Repo {
@@ -15,6 +16,7 @@ interface Repo {
   symbolId(path: string, name: string): number;
   ref(path: string, name: string): { id: number; target: number | null; confidence: string };
   callEdges(from: number): Array<{ to: number; kind: string }>;
+  referenceEdgeCount(): number;
 }
 
 let cleanup: Array<() => void> = [];
@@ -73,6 +75,16 @@ async function makeRepo(files: Record<string, string>): Promise<Repo> {
             WHERE from_symbol_id = ? AND kind IN ('calls', 'extends', 'implements')`
         )
         .all(from) as Array<{ to: number; kind: string }>;
+    },
+    referenceEdgeCount() {
+      return (
+        db
+          .prepare(
+            `SELECT COUNT(*) AS c FROM edges
+              WHERE kind IN ('calls', 'extends', 'implements')`
+          )
+          .get() as { c: number }
+      ).c;
     },
   };
 
@@ -265,5 +277,187 @@ describe('deterministic reference resolution', () => {
     expect(counts.exact + counts.heuristic + counts.unresolved).toBe(total);
     expect(counts.exact).toBeGreaterThanOrEqual(1);
     expect(counts.unresolved).toBeGreaterThanOrEqual(1);
+  });
+
+  it('matches names case-sensitively, never binding a local Helper to a helper call', async () => {
+    const repo = await makeRepo({
+      'a.ts': 'export function helper() { return 1; }\n',
+      'b.ts': [
+        "import { helper } from './a.js';",
+        'export function Helper() { return 0; }',
+        'export function caller() { return helper(); }',
+      ].join('\n'),
+    });
+
+    const imported = repo.symbolId('a.ts', 'helper');
+    const local = repo.symbolId('b.ts', 'Helper');
+    const ref = repo.ref('b.ts', 'helper');
+
+    expect(ref.target).toBe(imported);
+    expect(ref.target).not.toBe(local);
+    expect(ref.confidence).toBe('exact');
+  });
+
+  it('prefers the receiver-typed member over same-named free functions', async () => {
+    const repo = await makeRepo({
+      'lib.ts': [
+        'export function run() { return 0; }',
+        'export class Service {',
+        '  run() { return 1; }',
+        '}',
+      ].join('\n'),
+      'use.ts': [
+        "import { Service } from './lib.js';",
+        'export function run() { return 2; }',
+        'export function f(s: Service) { return s.run(); }',
+      ].join('\n'),
+    });
+
+    const libId = repo.fileId('lib.ts');
+    const service = repo.db
+      .prepare('SELECT id, start_line, end_line FROM symbols WHERE file_id = ? AND name = ?')
+      .get(libId, 'Service') as { id: number; start_line: number; end_line: number };
+    const runs = repo.db
+      .prepare('SELECT id, start_line, end_line FROM symbols WHERE file_id = ? AND name = ? ORDER BY id')
+      .all(libId, 'run') as Array<{ id: number; start_line: number; end_line: number }>;
+    const serviceRun = runs.find(
+      (row) => row.start_line >= service.start_line && row.end_line <= service.end_line
+    )!;
+    const freeRun = runs.find((row) => row.id !== serviceRun.id)!;
+    const useRun = repo.symbolId('use.ts', 'run');
+
+    const ref = repo.ref('use.ts', 'run');
+    expect(ref.target).toBe(serviceRun.id);
+    expect(ref.target).not.toBe(freeRun.id);
+    expect(ref.target).not.toBe(useRun);
+    expect(ref.confidence).toBe('heuristic');
+  });
+
+  it('does not grant an exact binding across incompatible kinds', async () => {
+    const repo = await makeRepo({
+      'a.ts': 'export interface helper { value: number; }\n',
+      'c.ts': 'export function helper() { return 1; }\n',
+      'b.ts':
+        "import { helper } from './a.js';\n" +
+        'export function caller() { return helper(); }\n',
+    });
+
+    const ref = repo.ref('b.ts', 'helper');
+    expect(ref.target).toBeNull();
+    expect(ref.confidence).toBe('unresolved');
+  });
+
+  it('keeps getDependents import-only by default and exposes calls on request', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller() { return helper(); }',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.ts', 'helper');
+    const caller = repo.symbolId('a.ts', 'caller');
+
+    expect(getDependents(repo.db, helper, 1)).toEqual([]);
+    expect(getDependents(repo.db, helper, 1, ['calls'])).toContain(caller);
+    expect(getDependencies(repo.db, caller, 1)).toEqual([]);
+    expect(getDependencies(repo.db, caller, 1, ['calls'])).toContain(helper);
+  });
+
+  it('is idempotent when buildReferenceEdges is called directly', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller() { return helper(); }',
+      ].join('\n'),
+    });
+
+    const before = repo.referenceEdgeCount();
+    expect(before).toBe(1);
+    expect(buildReferenceEdges(repo.db)).toBe(before);
+    expect(repo.referenceEdgeCount()).toBe(before);
+    expect(buildReferenceEdges(repo.db)).toBe(before);
+    expect(repo.referenceEdgeCount()).toBe(before);
+  });
+
+  it('removes the edge when a resolved ref is cleared to NULL', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller() { return helper(); }',
+      ].join('\n'),
+    });
+    expect(repo.referenceEdgeCount()).toBe(1);
+
+    repo.db
+      .prepare(
+        `UPDATE symbol_refs SET target_symbol_id = NULL, confidence = 'unresolved'
+          WHERE name = 'helper' AND kind = 'call'`
+      )
+      .run();
+
+    expect(buildReferenceEdges(repo.db)).toBe(0);
+    expect(repo.referenceEdgeCount()).toBe(0);
+  });
+
+  it('resets a previously resolved ref to unresolved when the definition goes away', async () => {
+    const repo = await makeRepo({
+      'a.ts': 'export function helper() { return 1; }\n',
+      'b.ts':
+        "import { helper } from './a.js';\n" +
+        'export function caller() { return helper(); }\n',
+    });
+    expect(repo.ref('b.ts', 'helper').confidence).toBe('exact');
+    expect(repo.referenceEdgeCount()).toBe(1);
+
+    // `helper` is no longer exported from the imported file, and a second
+    // unexported definition makes the global fallback ambiguous too.
+    repo.write('a.ts', 'function helper() { return 1; }\n');
+    repo.write('c.ts', 'function helper() { return 2; }\n');
+    await buildGraph(repo.db, repo.dir);
+
+    const ref = repo.ref('b.ts', 'helper');
+    expect(ref.target).toBeNull();
+    expect(ref.confidence).toBe('unresolved');
+    expect(repo.referenceEdgeCount()).toBe(0);
+  });
+
+  it('emits no edge for reference, type or decorator occurrences', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export class Widget {}',
+        'export function use(w: Widget) { return w; }',
+      ].join('\n'),
+    });
+    const fileId = repo.fileId('a.ts');
+    const use = repo.symbolId('a.ts', 'use');
+    const widget = repo.symbolId('a.ts', 'Widget');
+
+    const insert = repo.db.prepare(
+      `INSERT INTO symbol_refs
+         (file_id, from_symbol_id, name, kind, start_line, start_col, end_line, end_col,
+          receiver, receiver_type, target_symbol_id, confidence)
+       VALUES (?, ?, 'Widget', ?, 2, 18, 2, 24, NULL, NULL, ?, 'exact')`
+    );
+    for (const kind of ['reference', 'type', 'decorator']) {
+      insert.run(fileId, use, kind, widget);
+    }
+
+    expect(buildReferenceEdges(repo.db)).toBe(0);
+    expect(repo.referenceEdgeCount()).toBe(0);
+  });
+
+  it('never emits a self-edge for a recursive call', async () => {
+    const repo = await makeRepo({
+      'a.ts': 'export function recur() { return recur(); }\n',
+    });
+    const recur = repo.symbolId('a.ts', 'recur');
+
+    expect(repo.ref('a.ts', 'recur').target).toBe(recur);
+    const self = repo.db
+      .prepare('SELECT COUNT(*) AS c FROM edges WHERE from_symbol_id = ? AND to_symbol_id = ?')
+      .get(recur, recur) as { c: number };
+    expect(self.c).toBe(0);
+    expect(repo.referenceEdgeCount()).toBe(0);
   });
 });

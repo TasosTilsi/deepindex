@@ -277,10 +277,22 @@ interface ResolvedSymbolRow {
   name: string;
   kind: string;
   exported: number;
+  start_line: number;
+  end_line: number;
+  /** Repo-relative file path; part of the deterministic candidate tie-break. */
+  path: string;
 }
 
 /** Symbol kinds that declare a type whose methods can be receiver-resolved. */
 const TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'type', 'enum']);
+
+/** Kinds that can be the member named by a receiver-typed access (`s.run`). */
+const RECEIVER_MEMBER_KINDS: ReadonlySet<string> = new Set([
+  'method',
+  'function',
+  'const',
+  'unknown',
+]);
 
 /** Reference kind → graph edge kind. Plain usages (`reference`, `type`, `decorator`)
  *  are not call edges and stay out of the edge table. */
@@ -294,34 +306,56 @@ const EDGE_KIND_BY_REFERENCE_KIND: Readonly<
   implements: 'implements',
 };
 
-function lowerName(name: string): string {
-  return name.toLowerCase();
-}
-
-/** Whether a symbol of `symbolKind` is a plausible target for a reference of `referenceKind`.
- *  Only used to order equally valid candidates, never to accept a lone wrong-kind target. */
-function kindMatches(referenceKind: string, symbolKind: string): boolean {
+/**
+ * Whether a symbol of `symbolKind` is a plausible `exact` target for a reference of
+ * `referenceKind`. A kind mismatch still allows a heuristic fallback, but never a
+ * certainty claim.
+ */
+function kindCompatibleForExact(referenceKind: string, symbolKind: string): boolean {
   switch (referenceKind) {
-    case 'new':
-      return symbolKind === 'class' || symbolKind === 'method' || symbolKind === 'unknown';
     case 'call':
+      return (
+        symbolKind === 'method' ||
+        symbolKind === 'function' ||
+        symbolKind === 'const' ||
+        symbolKind === 'unknown'
+      );
+    case 'new':
     case 'jsx':
-      return symbolKind === 'method' || symbolKind === 'class' || symbolKind === 'unknown';
+      return symbolKind === 'class' || symbolKind === 'interface' || symbolKind === 'unknown';
     case 'extends':
+      return symbolKind === 'class' || symbolKind === 'interface' || symbolKind === 'unknown';
     case 'implements':
-      return symbolKind === 'class' || symbolKind === 'interface' || symbolKind === 'type';
+      return symbolKind === 'interface' || symbolKind === 'class' || symbolKind === 'unknown';
+    case 'reference':
     case 'type':
-      return TYPE_KINDS.has(symbolKind);
+    case 'decorator':
+      return true;
     default:
       return true;
   }
 }
 
 /**
- * Deterministic pick among equally plausible definitions: exported first, then the
- * candidate whose kind matches the reference, then the lowest symbol id. `candidates`
- * arrives ordered by id, so a strict preference keeps the earliest on ties.
+ * Deterministic candidate order: exported first, then a kind compatible with the
+ * reference, then `(path, start_line, name)`. File paths and line numbers survive
+ * re-parsing; symbol ids do not, so they are deliberately not part of the tie-break.
  */
+function compareCandidates(
+  a: ResolvedSymbolRow,
+  b: ResolvedSymbolRow,
+  referenceKind: string
+): number {
+  if (a.exported !== b.exported) return b.exported - a.exported;
+  const aMatches = kindCompatibleForExact(referenceKind, a.kind) ? 1 : 0;
+  const bMatches = kindCompatibleForExact(referenceKind, b.kind) ? 1 : 0;
+  if (aMatches !== bMatches) return bMatches - aMatches;
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  if (a.start_line !== b.start_line) return a.start_line - b.start_line;
+  if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+  return 0;
+}
+
 function pickCandidate(
   candidates: ResolvedSymbolRow[],
   referenceKind: string
@@ -329,19 +363,41 @@ function pickCandidate(
   let best = candidates[0]!;
   for (let i = 1; i < candidates.length; i++) {
     const candidate = candidates[i]!;
-    if (candidate.exported !== best.exported) {
-      if (candidate.exported > best.exported) best = candidate;
-      continue;
-    }
-    const candidateMatches = kindMatches(referenceKind, candidate.kind) ? 1 : 0;
-    const bestMatches = kindMatches(referenceKind, best.kind) ? 1 : 0;
-    if (candidateMatches !== bestMatches) {
-      if (candidateMatches > bestMatches) best = candidate;
-      continue;
-    }
-    if (candidate.id < best.id) best = candidate;
+    if (compareCandidates(candidate, best, referenceKind) < 0) best = candidate;
   }
   return best;
+}
+
+/**
+ * The method a receiver-typed access names, or null when the evidence is not unique.
+ * Nested-method grammars require the member's span to sit inside the type's span, so a
+ * free function sharing the name cannot be picked. Go declares methods outside the
+ * struct, so the type's file is the narrowest stored scope there.
+ */
+function findReceiverMethod(
+  ref: RefRow,
+  type: ResolvedSymbolRow,
+  byFile: Map<number, ResolvedSymbolRow[]>,
+  languageByFile: Map<number, string | null>
+): ResolvedSymbolRow | null {
+  const candidates = (byFile.get(type.file_id) ?? []).filter(
+    (symbol) =>
+      symbol.id !== type.id &&
+      symbol.name === ref.name &&
+      RECEIVER_MEMBER_KINDS.has(symbol.kind)
+  );
+  if (candidates.length === 0) return null;
+
+  if (languageByFile.get(type.file_id) === 'go') {
+    const methods = candidates.filter((symbol) => symbol.kind === 'method');
+    const pool = methods.length > 0 ? methods : candidates;
+    return pool.length === 1 ? pool[0]! : null;
+  }
+
+  const nested = candidates.filter(
+    (symbol) => symbol.start_line >= type.start_line && symbol.end_line <= type.end_line
+  );
+  return nested.length === 1 ? nested[0]! : null;
 }
 
 /**
@@ -349,16 +405,20 @@ function pickCandidate(
  * every build (not only changed files): an unchanged caller of a symbol added later must
  * pick up the new definition on the next resolution pass.
  *
- * Order per ref: same-file definition, receiver-typed member call, imported-file
- * definition, unique global definition. Ambiguity is left `unresolved`; a deterministic
- * pick is only made when several same-scope candidates exist.
+ * Order per ref: receiver-typed member call, same-file definition, imported-file
+ * definition, unique global definition. Names are matched case-sensitively — identifiers
+ * are case-sensitive; only the future query-target grammar is case-insensitive. A
+ * receiver-typed ref never takes a same-file free definition as `exact`; if the member
+ * cannot be named uniquely it falls through to the imported/global heuristics. Ambiguity
+ * is left `unresolved`.
  */
 export function resolveReferences(db: Database.Database): ResolutionCounts {
   const symbols = db
     .prepare(
-      `SELECT id, file_id, name, kind, exported
-         FROM symbols
-        ORDER BY id`
+      `SELECT s.id, s.file_id, s.name, s.kind, s.exported, s.start_line, s.end_line, f.path
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        ORDER BY s.id`
     )
     .all() as ResolvedSymbolRow[];
   const refs = db
@@ -387,10 +447,9 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
   const languageByFile = new Map<number, string | null>();
   for (const file of fileRows) languageByFile.set(file.id, file.language);
   for (const symbol of symbols) {
-    const nameKey = lowerName(symbol.name);
-    const named = byName.get(nameKey);
+    const named = byName.get(symbol.name);
     if (named) named.push(symbol);
-    else byName.set(nameKey, [symbol]);
+    else byName.set(symbol.name, [symbol]);
 
     const inFile = byFile.get(symbol.file_id);
     if (inFile) inFile.push(symbol);
@@ -423,26 +482,12 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
 
   const writeAll = db.transaction(() => {
     for (const ref of refs) {
-      const nameKey = lowerName(ref.name);
       const imported = importsByFile.get(ref.file_id);
 
-      // 1. Same-file definition.
-      const sameFile = (byFile.get(ref.file_id) ?? []).filter(
-        (symbol) => lowerName(symbol.name) === nameKey
-      );
-      if (sameFile.length === 1) {
-        resolve(ref.id, sameFile[0]!.id, 'exact');
-        continue;
-      }
-      if (sameFile.length > 1) {
-        resolve(ref.id, pickCandidate(sameFile, ref.kind).id, 'heuristic');
-        continue;
-      }
-
-      // 2. Receiver-typed member call: the type names the method's file.
+      // 1. Receiver-typed member call. This runs before the same-file rule: a free
+      //    `run()` beside `s.run()` must not capture a member access as exact.
       if (ref.receiver_type) {
-        const typeKey = lowerName(ref.receiver_type);
-        const types = (byName.get(typeKey) ?? []).filter(
+        const types = (byName.get(ref.receiver_type) ?? []).filter(
           (symbol) =>
             TYPE_KINDS.has(symbol.kind) &&
             (symbol.file_id === ref.file_id
@@ -450,34 +495,50 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
               : imported?.has(symbol.file_id) === true && symbol.exported === 1)
         );
         if (types.length === 1) {
-          const type = types[0]!;
-          const methods = (byFile.get(type.file_id) ?? []).filter(
-            (symbol) => symbol.id !== type.id && lowerName(symbol.name) === nameKey
-          );
-          if (methods.length === 1) {
-            resolve(ref.id, methods[0]!.id, 'heuristic');
+          const method = findReceiverMethod(ref, types[0]!, byFile, languageByFile);
+          if (method) {
+            resolve(ref.id, method.id, 'heuristic');
             continue;
           }
+        }
+        // No unique member: keep out of the same-file exact path and try imports/global.
+      } else {
+        // 2. Same-file definition.
+        const sameFile = (byName.get(ref.name) ?? []).filter(
+          (symbol) => symbol.file_id === ref.file_id
+        );
+        if (sameFile.length === 1) {
+          if (kindCompatibleForExact(ref.kind, sameFile[0]!.kind)) {
+            resolve(ref.id, sameFile[0]!.id, 'exact');
+            continue;
+          }
+          // A lone but implausible kind (e.g. an interface used as a call) is not exact.
+        } else if (sameFile.length > 1) {
+          resolve(ref.id, pickCandidate(sameFile, ref.kind).id, 'heuristic');
+          continue;
         }
       }
 
       // 3. Definition in a file this one imports. Cross-file use requires an export.
       if (imported) {
-        const importedCandidates = (byName.get(nameKey) ?? []).filter(
+        const exported = (byName.get(ref.name) ?? []).filter(
           (symbol) => symbol.exported === 1 && imported.has(symbol.file_id)
         );
-        if (importedCandidates.length === 1) {
-          resolve(ref.id, importedCandidates[0]!.id, 'exact');
+        const compatible = exported.filter((symbol) =>
+          kindCompatibleForExact(ref.kind, symbol.kind)
+        );
+        if (compatible.length === 1 && exported.length === 1) {
+          resolve(ref.id, compatible[0]!.id, 'exact');
           continue;
         }
-        if (importedCandidates.length > 1) {
-          resolve(ref.id, pickCandidate(importedCandidates, ref.kind).id, 'heuristic');
+        if (compatible.length > 0) {
+          resolve(ref.id, pickCandidate(compatible, ref.kind).id, 'heuristic');
           continue;
         }
       }
 
       // 4. A unique repository-wide definition: exported, or in the same language.
-      const global = byName.get(nameKey) ?? [];
+      const global = byName.get(ref.name) ?? [];
       if (global.length === 1) {
         const only = global[0]!;
         if (
@@ -498,9 +559,11 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
 }
 
 /**
- * Insert call-graph edges for resolved occurrences. Must run **after** the import-edge
- * pass — `buildFileLevelEdges` clears the edge table — and relies on the unique
- * `(from, to, kind)` index for idempotency. Returns how many rows were actually inserted.
+ * Rebuild call-graph edges from the current resolved occurrences. Clears only the
+ * reference-derived kinds first — import edges are owned by the import pass — so a ref
+ * that became unresolved or changed target cannot leave a stale edge behind. Safe to
+ * call standalone and repeatedly; relies on the unique `(from, to, kind)` index for
+ * idempotency. Returns how many rows were actually inserted.
  */
 export function buildReferenceEdges(db: Database.Database): number {
   const rows = db
@@ -514,18 +577,22 @@ export function buildReferenceEdges(db: Database.Database): number {
     )
     .all() as Array<{ fromId: number; toId: number; kind: string }>;
 
+  const deleteStale = db.prepare(
+    `DELETE FROM edges WHERE kind IN ('calls', 'extends', 'implements')`
+  );
   const insert = db.prepare(
     'INSERT OR IGNORE INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, ?)'
   );
 
-  let inserted = 0;
-  const insertAll = db.transaction(() => {
+  const rebuild = db.transaction(() => {
+    deleteStale.run();
+    let inserted = 0;
     for (const row of rows) {
       const edgeKind = EDGE_KIND_BY_REFERENCE_KIND[row.kind];
       if (!edgeKind) continue;
       inserted += insert.run(row.fromId, row.toId, edgeKind).changes;
     }
+    return inserted;
   });
-  insertAll();
-  return inserted;
+  return rebuild();
 }
