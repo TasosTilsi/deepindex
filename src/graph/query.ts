@@ -1,5 +1,14 @@
 import type Database from 'better-sqlite3';
-import type { SymbolDef } from '../types.js';
+import type {
+  CallHit,
+  Page,
+  ReferenceKind,
+  ResolutionConfidence,
+  SymbolContext,
+  SymbolDef,
+  TargetResolution,
+  UsageHit,
+} from '../types.js';
 
 export interface FindSymbolsOptions {
   /** Maximum rows to return. Defaults to 20, clamped to 200. */
@@ -116,4 +125,504 @@ export function findSymbols(
     exported: row.exported === 1,
     docstring: row.docstring,
   }));
+}
+
+// ---------------------------------------------------------------------------
+// v0.4.0 code-intelligence read API: target resolution, symbol context,
+// callers and callees. Every function here is read-only and deterministic.
+// ---------------------------------------------------------------------------
+
+const SYMBOL_COLUMNS = `s.id AS id, s.name AS name, s.kind AS kind, f.path AS path,
+       s.start_line AS startLine, s.end_line AS endLine, s.exported AS exported,
+       s.docstring AS docstring`;
+
+/** Reference kinds that form call-graph edges (and therefore callers/callees). */
+const CALL_REFERENCE_KINDS: readonly ReferenceKind[] = [
+  'call',
+  'new',
+  'jsx',
+  'extends',
+  'implements',
+];
+
+/** Kinds that can enclose a `Class.method` target. */
+const NESTED_TYPE_KINDS: readonly string[] = [
+  'class',
+  'interface',
+  'type',
+  'enum',
+  'struct',
+  'trait',
+  'record',
+];
+
+export interface SymbolContextOptions {
+  /** Usages returned. Defaults to 20, clamped to 200. */
+  usageLimit?: number;
+  /** Callers returned. Defaults to 20, clamped to 200. */
+  callerLimit?: number;
+  /** Callees returned. Defaults to 20, clamped to 200. */
+  calleeLimit?: number;
+  /** Rows skipped in each section independently. Defaults to 0. */
+  offset?: number;
+  /** Usage kinds to include; all kinds when omitted. */
+  kinds?: ReferenceKind[];
+  /** Include same-name occurrences that resolved to no symbol. Defaults to false. */
+  includeUnresolved?: boolean;
+}
+
+export interface CallPageOptions {
+  /** Rows returned. Defaults to 20, clamped to 200. */
+  limit?: number;
+  /** Rows skipped. Defaults to 0. */
+  offset?: number;
+}
+
+function mapSymbol(row: SymbolRow): SymbolDef {
+  return {
+    id: row.id,
+    name: row.name,
+    kind: row.kind,
+    path: row.path,
+    startLine: row.startLine,
+    endLine: row.endLine,
+    exported: row.exported === 1,
+    docstring: row.docstring ?? '',
+  };
+}
+
+/** Deterministic candidate order shared by every resolution branch. */
+function compareByPathAndId(a: SymbolDef, b: SymbolDef): number {
+  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+  return a.id - b.id;
+}
+
+function selectSymbols(
+  db: Database.Database,
+  where: string,
+  params: Array<string | number>
+): SymbolDef[] {
+  const rows = db
+    .prepare(
+      `SELECT ${SYMBOL_COLUMNS}
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        WHERE ${where}
+        ORDER BY f.path ASC, s.id ASC`
+    )
+    .all(...params) as SymbolRow[];
+  return rows.map(mapSymbol);
+}
+
+function getSymbolById(db: Database.Database, id: number): SymbolDef | null {
+  const row = db
+    .prepare(
+      `SELECT ${SYMBOL_COLUMNS}
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        WHERE s.id = ?`
+    )
+    .get(id) as SymbolRow | undefined;
+  return row ? mapSymbol(row) : null;
+}
+
+/** Bare-name grammar: exact case first, then case-insensitive; never pick between matches. */
+function resolveBareName(db: Database.Database, name: string): TargetResolution {
+  let rows = selectSymbols(db, 's.name = ?', [name]);
+  if (rows.length === 0) {
+    rows = selectSymbols(db, 'LOWER(s.name) = LOWER(?)', [name]);
+  }
+  if (rows.length === 0) return { kind: 'not-found' };
+  if (rows.length === 1) return { kind: 'symbol', symbol: rows[0]! };
+  return { kind: 'ambiguous', candidates: rows };
+}
+
+/** Path-qualified grammar: exact path and exact name; ambiguity is reported, not resolved. */
+function resolvePathQualified(
+  db: Database.Database,
+  path: string,
+  name: string
+): TargetResolution {
+  const rows = selectSymbols(db, 'f.path = ? AND s.name = ?', [path, name]);
+  if (rows.length === 0) return { kind: 'not-found' };
+  if (rows.length === 1) return { kind: 'symbol', symbol: rows[0]! };
+  return { kind: 'ambiguous', candidates: rows };
+}
+
+/** `Class.method`: a method whose span sits inside a class/type of that name. */
+function resolveNestedMethod(
+  db: Database.Database,
+  className: string,
+  methodName: string
+): TargetResolution {
+  const placeholders = NESTED_TYPE_KINDS.map(() => '?').join(', ');
+  let types = selectSymbols(db, `s.name = ? AND s.kind IN (${placeholders})`, [
+    className,
+    ...NESTED_TYPE_KINDS,
+  ]);
+  if (types.length === 0) {
+    types = selectSymbols(db, `LOWER(s.name) = LOWER(?) AND s.kind IN (${placeholders})`, [
+      className,
+      ...NESTED_TYPE_KINDS,
+    ]);
+  }
+  if (types.length === 0) return { kind: 'not-found' };
+
+  // Two matching classes may be in the same file; dedupe before deciding ambiguity.
+  const candidates = new Map<number, SymbolDef>();
+  for (const type of types) {
+    const methods = selectSymbols(
+      db,
+      'f.path = ? AND s.name = ? AND s.start_line >= ? AND s.end_line <= ? AND s.id != ?',
+      [type.path, methodName, type.startLine, type.endLine, type.id]
+    );
+    for (const method of methods) candidates.set(method.id, method);
+  }
+
+  const matches = [...candidates.values()].sort(compareByPathAndId);
+  if (matches.length === 0) return { kind: 'not-found' };
+  if (matches.length === 1) return { kind: 'symbol', symbol: matches[0]! };
+  return { kind: 'ambiguous', candidates: matches };
+}
+
+/**
+ * Shared target grammar for every symbol-facing surface:
+ *   `123` / `#123`             → symbol id;
+ *   `path/to/file.ts:name`     → path-qualified (split on the last `:` or `#`);
+ *   `path/to/file.ts#name`     → path-qualified;
+ *   `name`                     → exact name, then case-insensitive;
+ *   `Class.method`             → a method nested inside a class/type span.
+ *
+ * Ambiguity always returns `ambiguous` with candidates; no surface silently picks one.
+ */
+export function resolveSymbolTarget(
+  db: Database.Database,
+  input: string | number
+): TargetResolution {
+  if (typeof input === 'number') {
+    if (!Number.isInteger(input)) return { kind: 'not-found' };
+    const symbol = getSymbolById(db, input);
+    return symbol ? { kind: 'symbol', symbol } : { kind: 'not-found' };
+  }
+
+  const raw = input.trim();
+  if (raw === '') return { kind: 'not-found' };
+
+  // Numeric targets are ids before anything else; `#123` is the explicit form.
+  const idMatch = /^#?(\d+)$/.exec(raw);
+  if (idMatch) {
+    const symbol = getSymbolById(db, Number(idMatch[1]));
+    return symbol ? { kind: 'symbol', symbol } : { kind: 'not-found' };
+  }
+
+  // Path-qualified targets split on the LAST `:` or `#`, so a name may itself contain
+  // the other separator.
+  const separator = Math.max(raw.lastIndexOf(':'), raw.lastIndexOf('#'));
+  if (separator > 0) {
+    const path = raw.slice(0, separator);
+    const name = raw.slice(separator + 1);
+    if (path !== '' && name !== '') return resolvePathQualified(db, path, name);
+    return { kind: 'not-found' };
+  }
+  if (separator === 0) {
+    // A leading separator is not a valid target (`#name` is not an id).
+    return { kind: 'not-found' };
+  }
+
+  // `Class.method`: exactly one dot and no path separator. A path never reaches here
+  // because path-qualified inputs contain `:`/`#`; a bare dotted path such as `a.ts`
+  // simply resolves as a nested method and reports not-found.
+  const dot = raw.indexOf('.');
+  if (
+    dot > 0 &&
+    dot === raw.lastIndexOf('.') &&
+    !raw.includes('/') &&
+    !raw.includes('\\')
+  ) {
+    return resolveNestedMethod(db, raw.slice(0, dot), raw.slice(dot + 1));
+  }
+
+  return resolveBareName(db, raw);
+}
+
+function normalizeKinds(
+  column: string,
+  kinds: readonly ReferenceKind[] | undefined
+): { sql: string; params: string[] } {
+  if (kinds === undefined) return { sql: '', params: [] };
+  // An explicit empty list matches nothing rather than silently disabling the filter.
+  if (kinds.length === 0) return { sql: ' AND 0', params: [] };
+  return {
+    sql: ` AND ${column} IN (${kinds.map(() => '?').join(', ')})`,
+    params: [...kinds],
+  };
+}
+
+interface UsageSqlRow {
+  refId: number;
+  path: string;
+  line: number;
+  col: number;
+  kind: string;
+  receiver: string | null;
+  confidence: string;
+  enclosingId: number | null;
+  enclosingName: string | null;
+  enclosingKind: string | null;
+  enclosingPath: string | null;
+  enclosingStartLine: number | null;
+  enclosingEndLine: number | null;
+  enclosingExported: number | null;
+  enclosingDocstring: string | null;
+}
+
+function mapUsage(row: UsageSqlRow): UsageHit {
+  const hit: UsageHit = {
+    path: row.path,
+    line: row.line,
+    col: row.col,
+    kind: row.kind as ReferenceKind,
+    confidence: row.confidence as ResolutionConfidence,
+  };
+  if (row.receiver !== null) hit.receiver = row.receiver;
+  if (
+    row.enclosingId !== null &&
+    row.enclosingName !== null &&
+    row.enclosingKind !== null &&
+    row.enclosingPath !== null &&
+    row.enclosingStartLine !== null &&
+    row.enclosingEndLine !== null &&
+    row.enclosingExported !== null
+  ) {
+    hit.enclosing = {
+      id: row.enclosingId,
+      name: row.enclosingName,
+      kind: row.enclosingKind,
+      path: row.enclosingPath,
+      startLine: row.enclosingStartLine,
+      endLine: row.enclosingEndLine,
+      exported: row.enclosingExported === 1,
+      docstring: row.enclosingDocstring ?? '',
+    };
+  }
+  return hit;
+}
+
+interface CallSqlRow extends SymbolRow {
+  refId: number;
+  line: number;
+  col: number;
+  refKind: string;
+  confidence: string;
+}
+
+function callVia(kind: string): 'call' | 'extends' | 'implements' {
+  if (kind === 'extends') return 'extends';
+  if (kind === 'implements') return 'implements';
+  return 'call';
+}
+
+function mapCall(row: CallSqlRow): CallHit {
+  return {
+    symbol: mapSymbol(row),
+    line: row.line,
+    confidence: row.confidence as ResolutionConfidence,
+    via: callVia(row.refKind),
+  };
+}
+
+function queryUsages(
+  db: Database.Database,
+  symbol: SymbolDef,
+  opts: {
+    limit: number;
+    offset: number;
+    kinds?: ReferenceKind[];
+    includeUnresolved: boolean;
+  }
+): Page<UsageHit> {
+  const includeUnresolved = opts.includeUnresolved;
+  const where = includeUnresolved
+    ? '(r.target_symbol_id = ? OR (r.target_symbol_id IS NULL AND r.name = ?))'
+    : 'r.target_symbol_id = ?';
+  const whereParams: Array<string | number> = includeUnresolved
+    ? [symbol.id, symbol.name]
+    : [symbol.id];
+  const kinds = normalizeKinds('r.kind', opts.kinds);
+  const params = [...whereParams, ...kinds.params];
+
+  const total = (
+    db
+      .prepare(`SELECT COUNT(*) AS total FROM symbol_refs r WHERE ${where}${kinds.sql}`)
+      .get(...params) as { total: number }
+  ).total;
+
+  const rows = db
+    .prepare(
+      `SELECT r.id AS refId, f.path AS path, r.start_line AS line, r.start_col AS col,
+              r.kind AS kind, r.receiver AS receiver, r.confidence AS confidence,
+              es.id AS enclosingId, es.name AS enclosingName, es.kind AS enclosingKind,
+              ef.path AS enclosingPath, es.start_line AS enclosingStartLine,
+              es.end_line AS enclosingEndLine, es.exported AS enclosingExported,
+              es.docstring AS enclosingDocstring
+         FROM symbol_refs r
+         JOIN files f ON f.id = r.file_id
+         LEFT JOIN symbols es ON es.id = r.from_symbol_id
+         LEFT JOIN files ef ON ef.id = es.file_id
+        WHERE ${where}${kinds.sql}
+        ORDER BY f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC
+        LIMIT ? OFFSET ?`
+    )
+    .all(...params, opts.limit, opts.offset) as UsageSqlRow[];
+
+  const items = rows.map(mapUsage);
+  return { total, items, omitted: total - items.length };
+}
+
+function queryCallers(
+  db: Database.Database,
+  symbol: SymbolDef,
+  opts: { limit: number; offset: number }
+): Page<CallHit> {
+  const kindPlaceholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
+  const where = `r.target_symbol_id = ? AND r.kind IN (${kindPlaceholders})`;
+  const params: Array<string | number> = [symbol.id, ...CALL_REFERENCE_KINDS];
+
+  const total = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS total
+           FROM symbol_refs r
+           JOIN symbols s ON s.id = r.from_symbol_id
+          WHERE ${where}`
+      )
+      .get(...params) as { total: number }
+  ).total;
+
+  const rows = db
+    .prepare(
+      `SELECT r.id AS refId, r.start_line AS line, r.start_col AS col,
+              r.kind AS refKind, r.confidence AS confidence,
+              ${SYMBOL_COLUMNS}
+         FROM symbol_refs r
+         JOIN symbols s ON s.id = r.from_symbol_id
+         JOIN files f ON f.id = s.file_id
+        WHERE ${where}
+        ORDER BY f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC
+        LIMIT ? OFFSET ?`
+    )
+    .all(...params, opts.limit, opts.offset) as CallSqlRow[];
+
+  const items = rows.map(mapCall);
+  return { total, items, omitted: total - items.length };
+}
+
+function queryCallees(
+  db: Database.Database,
+  symbol: SymbolDef,
+  opts: { limit: number; offset: number }
+): Page<CallHit> {
+  const kindPlaceholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
+  const where = `r.from_symbol_id = ? AND r.target_symbol_id IS NOT NULL
+                   AND r.kind IN (${kindPlaceholders})`;
+  const params: Array<string | number> = [symbol.id, ...CALL_REFERENCE_KINDS];
+
+  const total = (
+    db
+      .prepare(
+        `SELECT COUNT(*) AS total
+           FROM symbol_refs r
+           JOIN symbols s ON s.id = r.target_symbol_id
+          WHERE ${where}`
+      )
+      .get(...params) as { total: number }
+  ).total;
+
+  const rows = db
+    .prepare(
+      `SELECT r.id AS refId, r.start_line AS line, r.start_col AS col,
+              r.kind AS refKind, r.confidence AS confidence,
+              ${SYMBOL_COLUMNS}
+         FROM symbol_refs r
+         JOIN symbols s ON s.id = r.target_symbol_id
+         JOIN files f ON f.id = s.file_id
+        WHERE ${where}
+        ORDER BY r.start_line ASC, r.start_col ASC, r.id ASC
+        LIMIT ? OFFSET ?`
+    )
+    .all(...params, opts.limit, opts.offset) as CallSqlRow[];
+
+  const items = rows.map(mapCall);
+  return { total, items, omitted: total - items.length };
+}
+
+/**
+ * Resolve one target and return its definitions, usages, callers and callees.
+ *
+ * Definitions are every symbol with the target's exact name in any file. Usages are the
+ * resolved occurrences targeting it, plus (optionally) same-name unresolved occurrences.
+ * Callers/callees walk the resolved call/construction/inheritance occurrences in each
+ * direction. Each section is paged independently and reports a truthful total.
+ */
+export function symbolContext(
+  db: Database.Database,
+  target: string | number,
+  opts: SymbolContextOptions = {}
+): SymbolContext | { error: 'ambiguous'; candidates: SymbolDef[] } | null {
+  const resolution = resolveSymbolTarget(db, target);
+  if (resolution.kind === 'ambiguous') {
+    return { error: 'ambiguous', candidates: resolution.candidates };
+  }
+  if (resolution.kind === 'not-found') return null;
+
+  const symbol = resolution.symbol;
+  const offset = normalizeOffset(opts.offset);
+
+  return {
+    symbol,
+    definitions: selectSymbols(db, 's.name = ?', [symbol.name]),
+    usages: queryUsages(db, symbol, {
+      limit: normalizeLimit(opts.usageLimit),
+      offset,
+      kinds: opts.kinds,
+      includeUnresolved: opts.includeUnresolved === true,
+    }),
+    callers: queryCallers(db, symbol, {
+      limit: normalizeLimit(opts.callerLimit),
+      offset,
+    }),
+    callees: queryCallees(db, symbol, {
+      limit: normalizeLimit(opts.calleeLimit),
+      offset,
+    }),
+  };
+}
+
+/** Callers of a target. Not-found and ambiguous targets return an empty page; surfaces
+ *  use `resolveSymbolTarget` when they need to explain the failure. */
+export function callers(
+  db: Database.Database,
+  target: string | number,
+  opts: CallPageOptions = {}
+): Page<CallHit> {
+  const resolution = resolveSymbolTarget(db, target);
+  if (resolution.kind !== 'symbol') return { total: 0, items: [], omitted: 0 };
+  return queryCallers(db, resolution.symbol, {
+    limit: normalizeLimit(opts.limit),
+    offset: normalizeOffset(opts.offset),
+  });
+}
+
+/** Callees of a target. Not-found and ambiguous targets return an empty page. */
+export function callees(
+  db: Database.Database,
+  target: string | number,
+  opts: CallPageOptions = {}
+): Page<CallHit> {
+  const resolution = resolveSymbolTarget(db, target);
+  if (resolution.kind !== 'symbol') return { total: 0, items: [], omitted: 0 };
+  return queryCallees(db, resolution.symbol, {
+    limit: normalizeLimit(opts.limit),
+    offset: normalizeOffset(opts.offset),
+  });
 }

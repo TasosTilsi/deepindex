@@ -1,7 +1,20 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type Database from 'better-sqlite3';
-import { makeRefDb, addFile, addSymbol } from './helpers/ref-db.js';
-import { findSymbols } from '../src/graph/query.js';
+import type { SymbolContext, SymbolDef, TargetResolution } from '../src/types.js';
+import {
+  makeRefDb,
+  addFile,
+  addSymbol,
+  addRef,
+  addEdge,
+} from './helpers/ref-db.js';
+import {
+  findSymbols,
+  resolveSymbolTarget,
+  symbolContext,
+  callers,
+  callees,
+} from '../src/graph/query.js';
 
 describe('findSymbols (task 2.1)', () => {
   let db: Database.Database;
@@ -206,5 +219,494 @@ describe('findSymbols (task 2.1)', () => {
     const second = findSymbols(db, 'bar');
 
     expect(second).toEqual(first);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 2.2: target resolution, symbol context, callers and callees.
+// ---------------------------------------------------------------------------
+
+function expectSymbol(res: TargetResolution): SymbolDef {
+  if (res.kind !== 'symbol') throw new Error(`expected a symbol, got ${res.kind}`);
+  return res.symbol;
+}
+
+function expectContext(res: ReturnType<typeof symbolContext>): SymbolContext {
+  if (res === null) throw new Error('expected a symbol context, got null');
+  if ('error' in res) throw new Error(`expected a symbol context, got ${res.error}`);
+  return res;
+}
+
+describe('resolveSymbolTarget', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('resolves a numeric id, a decimal string and a #-prefixed id', () => {
+    const a = addFile(db, 'src/a.ts');
+    const id = addSymbol(db, a, 'Alpha');
+
+    expect(expectSymbol(resolveSymbolTarget(db, id)).id).toBe(id);
+    expect(expectSymbol(resolveSymbolTarget(db, String(id))).id).toBe(id);
+    expect(expectSymbol(resolveSymbolTarget(db, `#${id}`)).id).toBe(id);
+  });
+
+  it('returns not-found for an unknown or malformed id', () => {
+    expect(resolveSymbolTarget(db, 9999)).toEqual({ kind: 'not-found' });
+    expect(resolveSymbolTarget(db, '#9999')).toEqual({ kind: 'not-found' });
+    expect(resolveSymbolTarget(db, '12.5')).toEqual({ kind: 'not-found' });
+  });
+
+  it('resolves path-qualified targets on : and #, splitting on the last separator', () => {
+    const a = addFile(db, 'src/a.ts');
+    const b = addFile(db, 'src/dir/b.ts');
+    addSymbol(db, a, 'helper');
+    const id = addSymbol(db, b, 'helper');
+
+    expect(expectSymbol(resolveSymbolTarget(db, 'src/dir/b.ts:helper')).id).toBe(id);
+    expect(expectSymbol(resolveSymbolTarget(db, 'src/dir/b.ts#helper')).id).toBe(id);
+    expect(expectSymbol(resolveSymbolTarget(db, 'src/a.ts:helper')).id).not.toBe(id);
+    expect(resolveSymbolTarget(db, 'src/missing.ts:helper')).toEqual({ kind: 'not-found' });
+  });
+
+  it('resolves a bare name exactly first, then case-insensitively', () => {
+    const a = addFile(db, 'src/a.ts');
+    const id = addSymbol(db, a, 'Helper');
+
+    expect(expectSymbol(resolveSymbolTarget(db, 'Helper')).id).toBe(id);
+    expect(expectSymbol(resolveSymbolTarget(db, 'helper')).id).toBe(id);
+  });
+
+  it('prefers an exact-case definition over different-case definitions of the same name', () => {
+    const a = addFile(db, 'src/a.ts');
+    const lower = addSymbol(db, a, 'helper');
+    addSymbol(db, a, 'Helper', { startLine: 10, endLine: 11 });
+
+    expect(expectSymbol(resolveSymbolTarget(db, 'helper')).id).toBe(lower);
+  });
+
+  it('returns ambiguous candidates rather than silently picking a duplicate bare name', () => {
+    const a = addFile(db, 'src/a.ts');
+    const z = addFile(db, 'src/z.ts');
+    addSymbol(db, a, 'Helper');
+    addSymbol(db, z, 'Helper');
+
+    const result = resolveSymbolTarget(db, 'Helper');
+
+    expect(result.kind).toBe('ambiguous');
+    if (result.kind !== 'ambiguous') throw new Error('expected ambiguous');
+    expect(result.candidates.map((c) => c.path)).toEqual(['src/a.ts', 'src/z.ts']);
+  });
+
+  it('returns ambiguous when the case-insensitive fallback matches several definitions', () => {
+    const a = addFile(db, 'src/a.ts');
+    const z = addFile(db, 'src/z.ts');
+    addSymbol(db, a, 'Helper');
+    addSymbol(db, z, 'HELPER');
+
+    const result = resolveSymbolTarget(db, 'helper');
+
+    expect(result.kind).toBe('ambiguous');
+    if (result.kind !== 'ambiguous') throw new Error('expected ambiguous');
+    expect(result.candidates).toHaveLength(2);
+  });
+
+  it('resolves Class.method to the method nested inside the class span', () => {
+    const a = addFile(db, 'src/a.ts');
+    addSymbol(db, a, 'Service', { kind: 'class', startLine: 0, endLine: 20 });
+    const method = addSymbol(db, a, 'run', { kind: 'method', startLine: 4, endLine: 9 });
+    // A same-named free function outside the class must not be chosen.
+    addSymbol(db, a, 'run', { kind: 'function', startLine: 30, endLine: 32 });
+
+    expect(expectSymbol(resolveSymbolTarget(db, 'Service.run')).id).toBe(method);
+  });
+
+  it('returns ambiguous for Class.method when several classes provide the method', () => {
+    const a = addFile(db, 'src/a.ts');
+    const z = addFile(db, 'src/z.ts');
+    addSymbol(db, a, 'Service', { kind: 'class', startLine: 0, endLine: 20 });
+    addSymbol(db, z, 'Service', { kind: 'class', startLine: 0, endLine: 20 });
+    addSymbol(db, a, 'run', { kind: 'method', startLine: 4, endLine: 9 });
+    addSymbol(db, z, 'run', { kind: 'method', startLine: 4, endLine: 9 });
+
+    expect(resolveSymbolTarget(db, 'Service.run').kind).toBe('ambiguous');
+  });
+
+  it('returns not-found for an unknown Class.method', () => {
+    const a = addFile(db, 'src/a.ts');
+    addSymbol(db, a, 'Service', { kind: 'class', startLine: 0, endLine: 20 });
+
+    expect(resolveSymbolTarget(db, 'Service.missing')).toEqual({ kind: 'not-found' });
+    expect(resolveSymbolTarget(db, 'Missing.run')).toEqual({ kind: 'not-found' });
+  });
+});
+
+describe('symbolContext', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  interface Fixture {
+    caller: number;
+    helper: number;
+    duplicateHelper: number;
+    util: number;
+  }
+
+  function buildFixture(): Fixture {
+    const a = addFile(db, 'src/a.ts');
+    const b = addFile(db, 'src/b.ts');
+    const c = addFile(db, 'src/c.ts');
+    const d = addFile(db, 'src/d.ts');
+    const caller = addSymbol(db, a, 'caller', { kind: 'function', startLine: 0, endLine: 10 });
+    const helper = addSymbol(db, b, 'helper', { kind: 'function', startLine: 0, endLine: 10 });
+    const duplicateHelper = addSymbol(db, d, 'helper', {
+      kind: 'function',
+      startLine: 0,
+      endLine: 2,
+    });
+    const util = addSymbol(db, c, 'util', { kind: 'function', startLine: 0, endLine: 5 });
+
+    // caller -> helper: a call (caller/callee) and a read-only reference (usage only).
+    addRef(db, a, helper, { name: 'helper', kind: 'call', fromSymbolId: caller, line: 3 });
+    addRef(db, a, helper, { name: 'helper', kind: 'reference', fromSymbolId: caller, line: 5 });
+    // helper -> util: one callee.
+    addRef(db, b, util, { name: 'util', kind: 'call', fromSymbolId: helper, line: 4 });
+    // An occurrence of the same name that resolved to nothing.
+    addRef(db, c, null, { name: 'helper', kind: 'call', line: 7 });
+
+    addEdge(db, caller, helper, 'calls');
+    addEdge(db, helper, util, 'calls');
+
+    return { caller, helper, duplicateHelper, util };
+  }
+
+  it('returns definitions, usages, callers and callees for a path-qualified target', () => {
+    const ids = buildFixture();
+    const context = expectContext(symbolContext(db, 'src/b.ts:helper'));
+
+    expect(context.symbol.id).toBe(ids.helper);
+    expect(context.definitions.map((s) => s.id)).toEqual([ids.helper, ids.duplicateHelper]);
+
+    expect(context.usages.total).toBe(2);
+    expect(context.usages.omitted).toBe(0);
+    expect(context.usages.items.map((u) => u.line)).toEqual([3, 5]);
+    expect(context.usages.items[0]).toMatchObject({
+      path: 'src/a.ts',
+      line: 3,
+      col: 0,
+      kind: 'call',
+      confidence: 'exact',
+      enclosing: { id: ids.caller, name: 'caller', path: 'src/a.ts' },
+    });
+    expect(context.usages.items[1]!.kind).toBe('reference');
+
+    expect(context.callers.total).toBe(1);
+    expect(context.callers.items[0]).toMatchObject({
+      symbol: { id: ids.caller, name: 'caller', path: 'src/a.ts' },
+      line: 3,
+      confidence: 'exact',
+      via: 'call',
+    });
+
+    expect(context.callees.total).toBe(1);
+    expect(context.callees.items[0]).toMatchObject({
+      symbol: { id: ids.util, name: 'util', path: 'src/c.ts' },
+      line: 4,
+      confidence: 'exact',
+      via: 'call',
+    });
+  });
+
+  it('excludes unresolved rows by default and includes same-name ones on request', () => {
+    buildFixture();
+    const without = expectContext(symbolContext(db, 'src/b.ts:helper'));
+    const withUnresolved = expectContext(
+      symbolContext(db, 'src/b.ts:helper', { includeUnresolved: true })
+    );
+
+    expect(without.usages.total).toBe(2);
+    expect(withUnresolved.usages.total).toBe(3);
+    expect(withUnresolved.usages.items.map((u) => u.path)).toEqual([
+      'src/a.ts',
+      'src/a.ts',
+      'src/c.ts',
+    ]);
+    expect(withUnresolved.usages.items[2]).toMatchObject({
+      path: 'src/c.ts',
+      line: 7,
+      kind: 'call',
+      confidence: 'unresolved',
+    });
+    expect(withUnresolved.usages.items[2]!.enclosing).toBeUndefined();
+  });
+
+  it('returns ambiguity candidates instead of a context when the bare name is ambiguous', () => {
+    const ids = buildFixture();
+    const result = symbolContext(db, 'helper');
+
+    expect(result).toEqual({
+      error: 'ambiguous',
+      candidates: expect.arrayContaining([
+        expect.objectContaining({ id: ids.helper }),
+        expect.objectContaining({ id: ids.duplicateHelper }),
+      ]),
+    });
+  });
+
+  it('returns null for an unknown target', () => {
+    buildFixture();
+    expect(symbolContext(db, 'does-not-exist')).toBeNull();
+    expect(symbolContext(db, 9999)).toBeNull();
+  });
+
+  it('resolves the right definition among duplicates via a path-qualified target', () => {
+    const ids = buildFixture();
+    const context = expectContext(symbolContext(db, 'src/d.ts:helper'));
+
+    expect(context.symbol.id).toBe(ids.duplicateHelper);
+    // Usages are per-id: the duplicate definition has none.
+    expect(context.usages.total).toBe(0);
+    expect(context.callers.total).toBe(0);
+    expect(context.callees.total).toBe(0);
+  });
+});
+
+describe('symbolContext pagination', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('pages each section independently and reports truthful totals', () => {
+    const a = addFile(db, 'src/a.ts');
+    const b = addFile(db, 'src/b.ts');
+    const target = addSymbol(db, a, 'Target', { startLine: 0, endLine: 5 });
+    const caller1 = addSymbol(db, b, 'caller1', { startLine: 0, endLine: 3 });
+    const caller2 = addSymbol(db, b, 'caller2', { startLine: 5, endLine: 8 });
+    const callee1 = addSymbol(db, b, 'callee1', { startLine: 10, endLine: 12 });
+    const callee2 = addSymbol(db, b, 'callee2', { startLine: 14, endLine: 16 });
+
+    addRef(db, b, target, { name: 'Target', kind: 'call', fromSymbolId: caller1, line: 1 });
+    addRef(db, b, target, { name: 'Target', kind: 'call', fromSymbolId: caller2, line: 6 });
+    addRef(db, a, callee1, { name: 'callee1', kind: 'call', fromSymbolId: target, line: 2 });
+    addRef(db, a, callee2, { name: 'callee2', kind: 'call', fromSymbolId: target, line: 3 });
+
+    const page = expectContext(
+      symbolContext(db, target, { usageLimit: 1, callerLimit: 2, calleeLimit: 1 })
+    );
+
+    expect(page.usages.total).toBe(2);
+    expect(page.usages.items).toHaveLength(1);
+    expect(page.usages.omitted).toBe(1);
+    expect(page.callers.total).toBe(2);
+    expect(page.callers.items).toHaveLength(2);
+    expect(page.callees.total).toBe(2);
+    expect(page.callees.items).toHaveLength(1);
+    expect(page.callees.omitted).toBe(1);
+  });
+
+  it('applies offset to each section independently', () => {
+    const a = addFile(db, 'src/a.ts');
+    const b = addFile(db, 'src/b.ts');
+    const target = addSymbol(db, a, 'Target', { startLine: 0, endLine: 5 });
+    const caller1 = addSymbol(db, b, 'caller1', { startLine: 0, endLine: 3 });
+    const caller2 = addSymbol(db, b, 'caller2', { startLine: 5, endLine: 8 });
+    const callee1 = addSymbol(db, b, 'callee1', { startLine: 10, endLine: 12 });
+    const callee2 = addSymbol(db, b, 'callee2', { startLine: 14, endLine: 16 });
+
+    addRef(db, b, target, { name: 'Target', kind: 'call', fromSymbolId: caller1, line: 1 });
+    addRef(db, b, target, { name: 'Target', kind: 'call', fromSymbolId: caller2, line: 6 });
+    addRef(db, a, callee1, { name: 'callee1', kind: 'call', fromSymbolId: target, line: 2 });
+    addRef(db, a, callee2, { name: 'callee2', kind: 'call', fromSymbolId: target, line: 3 });
+
+    const all = expectContext(symbolContext(db, target));
+    const second = expectContext(symbolContext(db, target, { offset: 1 }));
+
+    expect(second.usages.total).toBe(all.usages.total);
+    expect(second.usages.items).toEqual([all.usages.items[1]]);
+    expect(second.callers.items).toEqual([all.callers.items[1]]);
+    expect(second.callees.items).toEqual([all.callees.items[1]]);
+  });
+
+  it('returns the second of three usages with truthful total and omitted counts', () => {
+    const a = addFile(db, 'src/a.ts');
+    const target = addSymbol(db, a, 'Target');
+    addRef(db, a, target, { name: 'Target', kind: 'call', line: 10 });
+    addRef(db, a, target, { name: 'Target', kind: 'call', line: 20 });
+    addRef(db, a, target, { name: 'Target', kind: 'call', line: 30 });
+
+    const all = expectContext(symbolContext(db, target));
+    const page = expectContext(symbolContext(db, target, { usageLimit: 1, offset: 1 }));
+
+    expect(page.usages.total).toBe(3);
+    expect(page.usages.items).toEqual([all.usages.items[1]]);
+    expect(page.usages.items).toHaveLength(1);
+    expect(page.usages.omitted).toBe(2);
+  });
+
+  it('falls back to defaults for invalid limits/offset and clamps huge limits', () => {
+    const a = addFile(db, 'src/a.ts');
+    const target = addSymbol(db, a, 'Target');
+    for (let i = 0; i < 210; i++) {
+      addRef(db, a, target, { name: 'Target', kind: 'call', line: i + 1 });
+    }
+
+    const defaults = expectContext(
+      symbolContext(db, target, { usageLimit: Number.NaN, offset: -1 })
+    );
+    expect(defaults.usages.items).toHaveLength(20);
+    expect(defaults.usages.items[0]!.line).toBe(1);
+
+    const clamped = expectContext(symbolContext(db, target, { usageLimit: 1_000_000 }));
+    expect(clamped.usages.items).toHaveLength(200);
+    expect(clamped.usages.total).toBe(210);
+    expect(clamped.usages.omitted).toBe(10);
+  });
+});
+
+describe('symbolContext kinds and ordering', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('filters usages by kind, including unresolved rows', () => {
+    const a = addFile(db, 'src/a.ts');
+    const target = addSymbol(db, a, 'Target');
+    addRef(db, a, target, { name: 'Target', kind: 'call', line: 1 });
+    addRef(db, a, target, { name: 'Target', kind: 'reference', line: 2 });
+    addRef(db, a, target, { name: 'Target', kind: 'type', line: 3 });
+    addRef(db, a, null, { name: 'Target', kind: 'call', line: 4 });
+
+    const callsOnly = expectContext(symbolContext(db, target, { kinds: ['call'] }));
+    expect(callsOnly.usages.total).toBe(1);
+    expect(callsOnly.usages.items[0]!.line).toBe(1);
+
+    const unresolvedCalls = expectContext(
+      symbolContext(db, target, { kinds: ['call'], includeUnresolved: true })
+    );
+    expect(unresolvedCalls.usages.total).toBe(2);
+    expect(unresolvedCalls.usages.items.map((u) => u.line)).toEqual([1, 4]);
+  });
+
+  it('orders usages by path, line, column and ref id deterministically', () => {
+    const a = addFile(db, 'src/a.ts');
+    const m = addFile(db, 'src/m.ts');
+    const z = addFile(db, 'src/z.ts');
+    const target = addSymbol(db, a, 'Target');
+
+    // Insert out of order; the query must not return insertion order.
+    addRef(db, z, target, { name: 'Target', kind: 'call', line: 1 });
+    addRef(db, a, target, { name: 'Target', kind: 'call', line: 9 });
+    addRef(db, m, target, { name: 'Target', kind: 'call', line: 4 });
+    addRef(db, a, target, { name: 'Target', kind: 'call', line: 2 });
+
+    const context = expectContext(symbolContext(db, target));
+
+    expect(context.usages.items.map((u) => [u.path, u.line])).toEqual([
+      ['src/a.ts', 2],
+      ['src/a.ts', 9],
+      ['src/m.ts', 4],
+      ['src/z.ts', 1],
+    ]);
+    expect(symbolContext(db, target)).toEqual(context);
+  });
+});
+
+describe('callers and callees', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('returns paged caller and callee wrappers with mapped via kinds', () => {
+    const a = addFile(db, 'src/a.ts');
+    const b = addFile(db, 'src/b.ts');
+    const target = addSymbol(db, a, 'Target', { startLine: 0, endLine: 5 });
+    const caller1 = addSymbol(db, b, 'caller1', { startLine: 0, endLine: 2 });
+    const caller2 = addSymbol(db, b, 'caller2', { startLine: 4, endLine: 6 });
+    const callee1 = addSymbol(db, a, 'callee1', { startLine: 10, endLine: 12 });
+    const callee2 = addSymbol(db, a, 'callee2', { startLine: 14, endLine: 16 });
+
+    addRef(db, b, target, { name: 'Target', kind: 'call', fromSymbolId: caller1, line: 1 });
+    addRef(db, b, target, { name: 'Target', kind: 'new', fromSymbolId: caller2, line: 5 });
+    addRef(db, a, callee1, { name: 'callee1', kind: 'call', fromSymbolId: target, line: 11 });
+    addRef(db, a, callee2, { name: 'callee2', kind: 'extends', fromSymbolId: target, line: 12 });
+
+    const firstCallers = callers(db, target, { limit: 1 });
+    expect(firstCallers.total).toBe(2);
+    expect(firstCallers.items).toHaveLength(1);
+    expect(firstCallers.omitted).toBe(1);
+    expect(firstCallers.items[0]).toMatchObject({
+      symbol: { id: caller1 },
+      line: 1,
+      via: 'call',
+    });
+
+    const secondCallers = callers(db, target, { limit: 1, offset: 1 });
+    expect(secondCallers.items).toHaveLength(1);
+    expect(secondCallers.items[0]).toMatchObject({
+      symbol: { id: caller2 },
+      line: 5,
+      via: 'call',
+    });
+
+    const secondCallees = callees(db, target, { limit: 1, offset: 1 });
+    expect(secondCallees.total).toBe(2);
+    expect(secondCallees.items).toHaveLength(1);
+    expect(secondCallees.omitted).toBe(1);
+    expect(secondCallees.items[0]).toMatchObject({
+      symbol: { id: callee2 },
+      line: 12,
+      via: 'extends',
+    });
+
+    const firstCallees = callees(db, target, { limit: 1 });
+    expect(firstCallees.items[0]).toMatchObject({ symbol: { id: callee1 }, via: 'call' });
+  });
+
+  it('returns an empty page for a not-found target', () => {
+    expect(callers(db, 'missing')).toEqual({ total: 0, items: [], omitted: 0 });
+    expect(callees(db, 'missing')).toEqual({ total: 0, items: [], omitted: 0 });
+    expect(callers(db, 9999)).toEqual({ total: 0, items: [], omitted: 0 });
+    expect(callees(db, 9999)).toEqual({ total: 0, items: [], omitted: 0 });
+  });
+
+  it('returns an empty page for an ambiguous target', () => {
+    const a = addFile(db, 'src/a.ts');
+    const z = addFile(db, 'src/z.ts');
+    addSymbol(db, a, 'Dup');
+    addSymbol(db, z, 'Dup');
+
+    expect(callers(db, 'Dup')).toEqual({ total: 0, items: [], omitted: 0 });
+    expect(callees(db, 'Dup')).toEqual({ total: 0, items: [], omitted: 0 });
   });
 });
