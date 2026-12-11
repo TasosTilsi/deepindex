@@ -1,11 +1,20 @@
-import { useApi } from './useApi';
+import { useEffect, useState } from 'react';
+import {
+  useApi,
+  fetchImpact,
+  fetchSymbolContext,
+  type ImpactReport,
+  type SymbolContextResponse,
+} from './useApi';
 import { withProject, timeAgo } from './util';
 
 /** What is shown in the right detail panel. Entity selections carry just an
- *  id (detail fetched via /api/entity); commit selections embed the row the
- *  Episodes view already loaded. */
+ *  id (detail fetched via /api/entity); symbol selections carry the numeric
+ *  symbol id (context + impact fetched read-only); commit selections embed the
+ *  row the Episodes view already loaded. */
 export type Selection =
   | { kind: 'entity'; id: string }
+  | { kind: 'symbol'; id: number }
   | { kind: 'commit'; commit: CommitEntry }
   | null;
 
@@ -48,12 +57,14 @@ interface Props {
   onClose(): void;
   onSelectEntity(id: string): void;
   onOpenInGraph(id: string): void;
+  onSelectSymbol(id: number): void;
 }
 
 export default function DetailPanel(props: Props) {
   const { selection } = props;
   if (!selection) return null;
   if (selection.kind === 'entity') return <EntityPanel {...props} id={selection.id} />;
+  if (selection.kind === 'symbol') return <SymbolPanel {...props} id={selection.id} />;
   return <CommitPanel {...props} commit={selection.commit} />;
 }
 
@@ -142,6 +153,190 @@ function EntityPanel({ id, qs, onClose, onSelectEntity, onOpenInGraph }: Props &
             </div>
           ))
         )}
+      </section>
+    </PanelFrame>
+  );
+}
+
+function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }) {
+  const [context, setContext] = useState<SymbolContextResponse | null>(null);
+  const [impactReport, setImpactReport] = useState<ImpactReport | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    // Impact is an enhancement: a 404 there must not hide the symbol context.
+    Promise.all([
+      fetchSymbolContext(id, qs),
+      fetchImpact(id, qs).catch(() => null),
+    ])
+      .then(([ctx, report]) => {
+        if (cancelled) return;
+        setContext(ctx);
+        setImpactReport(report);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof Error ? e.message : String(e));
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [id, qs]);
+
+  if (loading) return <aside className="detail-panel"><div className="state"><h2>Loading…</h2></div></aside>;
+  if (error || !context) {
+    return <aside className="detail-panel"><div className="state"><h2>Could not load symbol</h2><p>{error}</p></div></aside>;
+  }
+
+  if ('error' in context) {
+    return (
+      <PanelFrame
+        chip="ambiguous"
+        title="Ambiguous symbol"
+        meta={`${context.candidates.length} candidates · id ${id}`}
+        onClose={onClose}
+        actions={<button className="btn" onClick={onClose}>Close</button>}
+      >
+        <section>
+          <h3 className="detail-section-title">Candidates</h3>
+          {context.candidates.map((c) => (
+            <div key={c.id} className="related-row" onClick={() => onSelectSymbol(c.id)}>
+              <span className="related-name">
+                <span className="material-symbols-outlined" style={{ fontSize: 14 }}>data_object</span>
+                <span className="name-text">{c.name}</span>
+              </span>
+              <span className="related-rel">{c.path}:{c.startLine}</span>
+            </div>
+          ))}
+        </section>
+      </PanelFrame>
+    );
+  }
+
+  const symbol = context.symbol;
+  const usage = context.usages;
+  const callers = context.callers;
+  const callees = context.callees;
+
+  return (
+    <PanelFrame
+      chip={symbol.kind}
+      title={symbol.name}
+      meta={`${symbol.path}:${symbol.startLine}–${symbol.endLine} · id ${symbol.id}`}
+      onClose={onClose}
+      actions={<button className="btn" onClick={onClose}>Close</button>}
+    >
+      <section>
+        <h3 className="detail-section-title">Overview</h3>
+        <div className="chips">
+          <span className="chip">{symbol.kind}</span>
+          {symbol.exported && <span className="chip">exported</span>}
+          <span className="chip">{context.definitions.length} definitions</span>
+          <span className="chip">{usage.total} usages</span>
+        </div>
+        {symbol.docstring && (
+          <div className="detail-content" style={{ marginTop: 10 }}>{symbol.docstring}</div>
+        )}
+      </section>
+
+      {impactReport && (
+        <section>
+          <h3 className="detail-section-title">Impact</h3>
+          <div className="chips">
+            <span className="chip">breaking: {impactReport.breakingChange}</span>
+            <span className="chip">{impactReport.crossModule ? 'cross-module' : 'single-module'}</span>
+            <span className="chip">{impactReport.directCallers.length} direct callers</span>
+            <span className="chip">{impactReport.transitiveCallers.total} transitive</span>
+            <span className="chip">{impactReport.affectedFiles.length} files</span>
+            <span className="chip">{impactReport.affectedTests.length} tests</span>
+          </div>
+          {impactReport.affectedTests.length > 0 && (
+            <div style={{ marginTop: 10 }}>
+              {impactReport.affectedTests.map((t) => (
+                <div key={t.path} className="related-row">
+                  <span className="related-name">
+                    <span className="material-symbols-outlined" style={{ fontSize: 14 }}>science</span>
+                    <span className="name-text">{t.path}</span>
+                  </span>
+                  <span className="related-rel">{t.reason}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
+
+      <section>
+        <h3 className="detail-section-title">Definitions</h3>
+        {context.definitions.map((d) => (
+          <div key={d.id} className="related-row" onClick={() => onSelectSymbol(d.id)}>
+            <span className="related-name">
+              <span className="material-symbols-outlined" style={{ fontSize: 14 }}>data_object</span>
+              <span className="name-text">{d.name}</span>
+            </span>
+            <span className="related-rel">{d.path}:{d.startLine}</span>
+          </div>
+        ))}
+      </section>
+
+      <section>
+        <h3 className="detail-section-title">Usages</h3>
+        {usage.items.length === 0 ? (
+          <p className="detail-meta">No usages found.</p>
+        ) : (
+          usage.items.map((u, i) => (
+            <div key={`${u.path}:${u.line}:${u.col}:${i}`} className="related-row">
+              <span className="related-name">
+                <span className="material-symbols-outlined" style={{ fontSize: 14 }}>link</span>
+                <span className="name-text">{u.path}:{u.line}</span>
+              </span>
+              <span className="related-rel">{u.kind} · {u.confidence}</span>
+            </div>
+          ))
+        )}
+        {usage.omitted > 0 && <p className="detail-meta">+{usage.omitted} more</p>}
+      </section>
+
+      <section>
+        <h3 className="detail-section-title">Callers</h3>
+        {callers.items.length === 0 ? (
+          <p className="detail-meta">No callers found.</p>
+        ) : (
+          callers.items.map((c) => (
+            <div key={`${c.symbol.id}-${c.line}`} className="related-row" onClick={() => onSelectSymbol(c.symbol.id)}>
+              <span className="related-name">
+                <span className="material-symbols-outlined" style={{ fontSize: 14 }}>call_made</span>
+                <span className="name-text">{c.symbol.name}</span>
+              </span>
+              <span className="related-rel">{c.symbol.path}:{c.line}</span>
+            </div>
+          ))
+        )}
+        {callers.omitted > 0 && <p className="detail-meta">+{callers.omitted} more</p>}
+      </section>
+
+      <section>
+        <h3 className="detail-section-title">Callees</h3>
+        {callees.items.length === 0 ? (
+          <p className="detail-meta">No callees found.</p>
+        ) : (
+          callees.items.map((c) => (
+            <div key={`${c.symbol.id}-${c.line}`} className="related-row" onClick={() => onSelectSymbol(c.symbol.id)}>
+              <span className="related-name">
+                <span className="material-symbols-outlined" style={{ fontSize: 14 }}>call_received</span>
+                <span className="name-text">{c.symbol.name}</span>
+              </span>
+              <span className="related-rel">{c.symbol.path}:{c.line}</span>
+            </div>
+          ))
+        )}
+        {callees.omitted > 0 && <p className="detail-meta">+{callees.omitted} more</p>}
       </section>
     </PanelFrame>
   );

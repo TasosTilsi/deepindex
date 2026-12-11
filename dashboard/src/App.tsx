@@ -59,6 +59,7 @@ export default function App() {
   }, [qs]);
 
   const selectEntity = (id: string) => setSelection({ kind: 'entity', id });
+  const selectSymbol = (id: number) => setSelection({ kind: 'symbol', id });
   const selectCommit = (commit: CommitEntry) => setSelection({ kind: 'commit', commit });
   const openInGraph = (id: string) => {
     setSelection({ kind: 'entity', id });
@@ -159,7 +160,7 @@ export default function App() {
             {view === 'entities' && <Entities qs={qs} onSelectEntity={selectEntity} />}
             {view === 'relations' && <Relations qs={qs} onSelectEntity={selectEntity} />}
             {view === 'episodes' && <Episodes qs={qs} activeSha={selection?.kind === 'commit' ? selection.commit.sha : null} onSelectCommit={selectCommit} />}
-            {view === 'search' && <Search qs={qs} initialQuery={searchQuery} onSelectEntity={selectEntity} onOpenInGraph={openInGraph} onOpenSymbols={openSymbols} />}
+            {view === 'search' && <Search qs={qs} initialQuery={searchQuery} onSelectEntity={selectEntity} onOpenInGraph={openInGraph} onOpenSymbols={openSymbols} onSelectSymbol={selectSymbol} />}
             {view === 'dataflow' && <DataFlow qs={qs} />}
             {view === 'symbols' && <Symbols qs={qs} initialPath={symbolsPath} onClearFilter={() => setSymbolsPath('')} />}
           </Suspense>
@@ -173,6 +174,7 @@ export default function App() {
           onClose={() => setSelection(null)}
           onSelectEntity={selectEntity}
           onOpenInGraph={openInGraph}
+          onSelectSymbol={selectSymbol}
         />
       )}
 

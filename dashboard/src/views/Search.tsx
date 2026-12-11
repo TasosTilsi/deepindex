@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { useApi } from '../useApi';
+import { useApi, fetchSymbolSearch, type SymbolDef } from '../useApi';
 import { withProject } from '../util';
 
 interface Related { id: string; name: string; type: string; relationship: string }
@@ -50,11 +50,13 @@ interface Props {
   onSelectEntity(id: string): void;
   onOpenInGraph(id: string): void;
   onOpenSymbols(path: string): void;
+  onSelectSymbol(id: number): void;
 }
 
-export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph, onOpenSymbols }: Props) {
+export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph, onOpenSymbols, onSelectSymbol }: Props) {
   const [q, setQ] = useState(initialQuery);
   const [results, setResults] = useState<SearchRow[] | null>(null);
+  const [symbolMatches, setSymbolMatches] = useState<SymbolDef[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<SearchMode>(initialMode);
@@ -104,6 +106,29 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
     if (lastExecuted.trim()) void run(lastExecuted);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
+
+  const hasResults = results !== null;
+
+  // Symbol definitions are an additive surface: they load alongside entity
+  // results but never block or replace them. Cleared when results are cleared
+  // (project switch / empty query) so stale rows cannot survive.
+  useEffect(() => {
+    if (!hasResults || !lastExecuted.trim()) {
+      setSymbolMatches([]);
+      return;
+    }
+    let cancelled = false;
+    fetchSymbolSearch(lastExecuted, 20, qs)
+      .then((r) => {
+        if (!cancelled) setSymbolMatches(r.symbols ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setSymbolMatches([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasResults, lastExecuted, qs]);
 
   const changeMode = (m: SearchMode) => {
     setMode(m);
@@ -178,6 +203,40 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
           </span>
           <span>MODE: {mode.toUpperCase()}</span>
         </div>
+      )}
+      {symbolMatches.length > 0 && (kindFilter === 'all' || kindFilter === 'symbol') && (
+        <section style={{ marginBottom: 24 }}>
+          <div className="search-meta">
+            <span>
+              Symbol definitions:{' '}
+              <strong style={{ color: 'var(--text-dim)' }}>{symbolMatches.length}</strong>
+            </span>
+            <span>DETAIL</span>
+          </div>
+          {symbolMatches.map((s) => (
+            <div
+              key={`symbol-${s.id}`}
+              className="result"
+              onClick={() => onSelectSymbol(s.id)}
+              tabIndex={0}
+              role="button"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectSymbol(s.id);
+                }
+              }}
+            >
+              <div className="result-name">
+                <span className="tag tag-symbol">{s.kind}</span> {s.name}
+              </div>
+              <div className="result-actions">
+                <span className="mono-label">{s.path}:{s.startLine}–{s.endLine}</span>
+                {s.exported && <span className="chip">exported</span>}
+              </div>
+            </div>
+          ))}
+        </section>
       )}
       {semanticUnavailable && mode !== 'lexical' && (
         <div className="hint-card">
