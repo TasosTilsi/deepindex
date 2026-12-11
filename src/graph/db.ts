@@ -254,6 +254,7 @@ CREATE TABLE IF NOT EXISTS imports (
   external INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
+CREATE INDEX IF NOT EXISTS idx_imports_resolved ON imports(resolved_file_id);
 CREATE TABLE IF NOT EXISTS edges (
   id INTEGER PRIMARY KEY,
   from_symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,

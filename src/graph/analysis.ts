@@ -50,9 +50,6 @@ const CALLER_REFERENCE_KINDS: readonly ReferenceKind[] = [
   'implements',
 ];
 
-/** Symbol-edge kinds the transitive caller walk follows. */
-const CALL_EDGE_KINDS: readonly string[] = ['calls', 'extends', 'implements'];
-
 interface SymbolRow {
   id: number;
   name: string;
@@ -84,18 +81,6 @@ function mapSymbol(row: SymbolRow): SymbolDef {
 function compareSymbolPathId(a: SymbolDef, b: SymbolDef): number {
   if (a.path !== b.path) return a.path < b.path ? -1 : 1;
   return a.id - b.id;
-}
-
-function selectSymbolById(db: Database.Database, id: number): SymbolDef | null {
-  const row = db
-    .prepare(
-      `SELECT ${SYMBOL_COLUMNS}
-         FROM symbols s
-         JOIN files f ON f.id = s.file_id
-        WHERE s.id = ?`
-    )
-    .get(id) as SymbolRow | undefined;
-  return row ? mapSymbol(row) : null;
 }
 
 function basename(path: string): string {
@@ -176,12 +161,21 @@ function directCallers(db: Database.Database, symbol: SymbolDef): CallHit[] {
     )
     .all(symbol.id, ...CALLER_REFERENCE_KINDS) as DirectCallerRow[];
 
-  return rows.map((row) => ({
-    symbol: mapSymbol(row),
-    line: row.line,
-    confidence: row.confidence as ResolutionConfidence,
-    via: callVia(row.refKind),
-  }));
+  // One hit per caller symbol: several occurrences in one caller are the same blast
+  // radius, and the first row is the deterministic representative.
+  const seen = new Set<number>();
+  const callers: CallHit[] = [];
+  for (const row of rows) {
+    if (seen.has(row.id)) continue;
+    seen.add(row.id);
+    callers.push({
+      symbol: mapSymbol(row),
+      line: row.line,
+      confidence: row.confidence as ResolutionConfidence,
+      via: callVia(row.refKind),
+    });
+  }
+  return callers;
 }
 
 const DEFAULT_IMPACT_DEPTH = 3;
@@ -194,61 +188,174 @@ function normalizeDepth(depth: number | undefined): number {
   return Math.min(Math.floor(depth), MAX_IMPACT_DEPTH);
 }
 
-/** Incoming breadth-first walk over call/extends/implements symbol edges. */
+/** Reverse resolved-import adjacency (`target file id → importing file ids`), deduped. */
+function loadReverseImports(db: Database.Database): Map<number, number[]> {
+  const rows = db
+    .prepare(
+      `SELECT file_id AS source, resolved_file_id AS target
+         FROM imports
+        WHERE resolved = 1
+          AND resolved_file_id IS NOT NULL
+        ORDER BY file_id ASC, id ASC`
+    )
+    .all() as { source: number; target: number }[];
+
+  const reverse = new Map<number, number[]>();
+  for (const row of rows) {
+    let sources = reverse.get(row.target);
+    if (sources === undefined) {
+      sources = [];
+      reverse.set(row.target, sources);
+    }
+    if (!sources.includes(row.source)) sources.push(row.source);
+  }
+  return reverse;
+}
+
+/** Batch symbol lookups for one BFS depth layer (one query, not one per node). */
+function selectSymbolsByIds(
+  db: Database.Database,
+  ids: number[]
+): Map<number, SymbolDef> {
+  const byId = new Map<number, SymbolDef>();
+  if (ids.length === 0) return byId;
+  const placeholders = ids.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT ${SYMBOL_COLUMNS}
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        WHERE s.id IN (${placeholders})`
+    )
+    .all(...ids) as SymbolRow[];
+  for (const row of rows) byId.set(row.id, mapSymbol(row));
+  return byId;
+}
+
+const CONFIDENCE_RANK: Record<string, number> = {
+  exact: 3,
+  heuristic: 2,
+  unresolved: 1,
+};
+
+function weakerConfidence(left: string, right: string): string {
+  return (CONFIDENCE_RANK[left] ?? 0) <= (CONFIDENCE_RANK[right] ?? 0)
+    ? left
+    : right;
+}
+
+/**
+ * Incoming breadth-first walk over call-like `symbol_refs` (not `edges`): refs carry
+ * the resolution confidence needed for the weakest-link report. Adjacency is loaded
+ * once, symbols are fetched one batch per depth layer, and the seen set makes cycles
+ * terminate.
+ */
 function transitiveCallers(
   db: Database.Database,
   start: SymbolDef,
   depth: number
-): { total: number; byDepth: { depth: number; symbols: SymbolDef[] }[] } {
+): {
+  total: number;
+  byDepth: { depth: number; symbols: SymbolDef[] }[];
+  confidence: ResolutionConfidence;
+} {
+  const placeholders = CALLER_REFERENCE_KINDS.map(() => '?').join(', ');
+  const refRows = db
+    .prepare(
+      `SELECT from_symbol_id AS source, target_symbol_id AS target,
+              confidence
+         FROM symbol_refs
+        WHERE from_symbol_id IS NOT NULL
+          AND target_symbol_id IS NOT NULL
+          AND kind IN (${placeholders})
+        ORDER BY target_symbol_id ASC, from_symbol_id ASC, id ASC`
+    )
+    .all(...CALLER_REFERENCE_KINDS) as {
+    source: number;
+    target: number;
+    confidence: string;
+  }[];
+
+  // target symbol id → (caller symbol id → weakest confidence on that link).
+  const incoming = new Map<number, Map<number, string>>();
+  for (const row of refRows) {
+    let bySource = incoming.get(row.target);
+    if (bySource === undefined) {
+      bySource = new Map();
+      incoming.set(row.target, bySource);
+    }
+    const previous = bySource.get(row.source);
+    bySource.set(
+      row.source,
+      previous === undefined ? row.confidence : weakerConfidence(previous, row.confidence)
+    );
+  }
+
   const byDepth: { depth: number; symbols: SymbolDef[] }[] = [];
   const seen = new Set<number>([start.id]);
-  const neighborStmt = db.prepare(
-    `SELECT DISTINCT from_symbol_id AS id
-       FROM edges
-      WHERE to_symbol_id = ?
-        AND kind IN (${CALL_EDGE_KINDS.map(() => '?').join(', ')})
-      ORDER BY from_symbol_id ASC`
-  );
-
+  let weakest: string = 'exact';
   let frontier: number[] = [start.id];
+
   for (let level = 1; level <= depth; level++) {
-    const next = new Set<number>();
-    for (const id of frontier) {
-      const rows = neighborStmt.all(id, ...CALL_EDGE_KINDS) as { id: number }[];
-      for (const row of rows) {
-        if (!seen.has(row.id)) next.add(row.id);
+    // One entry per newly discovered caller, carrying the weakest link that reached it.
+    const next = new Map<number, string>();
+    for (const target of frontier) {
+      const bySource = incoming.get(target);
+      if (bySource === undefined) continue;
+      for (const source of [...bySource.keys()].sort((a, b) => a - b)) {
+        if (seen.has(source)) continue;
+        const confidence = bySource.get(source)!;
+        const previous = next.get(source);
+        next.set(
+          source,
+          previous === undefined
+            ? confidence
+            : weakerConfidence(previous, confidence)
+        );
       }
     }
     if (next.size === 0) break;
 
-    const symbols: SymbolDef[] = [];
-    for (const id of next) {
-      const symbol = selectSymbolById(db, id);
-      if (symbol) symbols.push(symbol);
-      seen.add(id);
+    for (const confidence of next.values()) {
+      weakest = weakerConfidence(weakest, confidence);
     }
-    symbols.sort(compareSymbolPathId);
+
+    const byId = selectSymbolsByIds(db, [...next.keys()]);
+    const symbols = [...byId.values()].sort(compareSymbolPathId);
+    for (const id of next.keys()) seen.add(id);
     if (symbols.length > 0) byDepth.push({ depth: level, symbols });
-    frontier = [...next];
+    frontier = [...next.keys()];
   }
 
   const total = byDepth.reduce((count, group) => count + group.symbols.length, 0);
-  return { total, byDepth };
+  return {
+    total,
+    byDepth,
+    confidence: weakest === 'exact' ? 'exact' : 'heuristic',
+  };
 }
 
-function importerFiles(db: Database.Database, targetPath: string): string[] {
+/** Importer paths for the symbol's file, resolved through the preloaded reverse map. */
+function importerPaths(
+  db: Database.Database,
+  reverseImports: Map<number, number[]>,
+  targetPath: string
+): string[] {
+  const file = db
+    .prepare('SELECT id FROM files WHERE path = ?')
+    .get(targetPath) as { id: number } | undefined;
+  if (file === undefined) return [];
+
+  const importerIds = reverseImports.get(file.id) ?? [];
+  if (importerIds.length === 0) return [];
+  const placeholders = importerIds.map(() => '?').join(', ');
   const rows = db
     .prepare(
-      `SELECT DISTINCT f.path AS path
-         FROM imports i
-         JOIN files f ON f.id = i.file_id
-         JOIN files target ON target.id = i.resolved_file_id
-        WHERE i.resolved = 1
-          AND i.resolved_file_id IS NOT NULL
-          AND target.path = ?
-        ORDER BY f.path ASC`
+      `SELECT path FROM files
+        WHERE id IN (${placeholders})
+        ORDER BY path ASC`
     )
-    .all(targetPath) as { path: string }[];
+    .all(...importerIds) as { path: string }[];
   return rows.map((row) => row.path);
 }
 
@@ -281,12 +388,15 @@ export function impact(
   for (const group of transitive.byDepth) {
     for (const caller of group.symbols) affected.set(caller.path, 'caller');
   }
-  for (const path of importerFiles(db, symbol.path)) {
+  const reverseImports = loadReverseImports(db);
+  for (const path of importerPaths(db, reverseImports, symbol.path)) {
     if (!affected.has(path)) affected.set(path, 'importer');
   }
+  // A popular symbol must not produce an unbounded report.
   const affectedFiles = [...affected.entries()]
     .map(([path, reason]) => ({ path, reason }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
+    .slice(0, MAX_LIMIT);
 
   const symbolModule = moduleKey(symbol.path);
   const callerSymbols: SymbolDef[] = [
@@ -304,11 +414,12 @@ export function impact(
       ? 'likely'
       : 'possible';
 
-  const confidence: ResolutionConfidence = callers.some(
-    (caller) => caller.confidence === 'heuristic'
-  )
-    ? 'heuristic'
-    : 'exact';
+  // Weakest link in the chain: the direct refs plus every edge the BFS traversed.
+  const confidence: ResolutionConfidence =
+    transitive.confidence === 'heuristic' ||
+    callers.some((caller) => caller.confidence !== 'exact')
+      ? 'heuristic'
+      : 'exact';
 
   const affectedTests =
     opts.includeTests === false
@@ -342,7 +453,8 @@ export interface TestsForOptions {
  * `tests/`) is `reachable` when it has a resolved call occurrence of the symbol or
  * reaches the symbol's file through at most three resolved imports. A test whose
  * stem matches the symbol's file stem is listed as `convention` even without
- * reachability. Unrelated test files are never listed.
+ * reachability. Unrelated test files are never listed. A hit that is both reachable
+ * and convention reports `'reachable'` (the frozen type carries one reason string).
  */
 export function testsFor(
   db: Database.Database,
@@ -376,23 +488,18 @@ export function testsFor(
     ).map((row) => row.id)
   );
 
-  // Reverse import reachability from the symbol's file, up to three hops.
-  const reverseStmt = db.prepare(
-    `SELECT DISTINCT file_id AS id
-       FROM imports
-      WHERE resolved = 1
-        AND resolved_file_id IS NOT NULL
-        AND resolved_file_id = ?`
-  );
+  // Reverse import reachability from the symbol's file, up to three hops. The
+  // adjacency is loaded once and walked in memory, not queried per frontier node.
+  const reverseImports = loadReverseImports(db);
   const importReachable = new Set<number>();
   let frontier = new Set<number>([symbolFile.id]);
   for (let hop = 0; hop < 3 && frontier.size > 0; hop++) {
     const next = new Set<number>();
     for (const id of frontier) {
-      for (const row of reverseStmt.all(id) as { id: number }[]) {
-        if (row.id === symbolFile.id || importReachable.has(row.id)) continue;
-        importReachable.add(row.id);
-        next.add(row.id);
+      for (const source of reverseImports.get(id) ?? []) {
+        if (source === symbolFile.id || importReachable.has(source)) continue;
+        importReachable.add(source);
+        next.add(source);
       }
     }
     frontier = next;
@@ -426,68 +533,97 @@ function isEntryName(name: string): boolean {
   return lower.includes('route') || lower.includes('handler');
 }
 
+/** The first dot segment: `index.d.ts` → `index`. */
+function firstDotSegment(name: string): string {
+  const dot = name.indexOf('.');
+  return dot === -1 ? name : name.slice(0, dot);
+}
+
 function isEntryFile(path: string): boolean {
-  const base = basename(path).toLowerCase();
+  const lower = path.toLowerCase();
+  const base = basename(lower);
   return (
-    ENTRY_FILE_STEMS.has(stripFinalExtension(base)) ||
+    ENTRY_FILE_STEMS.has(firstDotSegment(base)) ||
     base.includes('route') ||
-    base.includes('handler')
+    base.includes('handler') ||
+    lower
+      .split('/')
+      .some((segment) => segment === 'routes' || segment === 'handlers')
   );
 }
 
 export interface DeadCodeOptions {
-  /** Maximum groups to return. Defaults to 20, clamped to 200. */
+  /** Maximum dead symbols returned. Defaults to 20, clamped to 200. */
   limit?: number;
-  /** Groups to skip. Defaults to 0. */
+  /** Dead symbols to skip. Defaults to 0. */
   offset?: number;
 }
 
 /**
  * Exported symbols with no resolved incoming references whose file *is* imported by
  * another file. Files with no importers at all are entry surfaces and are excluded,
- * as are entry-point files and route/handler names. Dynamic/reflective usage is
- * invisible to this analysis.
+ * as are entry-point files (including `index.d.ts` stems and `routes/`/`handlers/`
+ * directories) and route/handler names. Dynamic/reflective usage is invisible to
+ * this analysis, and re-export-only barrels can cause false positives: a symbol
+ * consumed through a barrel may have no direct resolved reference of its own.
  *
- * All qualifying symbols form one `DeadSymbol` group; the page is over groups, so a
- * normal store yields a single item.
+ * One `DeadSymbol` is returned per qualifying symbol, so `limit`/`offset` bound the
+ * response and `total` counts dead symbols.
  */
 export function deadCode(
   db: Database.Database,
   opts: DeadCodeOptions = {}
 ): Page<DeadSymbol> {
+  // Precomputed membership sets replace correlated EXISTS subqueries per symbol.
+  const referenced = new Set(
+    (
+      db
+        .prepare(
+          `SELECT DISTINCT target_symbol_id AS id
+             FROM symbol_refs
+            WHERE target_symbol_id IS NOT NULL`
+        )
+        .all() as { id: number }[]
+    ).map((row) => row.id)
+  );
+  const importedFiles = new Set(
+    (
+      db
+        .prepare(
+          `SELECT DISTINCT resolved_file_id AS id
+             FROM imports
+            WHERE resolved = 1
+              AND resolved_file_id IS NOT NULL`
+        )
+        .all() as { id: number }[]
+    ).map((row) => row.id)
+  );
+
   const rows = db
     .prepare(
-      `SELECT ${SYMBOL_COLUMNS}
+      `SELECT ${SYMBOL_COLUMNS}, s.file_id AS fileId
          FROM symbols s
          JOIN files f ON f.id = s.file_id
         WHERE s.exported = 1
-          AND NOT EXISTS (
-                SELECT 1 FROM symbol_refs r WHERE r.target_symbol_id = s.id
-              )
-          AND EXISTS (
-                SELECT 1 FROM imports i
-                 WHERE i.resolved = 1
-                   AND i.resolved_file_id = s.file_id
-              )
         ORDER BY f.path ASC, s.id ASC`
     )
-    .all() as SymbolRow[];
+    .all() as (SymbolRow & { fileId: number })[];
 
-  const symbols = rows
-    .filter((row) => !isEntryFile(row.path) && !isEntryName(row.name))
-    .map(mapSymbol);
-  if (symbols.length === 0) return emptyPage();
+  const dead = rows.filter(
+    (row) =>
+      !referenced.has(row.id) &&
+      importedFiles.has(row.fileId) &&
+      !isEntryFile(row.path) &&
+      !isEntryName(row.name)
+  );
 
-  const groups: DeadSymbol[] = [
-    {
-      symbols,
-      reason: 'exported symbol with no resolved incoming references',
-    },
-  ];
   const limit = normalizeLimit(opts.limit);
   const offset = normalizeOffset(opts.offset);
-  const items = groups.slice(offset, offset + limit);
-  return { total: groups.length, items, omitted: groups.length - items.length };
+  const items = dead.slice(offset, offset + limit).map((row) => ({
+    symbols: [mapSymbol(row)],
+    reason: 'exported symbol with no resolved incoming references',
+  }));
+  return { total: dead.length, items, omitted: dead.length - items.length };
 }
 
 export interface FindCyclesOptions {
@@ -773,7 +909,11 @@ export function architecture(
     )
     .all() as SymbolRow[];
   const entryPoints = entryRows
-    .filter((row) => isEntryFile(row.path) || !importedFiles.has(row.path))
+    .filter(
+      (row) =>
+        !isTestPath(row.path) &&
+        (isEntryFile(row.path) || !importedFiles.has(row.path))
+    )
     .slice(0, limit)
     .map(mapSymbol);
 
@@ -878,7 +1018,8 @@ function normalizeThreshold(threshold: number | undefined): number {
 
 function parseHash(hash: string): bigint | null {
   const normalized = hash.trim().toLowerCase().replace(/^0x/, '');
-  if (!/^[0-9a-f]{1,16}$/.test(normalized)) return null;
+  // A SimHash is exactly 64 bits; shorter or longer values are malformed and skipped.
+  if (!/^[0-9a-f]{16}$/.test(normalized)) return null;
   return BigInt(`0x${normalized}`);
 }
 

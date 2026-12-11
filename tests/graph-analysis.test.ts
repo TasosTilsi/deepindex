@@ -101,12 +101,17 @@ describe('impact (task 3.1)', () => {
     const targetFile = addFile(db, 'src/core/zero.ts');
     const target = addSymbol(db, targetFile, 'zero');
     const ids: number[] = [];
+    const fileIds: number[] = [];
     for (let i = 1; i <= 12; i++) {
       const file = addFile(db, `src/chain/level${String(i).padStart(2, '0')}.ts`);
+      fileIds.push(file);
       ids.push(addSymbol(db, file, `level${i}`));
     }
     for (let i = 0; i < ids.length; i++) {
-      addEdge(db, ids[i]!, i === 0 ? target : ids[i - 1]!, 'calls');
+      addRef(db, fileIds[i]!, i === 0 ? target : ids[i - 1]!, {
+        name: i === 0 ? 'zero' : `level${i}`,
+        fromSymbolId: ids[i]!,
+      });
     }
 
     const capped = impact(db, 'zero', { depth: 100, includeTests: false });
@@ -125,6 +130,55 @@ describe('impact (task 3.1)', () => {
     const none = impact(db, 'zero', { depth: 0, includeTests: false });
     expect(none!.transitiveCallers.total).toBe(0);
     expect(none!.transitiveCallers.byDepth).toEqual([]);
+  });
+
+  it('propagates heuristic confidence through transitive callers', () => {
+    const targetFile = addFile(db, 'src/lib/target.ts');
+    const target = addSymbol(db, targetFile, 'target');
+    const aFile = addFile(db, 'src/app/a.ts');
+    const a = addSymbol(db, aFile, 'a');
+    const bFile = addFile(db, 'src/app/b.ts');
+    const b = addSymbol(db, bFile, 'b');
+
+    addRef(db, aFile, target, {
+      name: 'target',
+      fromSymbolId: a,
+      confidence: 'exact',
+    });
+    addRef(db, bFile, a, {
+      name: 'a',
+      fromSymbolId: b,
+      confidence: 'heuristic',
+    });
+
+    const report = impact(db, 'target', { depth: 2, includeTests: false });
+
+    expect(report!.directCallers.map((c) => c.confidence)).toEqual(['exact']);
+    expect(report!.transitiveCallers.byDepth[1]!.symbols.map((s) => s.name)).toEqual([
+      'b',
+    ]);
+    expect(report!.confidence).toBe('heuristic');
+  });
+
+  it('terminates on a cyclic call graph', () => {
+    const targetFile = addFile(db, 'src/lib/target.ts');
+    const target = addSymbol(db, targetFile, 'target');
+    const aFile = addFile(db, 'src/app/a.ts');
+    const a = addSymbol(db, aFile, 'a');
+    const bFile = addFile(db, 'src/app/b.ts');
+    const b = addSymbol(db, bFile, 'b');
+
+    addRef(db, aFile, target, { name: 'target', fromSymbolId: a });
+    addRef(db, bFile, a, { name: 'a', fromSymbolId: b });
+    addRef(db, aFile, b, { name: 'b', fromSymbolId: a });
+
+    const report = impact(db, 'target', { depth: 10, includeTests: false });
+
+    expect(report!.transitiveCallers.total).toBe(2);
+    expect(report!.transitiveCallers.byDepth.map((g) => g.depth)).toEqual([1, 2]);
+    expect(report!.transitiveCallers.byDepth[1]!.symbols.map((s) => s.name)).toEqual([
+      'b',
+    ]);
   });
 
   it('returns null for ambiguous targets', () => {
@@ -308,13 +362,18 @@ describe('deadCode (task 3.2)', () => {
 
     const page = deadCode(db);
 
-    expect(page.total).toBe(1);
+    expect(page.total).toBe(2);
     expect(page.omitted).toBe(0);
-    expect(page.items[0]!.symbols.map((s) => s.name)).toEqual(['orphan', 'zzOrphan']);
-    expect(page.items[0]!.symbols.map((s) => s.path)).toEqual([
+    expect(page.items).toHaveLength(2);
+    expect(page.items.map((item) => item.symbols[0]!.name)).toEqual([
+      'orphan',
+      'zzOrphan',
+    ]);
+    expect(page.items.map((item) => item.symbols[0]!.path)).toEqual([
       'src/lib/live.ts',
       'src/lib/zz.ts',
     ]);
+    expect(page.items.every((item) => item.symbols.length === 1)).toBe(true);
     expect(page.items[0]!.reason).toContain('exported');
   });
 
@@ -334,6 +393,19 @@ describe('deadCode (task 3.2)', () => {
     addSymbol(db, apiFile, 'getRouteHandler');
     addImport(db, consumerFile, apiFile);
 
+    // `index.d.ts` uses the first dot segment as its entry stem.
+    const dtsFile = addFile(db, 'src/types/index.d.ts');
+    addSymbol(db, dtsFile, 'DtsType');
+    addImport(db, consumerFile, dtsFile);
+
+    // Route/handler directory conventions.
+    const routesFile = addFile(db, 'src/routes/api.ts');
+    addSymbol(db, routesFile, 'routed');
+    addImport(db, consumerFile, routesFile);
+    const handlersFile = addFile(db, 'src/handlers/h.ts');
+    addSymbol(db, handlersFile, 'handled');
+    addImport(db, consumerFile, handlersFile);
+
     // Never imported: an entry surface, not a dead-code finding.
     const isolatedFile = addFile(db, 'src/lib/isolated.ts');
     addSymbol(db, isolatedFile, 'lonely');
@@ -342,6 +414,28 @@ describe('deadCode (task 3.2)', () => {
 
     expect(page.total).toBe(0);
     expect(page.items).toEqual([]);
+  });
+
+  it('pages per dead symbol, not per group', () => {
+    const consumerFile = addFile(db, 'src/app/consumer.ts');
+    addSymbol(db, consumerFile, 'consumer');
+    for (const name of ['a', 'b', 'c']) {
+      const file = addFile(db, `src/lib/${name}.ts`);
+      addSymbol(db, file, name);
+      addImport(db, consumerFile, file);
+    }
+
+    const first = deadCode(db, { limit: 2 });
+    expect(first.total).toBe(3);
+    expect(first.items).toHaveLength(2);
+    expect(first.items.map((item) => item.symbols[0]!.name)).toEqual(['a', 'b']);
+    expect(first.omitted).toBe(1);
+
+    const last = deadCode(db, { limit: 2, offset: 2 });
+    expect(last.total).toBe(3);
+    expect(last.items).toHaveLength(1);
+    expect(last.items[0]!.symbols[0]!.name).toBe('c');
+    expect(last.omitted).toBe(2);
   });
 });
 
@@ -517,6 +611,33 @@ describe('architecture (task 3.3)', () => {
     expect(report.modules).toHaveLength(1);
     expect(report.entryPoints).toHaveLength(1);
   });
+
+  it('excludes test files from entry points', () => {
+    addSymbol(db, addFile(db, 'tests/helper.ts'), 'helperExport');
+
+    expect(architecture(db).entryPoints).toEqual([]);
+  });
+
+  it('treats index.d.ts stems and routes/handlers directories as entry files', () => {
+    const consumerFile = addFile(db, 'src/app/c.ts');
+    const dtsFile = addFile(db, 'src/types/index.d.ts');
+    addSymbol(db, dtsFile, 'DtsType');
+    addImport(db, consumerFile, dtsFile);
+    const routesFile = addFile(db, 'src/routes/api.ts');
+    addSymbol(db, routesFile, 'routed');
+    addImport(db, consumerFile, routesFile);
+    const handlersFile = addFile(db, 'src/handlers/h.ts');
+    addSymbol(db, handlersFile, 'handled');
+    addImport(db, consumerFile, handlersFile);
+
+    const report = architecture(db);
+
+    expect(report.entryPoints.map((s) => s.name)).toEqual([
+      'handled',
+      'routed',
+      'DtsType',
+    ]);
+  });
 });
 
 describe('coChange (task 3.3)', () => {
@@ -581,6 +702,14 @@ describe('coChange (task 3.3)', () => {
       omitted: 0,
     });
   });
+
+  it('returns an empty page (support 0, never NaN) for a file with no commits', () => {
+    addFile(db, 'src/app/quiet.ts');
+
+    const page = coChange(db, 'src/app/quiet.ts');
+
+    expect(page).toEqual({ total: 0, items: [], omitted: 0 });
+  });
 });
 
 describe('similarSymbols (task 3.4)', () => {
@@ -643,6 +772,24 @@ describe('similarSymbols (task 3.4)', () => {
     expect(first.omitted).toBe(1);
   });
 
+  it('skips malformed fingerprints and malformed targets', () => {
+    const target = addSymbol(db, addFile(db, 'src/a.ts'), 'target');
+    addFingerprint(target, '0000000000000000');
+    addFingerprint(addSymbol(db, addFile(db, 'src/b.ts'), 'bad'), 'not-a-hash');
+    addFingerprint(addSymbol(db, addFile(db, 'src/c.ts'), 'short'), '0123456789abcdef0');
+    addFingerprint(addSymbol(db, addFile(db, 'src/d.ts'), 'good'), '0000000000000000');
+    const badTarget = addSymbol(db, addFile(db, 'src/e.ts'), 'badTarget');
+    addFingerprint(badTarget, 'zzzzzzzzzzzzzzzz');
+
+    const page = similarSymbols(db, 'target');
+    expect(page.items.map((hit) => hit.symbol.name)).toEqual(['good']);
+    expect(similarSymbols(db, 'badTarget')).toEqual({
+      total: 0,
+      items: [],
+      omitted: 0,
+    });
+  });
+
   it('returns an empty page for ambiguous, unknown and fingerprint-less targets', () => {
     const a = addFile(db, 'src/x.ts');
     const b = addFile(db, 'src/y.ts');
@@ -657,6 +804,21 @@ describe('similarSymbols (task 3.4)', () => {
       items: [],
       omitted: 0,
     });
+  });
+});
+
+describe('schema support (task 3 review)', () => {
+  it('indexes imports.resolved_file_id', () => {
+    const db = makeRefDb();
+
+    const rows = db
+      .prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_imports_resolved'"
+      )
+      .all();
+
+    expect(rows).toEqual([{ name: 'idx_imports_resolved' }]);
+    db.close();
   });
 });
 
