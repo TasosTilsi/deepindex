@@ -132,3 +132,194 @@ export interface RepairCost {
   prompt: number;
   completion: number;
 }
+
+// ---------------------------------------------------------------------------
+// v0.4.0: reference graph, code intelligence, history and explain contracts.
+// These are the shared shapes every surface (CLI, MCP, dashboard) uses; the
+// storage counterpart is schema v8 (`symbol_refs`, `symbol_fingerprints`).
+
+/** Occurrence kinds stored in `symbol_refs.kind`. */
+export type ReferenceKind =
+  | 'call'
+  | 'reference'
+  | 'type'
+  | 'extends'
+  | 'implements'
+  | 'new'
+  | 'jsx'
+  | 'decorator';
+
+/** Resolution outcome stored in `symbol_refs.confidence`. */
+export type ResolutionConfidence = 'exact' | 'heuristic' | 'unresolved';
+
+/** A paged result: `total` counts all matches, `items` the requested page. */
+export interface Page<T> {
+  total: number;
+  items: T[];
+  omitted: number;
+}
+
+/** A symbol definition with the file path attached. */
+export interface SymbolDef {
+  id: number;
+  name: string;
+  kind: string;
+  path: string;
+  startLine: number;
+  endLine: number;
+  exported: boolean;
+  docstring?: string;
+}
+
+/** One resolved (or unresolved) usage occurrence of a symbol. */
+export interface UsageHit {
+  path: string;
+  line: number;
+  col: number;
+  kind: ReferenceKind;
+  enclosing?: SymbolDef;
+  receiver?: string;
+  confidence: ResolutionConfidence;
+}
+
+/** One caller/callee edge reached through the call graph. */
+export interface CallHit {
+  symbol: SymbolDef;
+  line: number;
+  confidence: ResolutionConfidence;
+  via: 'call' | 'extends' | 'implements';
+}
+
+/** Definitions, usages, callers and callees for one symbol target. */
+export interface SymbolContext {
+  symbol: SymbolDef;
+  definitions: SymbolDef[];
+  usages: Page<UsageHit>;
+  callers: Page<CallHit>;
+  callees: Page<CallHit>;
+}
+
+/** Shared target grammar for every symbol-facing surface. */
+export type TargetResolution =
+  | { kind: 'symbol'; symbol: SymbolDef }
+  | { kind: 'ambiguous'; candidates: SymbolDef[] }
+  | { kind: 'not-found' };
+
+/** Blast-radius report for a symbol. */
+export interface ImpactReport {
+  symbol: SymbolDef;
+  directCallers: CallHit[];
+  transitiveCallers: { total: number; byDepth: { depth: number; symbols: SymbolDef[] }[] };
+  affectedFiles: { path: string; reason: 'caller' | 'importer' }[];
+  affectedTests: { path: string; reason: string }[];
+  exportedSurface: boolean;
+  crossModule: boolean;
+  breakingChange: 'likely' | 'possible' | 'unlikely';
+  confidence: ResolutionConfidence;
+}
+
+/** One test file relevant to a symbol (convention or import/call reachability). */
+export interface TestHit {
+  path: string;
+  reason: string;
+}
+
+/** One dead-code finding: the affected symbols and why they are considered dead. */
+export interface DeadSymbol {
+  symbols: SymbolDef[];
+  reason: string;
+}
+
+/** One import/call cycle, canonicalised by sorted path. */
+export interface CycleReport {
+  files: string[];
+  kind: 'import' | 'call';
+}
+
+/** A ranked complexity/risk hotspot. */
+export interface Hotspot {
+  symbol: SymbolDef;
+  score: number;
+  fanIn: number;
+  complexity: number;
+  churn: number;
+}
+
+/** File dependency edges, entry points and per-module rollups. */
+export interface ArchitectureReport {
+  files: { path: string; imports: string[] }[];
+  entryPoints: SymbolDef[];
+  modules: { name: string; files: number; outgoing: number; incoming: number }[];
+}
+
+/** A file that changes together with the queried file. */
+export interface CoChangeHit {
+  path: string;
+  count: number;
+  support: number;
+}
+
+/** A symbol whose fingerprint is similar to the queried one. */
+export interface SimilarSymbol {
+  symbol: SymbolDef;
+  similarity: number;
+}
+
+/** A git-history entity rendered compactly for history/explain output. */
+export interface EntitySummary {
+  id: string;
+  type: string;
+  name: string;
+}
+
+/** One commit that touched a symbol's file (or span, when exact). */
+export interface SymbolCommit {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+  change: 'introduced' | 'modified' | 'renamed' | 'reverted' | 'deleted';
+  insertions?: number;
+  deletions?: number;
+  entities: { id: string; type: string; name: string }[];
+  confidence: 'exact' | 'file-level';
+}
+
+/** Symbol timeline plus linked decisions/bugs/patterns/requirements. */
+export interface SymbolHistory {
+  symbol: SymbolDef;
+  commits: SymbolCommit[];
+  authors: { name: string; commits: number }[];
+  firstSeen: string | null;
+  lastChanged: string | null;
+  related: {
+    decisions: EntitySummary[];
+    bugs: EntitySummary[];
+    patterns: EntitySummary[];
+    requirements: string[];
+  };
+}
+
+/** Options for the composite `explain` query. */
+export interface ExplainOptions {
+  budgetTokens?: number;
+  history?: boolean;
+  depth?: number;
+  includeSnippets?: boolean;
+}
+
+/** The single-call answer to "what is this symbol and why does it matter?". */
+export interface ExplainResult {
+  target: SymbolDef;
+  definitions: SymbolDef[];
+  usages: SymbolContext['usages'] & { omitted: number };
+  callers: SymbolContext['callers'] & { omitted: number };
+  callees: SymbolContext['callees'] & { omitted: number };
+  impact: ImpactReport;
+  history?: SymbolHistory;
+  dataflow: { tables: string[]; queries: number };
+  requirements: string[];
+  risk: { level: 'low' | 'medium' | 'high'; reasons: string[] };
+  confidence: ResolutionConfidence;
+  budget: { usedTokens: number; truncated: boolean };
+}

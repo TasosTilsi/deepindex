@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SCHEMA_VERSION = 7;
+const SCHEMA_VERSION = 8;
 
 const SCHEMA_V2 = `
 CREATE TABLE IF NOT EXISTS health_signals (
@@ -133,6 +133,62 @@ CREATE TABLE IF NOT EXISTS atomic_requirements (
 
 const SCHEMA_V7 = REQUIREMENTS_DDL;
 
+/**
+ * V8: the reference graph. `symbol_refs` stores one row per identifier occurrence of an indexed
+ * name (calls, constructions, inheritance clauses, type references and plain usages), with the
+ * enclosing declaration, an optional receiver/receiver_type and the resolution outcome.
+ * `symbol_fingerprints` stores only a SimHash and token count — never source bodies. Both cascade
+ * on file/symbol deletion. Plain SQL only: initDb must never need the sqlite-vec extension.
+ */
+const SCHEMA_V8 = `
+CREATE TABLE IF NOT EXISTS symbol_refs (
+  id               INTEGER PRIMARY KEY,
+  file_id          INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  from_symbol_id   INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+  name             TEXT NOT NULL,
+  kind             TEXT NOT NULL,
+  start_line       INTEGER NOT NULL,
+  start_col        INTEGER NOT NULL,
+  end_line         INTEGER NOT NULL,
+  end_col          INTEGER NOT NULL,
+  receiver         TEXT,
+  receiver_type    TEXT,
+  target_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+  confidence       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_refs_file   ON symbol_refs(file_id);
+CREATE INDEX IF NOT EXISTS idx_refs_target ON symbol_refs(target_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_refs_from   ON symbol_refs(from_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_refs_name   ON symbol_refs(name);
+CREATE TABLE IF NOT EXISTS symbol_fingerprints (
+  symbol_id   INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
+  hash        TEXT NOT NULL,
+  token_count INTEGER NOT NULL
+);
+-- Pre-v8 writers did not enforce edge uniqueness, so an existing store may hold duplicate rows.
+-- Collapse them before the unique index is created; otherwise the migration would fail and the
+-- database could not be opened at all. Idempotent.
+DELETE FROM edges
+ WHERE id NOT IN (SELECT MIN(id) FROM edges GROUP BY from_symbol_id, to_symbol_id, kind);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
+  ON edges(from_symbol_id, to_symbol_id, kind);
+-- Existing writers still emit plain INSERTs (buildFileLevelEdges in src/graph/build.ts), and one
+-- import can resolve to the same (from, to, kind) pair more than once. The unique index would now
+-- reject those writes and abort a build. Skip the duplicate instead: the stored graph is identical,
+-- and the index still guarantees uniqueness for every consumer.
+CREATE TRIGGER IF NOT EXISTS edges_dedupe_insert
+BEFORE INSERT ON edges
+WHEN EXISTS (
+  SELECT 1 FROM edges
+   WHERE from_symbol_id = NEW.from_symbol_id
+     AND to_symbol_id = NEW.to_symbol_id
+     AND kind = NEW.kind
+)
+BEGIN
+  SELECT RAISE(IGNORE);
+END;
+`;
+
 const SCHEMA_V6 = `
 CREATE TABLE IF NOT EXISTS embeddings_meta (
   kind TEXT NOT NULL CHECK(kind IN ('entity','symbol','module','doc')),
@@ -253,6 +309,7 @@ export function initDb(dbPath: string): Database.Database {
   db.exec(SCHEMA_V5);
   db.exec(SCHEMA_V6);
   db.exec(SCHEMA_V7);
+  db.exec(SCHEMA_V8);
   // Idempotent column migration: `complexity` was added to the base CREATE
   // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
   // pre-existing .deepindex.db lacks the column. Add it if missing. This is the
@@ -273,6 +330,10 @@ export function initDb(dbPath: string): Database.Database {
   // Issue #8: import classification. Same idempotent column-add pattern as
   // above, so an existing database picks the column up on open.
   addColumnIfMissing(db, 'imports', 'external', 'external INTEGER NOT NULL DEFAULT 0');
+  // Issue #23.2: monotonic freshness. Written for every walked file on every build (changed or
+  // not), so health no longer has to fall back to a neutral freshness value when a build is busy.
+  // Idempotent column-add: existing DBs pick it up on open.
+  addColumnIfMissing(db, 'files', 'checked_at', 'checked_at INTEGER NOT NULL DEFAULT 0');
   const v = db.pragma('user_version', { simple: true }) as number;
   if (v < SCHEMA_VERSION) {
     // Order matters: the marker goes first. Bumping `user_version` and only then writing it meant
