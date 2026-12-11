@@ -7,9 +7,13 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
-import { makeRefDb, addFile, addSymbol } from './helpers/ref-db.js';
+import { makeRefDb, addFile, addSymbol, addRef } from './helpers/ref-db.js';
 import { runRetrieve } from '../src/commands/retrieve.js';
 import { runSearch } from '../src/commands/search.js';
+import { runFind } from '../src/commands/find.js';
+import { runUsages } from '../src/commands/usages.js';
+import { runCallers, runCallees } from '../src/commands/callgraph.js';
+import { runImpact } from '../src/commands/impact.js';
 
 /** A non-git directory: syncSafe fails silently and never touches the test repo. */
 let repoPath: string;
@@ -131,5 +135,232 @@ describe('runSearch', () => {
     });
     expect(result.exitCode).toBe(2);
     expect(result.error).toMatch(/invalid --mode/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 7.2: symbol query and impact verbs.
+
+/**
+ * Fixture shared by the query verbs.
+ *
+ * src/a.ts   foo (duplicated in src/c.ts → ambiguous), uniqueFn, Widget
+ * src/b.ts   bar — calls foo and uniqueFn, plus a non-call reference to uniqueFn
+ * tests/foo.test.ts — calls foo
+ */
+function buildCodeDb(): Database.Database {
+  const db = makeRefDb();
+  const a = addFile(db, 'src/a.ts');
+  const fooA = addSymbol(db, a, 'foo', { kind: 'function', startLine: 0, endLine: 4 });
+  const uniqueFn = addSymbol(db, a, 'uniqueFn', { kind: 'function', startLine: 6, endLine: 9 });
+  addSymbol(db, a, 'Widget', { kind: 'class', startLine: 11, endLine: 21 });
+
+  const b = addFile(db, 'src/b.ts');
+  const bar = addSymbol(db, b, 'bar', { kind: 'function', startLine: 0, endLine: 20 });
+  addRef(db, b, fooA, { name: 'foo', kind: 'call', fromSymbolId: bar, line: 12 });
+  addRef(db, b, uniqueFn, { name: 'uniqueFn', kind: 'call', fromSymbolId: bar, line: 13 });
+  addRef(db, b, uniqueFn, { name: 'uniqueFn', kind: 'reference', fromSymbolId: bar, line: 14 });
+
+  const testFile = addFile(db, 'tests/foo.test.ts');
+  const testFn = addSymbol(db, testFile, 'testsFoo', { kind: 'function', startLine: 0, endLine: 8 });
+  addRef(db, testFile, fooA, { name: 'foo', kind: 'call', fromSymbolId: testFn, line: 3 });
+
+  const c = addFile(db, 'src/c.ts');
+  addSymbol(db, c, 'foo', { kind: 'function', startLine: 0, endLine: 4 });
+  return db;
+}
+
+describe('runFind', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = buildCodeDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('emits the API symbol definitions as JSON', () => {
+    const result = runFind(db, { query: 'foo', json: true });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as Array<{ name: string; path: string; startLine: number }>;
+    // `foo` matches both exact declarations plus the `testsFoo` substring, ranked after them.
+    expect(parsed).toHaveLength(3);
+    expect(parsed.map((row) => row.path)).toEqual(['src/a.ts', 'src/c.ts', 'tests/foo.test.ts']);
+    expect(parsed[0]).toHaveProperty('startLine');
+  });
+
+  it('emits one deterministic path:line line per hit', () => {
+    const result = runFind(db, { query: 'uniqueFn' });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe('[function] uniqueFn  src/a.ts:7');
+  });
+
+  it('returns success with empty output for an unknown query', () => {
+    const result = runFind(db, { query: 'nothing-matches-this' });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe('');
+    expect(result.error).toBeUndefined();
+  });
+
+  it('rejects an invalid --limit with exit 2', () => {
+    const result = runFind(db, { query: 'foo', limit: '0' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/invalid --limit/);
+  });
+});
+
+describe('runUsages', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = buildCodeDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('emits the symbol context as JSON with a truthful usage page', () => {
+    const result = runUsages(db, { symbol: 'uniqueFn', json: true });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as {
+      symbol: { name: string };
+      usages: { total: number; items: Array<{ path: string; line: number; kind: string }> };
+    };
+    expect(parsed.symbol.name).toBe('uniqueFn');
+    expect(parsed.usages.total).toBe(2);
+    expect(parsed.usages.items[0]).toMatchObject({ path: 'src/b.ts', line: 13, kind: 'call' });
+  });
+
+  it('filters to call/new/jsx kinds with --calls-only', () => {
+    const result = runUsages(db, { symbol: 'uniqueFn', callsOnly: true, json: true });
+    const parsed = JSON.parse(result.output) as { usages: { total: number } };
+    expect(parsed.usages.total).toBe(1);
+  });
+
+  it('emits path:line:col with kind and confidence as text', () => {
+    const result = runUsages(db, { symbol: 'uniqueFn', callsOnly: true });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe('src/b.ts:13:0  call  exact');
+  });
+
+  it('reports an ambiguous target as exit 2 with candidates', () => {
+    const result = runUsages(db, { symbol: 'foo' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/ambiguous symbol: foo/);
+    expect(result.error).toContain('src/a.ts:foo');
+    expect(result.error).toContain('src/c.ts:foo');
+  });
+
+  it('reports an unknown target as exit 2', () => {
+    const result = runUsages(db, { symbol: 'no-such-symbol' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/symbol not found/);
+  });
+});
+
+describe('runCallers / runCallees', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = buildCodeDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('emits the callers API page as JSON', () => {
+    const result = runCallers(db, { symbol: 'uniqueFn', json: true });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as {
+      total: number;
+      items: Array<{ symbol: { name: string; path: string }; line: number; via: string }>;
+    };
+    expect(parsed.total).toBe(1);
+    expect(parsed.items[0]).toMatchObject({
+      symbol: { name: 'bar', path: 'src/b.ts' },
+      line: 13,
+      via: 'call',
+    });
+  });
+
+  it('emits the callees API page as JSON', () => {
+    const result = runCallees(db, { symbol: 'bar', json: true });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as { items: Array<{ symbol: { name: string } }> };
+    expect(parsed.items.map((hit) => hit.symbol.name)).toEqual(['foo', 'uniqueFn']);
+  });
+
+  it('renders callers as path:line kind confidence lines', () => {
+    const result = runCallers(db, { symbol: 'uniqueFn' });
+    expect(result.output).toBe('src/b.ts:13  bar  call  exact');
+  });
+
+  it('rejects ambiguous targets with exit 2', () => {
+    for (const run of [runCallers, runCallees]) {
+      const result = run(db, { symbol: 'foo' });
+      expect(result.exitCode).toBe(2);
+      expect(result.error).toMatch(/ambiguous symbol/);
+    }
+  });
+
+  it('rejects unknown targets with exit 2', () => {
+    const result = runCallers(db, { symbol: 'no-such-symbol' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/symbol not found/);
+  });
+});
+
+describe('runImpact', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = buildCodeDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('emits the impact API report as JSON', () => {
+    const result = runImpact(db, { symbol: 'uniqueFn', json: true });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as {
+      symbol: { name: string };
+      directCallers: Array<{ symbol: { name: string } }>;
+      affectedFiles: Array<{ path: string; reason: string }>;
+      breakingChange: string;
+      confidence: string;
+    };
+    expect(parsed.symbol.name).toBe('uniqueFn');
+    expect(parsed.directCallers[0]!.symbol.name).toBe('bar');
+    expect(parsed.affectedFiles).toContainEqual({ path: 'src/b.ts', reason: 'caller' });
+    expect(parsed.breakingChange).toBe('possible');
+    expect(parsed.confidence).toBe('exact');
+  });
+
+  it('emits a deterministic summary plus affected rows', () => {
+    const result = runImpact(db, { symbol: 'uniqueFn', depth: 2 });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain('symbol: src/a.ts:uniqueFn (function)');
+    expect(result.output).toContain('breaking change: possible');
+    expect(result.output).toContain('direct callers: 1');
+    expect(result.output).toContain('caller src/b.ts:13  bar');
+    expect(result.output).toContain('affected src/b.ts (caller)');
+  });
+
+  it('rejects an invalid --depth with exit 2', () => {
+    const result = runImpact(db, { symbol: 'uniqueFn', depth: 'nope' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/invalid --depth/);
+  });
+
+  it('rejects an unknown target with exit 2', () => {
+    const result = runImpact(db, { symbol: 'no-such-symbol' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/symbol not found/);
   });
 });

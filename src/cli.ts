@@ -12,6 +12,11 @@ import {
 import { DEFAULT_TOP_K } from './retrieve.js';
 import { runRetrieve } from './commands/retrieve.js';
 import { runSearch } from './commands/search.js';
+import { runFind } from './commands/find.js';
+import { runUsages } from './commands/usages.js';
+import { runCallers, runCallees } from './commands/callgraph.js';
+import { runImpact } from './commands/impact.js';
+import type { CommandResult } from './commands/result.js';
 import { repair } from './repair.js';
 import { createWatcher } from './watcher.js';
 import { serve } from './serve.js';
@@ -94,6 +99,13 @@ function withDb<T>(  verb: string,
   } finally {
     db.close();
   }
+}
+
+/** Print a command module result: stdout text, stderr error, then the exit code. */
+function emitCommandResult(result: CommandResult): void {
+  if (result.output !== '') console.log(result.output);
+  if (result.error !== undefined) console.error(result.error);
+  process.exitCode = result.exitCode;
 }
 
 program
@@ -838,6 +850,123 @@ program
         if (result.output !== '') console.log(result.output);
         if (result.error !== undefined) console.error(result.error);
         process.exitCode = result.exitCode;
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('find')
+    .description('Find symbol declarations by name')
+    .argument('<query>', 'symbol name or substring')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of results', '20')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((query: string, opts: { db: string; limit: string; json: boolean }) => {
+      const dbPath = resolve(opts.db);
+      if (!existsSync(dbPath)) {
+        console.error(`deepindex find: no index — run \`deepindex index <repo>\` first`);
+        process.exit(2);
+      }
+      const db = initDb(dbPath);
+      try {
+        emitCommandResult(runFind(db, { query, limit: opts.limit, json: opts.json }));
+      } finally {
+        db.close();
+      }
+    });
+
+  program
+    .command('usages')
+    .description('Show resolved usages of a symbol')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of usages', '20')
+    .option('--offset <n>', 'usages to skip', '0')
+    .option('--calls-only', 'only call/new/jsx occurrences', false)
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        symbol: string,
+        opts: { db: string; limit: string; offset: string; callsOnly: boolean; json: boolean }
+      ) => {
+        const dbPath = resolve(opts.db);
+        if (!existsSync(dbPath)) {
+          console.error(`deepindex usages: no index — run \`deepindex index <repo>\` first`);
+          process.exit(2);
+        }
+        const db = initDb(dbPath);
+        try {
+          emitCommandResult(
+            runUsages(db, {
+              symbol,
+              limit: opts.limit,
+              offset: opts.offset,
+              callsOnly: opts.callsOnly,
+              json: opts.json,
+            })
+          );
+        } finally {
+          db.close();
+        }
+      }
+    );
+
+  for (const direction of ['callers', 'callees'] as const) {
+    program
+      .command(direction)
+      .description(
+        direction === 'callers' ? 'Show direct callers of a symbol' : 'Show direct callees of a symbol'
+      )
+      .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+      .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+      .option('--limit <n>', 'number of results', '20')
+      .option('--offset <n>', 'results to skip', '0')
+      .option('--json', 'emit JSON to stdout', false)
+      .action(
+        (
+          symbol: string,
+          opts: { db: string; limit: string; offset: string; json: boolean }
+        ) => {
+          const dbPath = resolve(opts.db);
+          if (!existsSync(dbPath)) {
+            console.error(`deepindex ${direction}: no index — run \`deepindex index <repo>\` first`);
+            process.exit(2);
+          }
+          const db = initDb(dbPath);
+          try {
+            const run = direction === 'callers' ? runCallers : runCallees;
+            emitCommandResult(
+              run(db, {
+                symbol,
+                limit: opts.limit,
+                offset: opts.offset,
+                json: opts.json,
+              })
+            );
+          } finally {
+            db.close();
+          }
+        }
+      );
+  }
+
+  program
+    .command('impact')
+    .description('Show the blast radius of a symbol')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--depth <n>', 'transitive caller depth', '3')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((symbol: string, opts: { db: string; depth: string; json: boolean }) => {
+      const dbPath = resolve(opts.db);
+      if (!existsSync(dbPath)) {
+        console.error(`deepindex impact: no index — run \`deepindex index <repo>\` first`);
+        process.exit(2);
+      }
+      const db = initDb(dbPath);
+      try {
+        emitCommandResult(runImpact(db, { symbol, depth: opts.depth, json: opts.json }));
       } finally {
         db.close();
       }
