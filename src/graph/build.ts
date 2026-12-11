@@ -21,6 +21,7 @@ import {
   insertReferences,
   resolveReferences,
   writeFingerprints,
+  type ReferenceSymbol,
 } from './reference-graph.js';
 import { extractSql } from '../parser/sql-extractor.js';
 import { EXT_TO_LANG, langForExt } from '../parser/languages.js';
@@ -54,6 +55,13 @@ export async function buildGraph(
   const start = Date.now();
   const absRoot = resolve(repoPath);
   const files = walk(absRoot, ignoredDirs(repoPath));
+  const relPaths = files.map((file) => relative(absRoot, file.absPath));
+
+  // The walk is authoritative: a file that disappeared (or is no longer indexed because the
+  // ignore rules changed) must not keep its symbols/imports/refs/fingerprints alive. Pruning
+  // runs before the parse pass so the symbol-name snapshot below already reflects removals —
+  // a deleted definition is a name-set change and therefore also arms the reference sweep.
+  pruneMissingFiles(db, new Set(relPaths));
 
   const insertFile = db.prepare(
     `INSERT INTO files (path, hash, mtime, size, language, parsed_at)
@@ -152,6 +160,15 @@ export async function buildGraph(
     fileCount++;
   }
 
+  // Freshness (issue #23.2): every walked file was checked this run, including the ones the hash
+  // cache skipped. `parsed_at` keeps its old meaning — set only when the file was re-parsed.
+  const updateCheckedAt = db.prepare('UPDATE files SET checked_at = ? WHERE path = ?');
+  const checkedAt = Date.now();
+  const markChecked = db.transaction((paths: string[]) => {
+    for (const path of paths) updateCheckedAt.run(checkedAt, path);
+  });
+  markChecked(relPaths);
+
   // Deterministic map: the walk is a LIFO stack over readdir order, so without this
   // sort the duplicate-FQN rule would depend on the filesystem.
   packageEntries.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
@@ -165,9 +182,13 @@ export async function buildGraph(
   // type/reference occurrences. Calls, constructions and heritage are kept regardless
   // (see `NON_FILTERABLE_KINDS` in parse.ts), so incremental builds retain callers of
   // symbols in files this run did not re-parse.
-  const nameFilter = new Set<string>(
+  // Snapshot before parsing: a name added, removed or renamed by this build invalidates the
+  // plain-usage completeness of files the hash cache skipped (and of earlier files on a fresh
+  // walk, where the filter starts empty). The snapshot feeds the reference-only sweep below.
+  const namesBefore = new Set<string>(
     (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
   );
+  const nameFilter = new Set<string>(namesBefore);
   for (const { relPath, fileId, content, absPath, ext } of needsParse) {
     // Occurrences with a NULL enclosing symbol do not cascade when symbols are deleted.
     deleteRefsForFile(db, fileId);
@@ -282,6 +303,36 @@ export async function buildGraph(
     }
   }
 
+  // Reference-only sweep. The hash cache means unchanged files keep the occurrences they got on
+  // the build that last parsed them; plain `reference`/`type` occurrences are name-filtered, so a
+  // name added later (or a name that disappeared) leaves those files incomplete. The same gap
+  // exists on a fresh build: the filter grows in walk order, so a file parsed early misses usages
+  // of a symbol declared later. Re-extracting occurrences for every walked file — without
+  // touching symbols, imports or fingerprints — closes both. `refsMissing` covers an upgraded
+  // store that has file rows but no reference rows.
+  const namesAfter = new Set<string>(
+    (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
+  );
+  const namesChanged =
+    namesBefore.size !== namesAfter.size ||
+    [...namesBefore].some((name) => !namesAfter.has(name));
+  const refCount = (
+    db.prepare('SELECT COUNT(*) AS c FROM symbol_refs').get() as { c: number }
+  ).c;
+  const storedFileCount = (
+    db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number }
+  ).c;
+  const refsMissing = refCount === 0 && storedFileCount > 0;
+
+  if (namesChanged || refsMissing) {
+    await sweepReferences(db, files, absRoot, namesAfter);
+    console.error(
+      `deepindex: ${
+        namesChanged ? 'symbol names changed' : 'reference rows were missing'
+      } — re-extracted references for ${files.length} file(s)`
+    );
+  }
+
   // Build edges: for each import that resolved, link source file's first symbol
   // to each exported symbol of target file. Cheap approximation of symbol-level
   // import resolution; enough for BFS.
@@ -307,6 +358,114 @@ export async function buildGraph(
     elapsedMs: Date.now() - start,
     changedFiles,
   };
+}
+
+/**
+ * Delete rows for files the walk did not see. The walk is authoritative, so a file that was
+ * deleted (or fell out of the ignore rules) must not keep its symbols/imports/occurrences/
+ * fingerprints alive; deleting the `files` row cascades to all of them.
+ *
+ * `imports.resolved_file_id` is the one edge into `files` without a delete action, and SQLite
+ * would (correctly) refuse to orphan it. Surviving files whose imports targeted a pruned file
+ * are repointed to a broken import first — the same verdict a re-parse would produce.
+ *
+ * Deletion is chunked to stay under SQLite's bound-variable limit. The empty-walk guard is a
+ * safety net: a transient empty walk (bad cwd, unmounted volume) must never wipe a populated
+ * store.
+ */
+function pruneMissingFiles(db: Database.Database, walkedPaths: ReadonlySet<string>): void {
+  const stored = db.prepare('SELECT path FROM files').all() as Array<{ path: string }>;
+  if (stored.length === 0) return;
+  if (walkedPaths.size === 0) {
+    console.error(
+      'deepindex: warning: the repository walk found no files; refusing to prune the existing index'
+    );
+    return;
+  }
+
+  const missing = stored.map((row) => row.path).filter((path) => !walkedPaths.has(path));
+  if (missing.length === 0) return;
+
+  const CHUNK = 500;
+  const prune = db.transaction((paths: string[]) => {
+    for (let i = 0; i < paths.length; i += CHUNK) {
+      const chunk = paths.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => '?').join(', ');
+      db.prepare(
+        `UPDATE imports SET resolved_file_id = NULL, resolved = 0
+          WHERE resolved_file_id IN (SELECT id FROM files WHERE path IN (${placeholders}))`
+      ).run(...chunk);
+      db.prepare(`DELETE FROM files WHERE path IN (${placeholders})`).run(...chunk);
+    }
+  });
+  prune(missing);
+}
+
+/**
+ * Reference-only sweep: re-extract occurrences for every walked file, leaving symbols, imports
+ * and fingerprints untouched. Parsed symbols are mapped back to their stored ids by
+ * `(name, startLine)`; both come from the same source, so files parsed this run and files the
+ * hash cache skipped map identically. Resolution runs afterwards, as on every build.
+ */
+async function sweepReferences(
+  db: Database.Database,
+  files: ReadonlyArray<{ absPath: string; ext: string }>,
+  absRoot: string,
+  nameFilter: ReadonlySet<string>
+): Promise<void> {
+  const getFileByPath = db.prepare('SELECT id FROM files WHERE path = ?');
+  const getSymbolsForFile = db.prepare(
+    'SELECT id, name, start_line FROM symbols WHERE file_id = ? ORDER BY id'
+  );
+
+  for (const file of files) {
+    const fileRow = getFileByPath.get(relative(absRoot, file.absPath)) as
+      | { id: number }
+      | undefined;
+    if (!fileRow) continue;
+
+    let content: string;
+    try {
+      content = readFileSync(file.absPath, 'utf8');
+    } catch {
+      // Vanished between the walk and the sweep; the next build's prune removes it.
+      continue;
+    }
+
+    const { symbols, references } = await parseFile(file.absPath, content, file.ext, {
+      nameFilter,
+    });
+
+    const byDeclaration = new Map<string, number>();
+    for (const row of getSymbolsForFile.all(fileRow.id) as Array<{
+      id: number;
+      name: string;
+      start_line: number;
+    }>) {
+      const key = symbolKey(row.name, row.start_line);
+      if (!byDeclaration.has(key)) byDeclaration.set(key, row.id);
+    }
+
+    const spans: ReferenceSymbol[] = [];
+    for (const symbol of symbols) {
+      const id = byDeclaration.get(symbolKey(symbol.name, symbol.startLine));
+      if (id === undefined) continue;
+      spans.push({
+        id,
+        startLine: symbol.startLine,
+        endLine: symbol.endLine,
+        nameLine: symbol.nameLine,
+        nameStartCol: symbol.nameStartCol,
+      });
+    }
+
+    deleteRefsForFile(db, fileRow.id);
+    insertReferences(db, fileRow.id, references, spans);
+  }
+}
+
+function symbolKey(name: string, startLine: number): string {
+  return `${name}\u0000${startLine}`;
 }
 
 function buildFileLevelEdges(db: Database.Database): void {
