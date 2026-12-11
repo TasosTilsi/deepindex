@@ -9,6 +9,12 @@ export interface ParsedSymbol {
   kind: string;
   startLine: number;
   endLine: number;
+  /** 1-based line of the declaration's name token. */
+  nameLine: number;
+  /** 0-based column of the name token's first character. */
+  nameStartCol: number;
+  /** 0-based column one past the name token's final character. */
+  nameEndCol: number;
   exported: boolean;
   complexity: number;
   /** Comment block immediately preceding the declaration (D-27c), stripped
@@ -142,11 +148,24 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
               kind: 'const',
               startLine: child.startPosition.row,
               endLine: child.endPosition.row,
+              nameLine: nameNode.startPosition.row + 1,
+              nameStartCol: nameNode.startPosition.column,
+              nameEndCol: nameNode.endPosition.column,
               exported: true,
               complexity: 0,
               docstring: extractDocstring(node),
             });
           }
+        }
+      }
+      // The declaration itself was handled above; descend into a class body so
+      // its methods are captured too (they are exported with the class). This
+      // also covers anonymous `export default class {}` bodies, which have no
+      // symbol of their own.
+      if (child.type === 'class_declaration' || child.type === 'class') {
+        for (let i = 0; i < child.childCount; i++) {
+          const c = child.child(i);
+          if (c) collectSymbols(c, out, langKey);
         }
       }
     }
@@ -167,6 +186,9 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
           kind: 'const',
           startLine: node.startPosition.row,
           endLine: node.endPosition.row,
+          nameLine: nameNode.startPosition.row + 1,
+          nameStartCol: nameNode.startPosition.column,
+          nameEndCol: nameNode.endPosition.column,
           exported: false,
           complexity: 0,
           docstring: extractDocstring(node),
@@ -249,6 +271,29 @@ function isExportedByDefault(node: SyntaxNode, config: LanguageConfig, name: str
   return true;
 }
 
+function isClassLike(node: SyntaxNode): boolean {
+  return node.type === 'class_declaration' || node.type === 'class' || node.type === 'object';
+}
+
+/**
+ * TS/JS methods carry no `export` keyword of their own: a method is importable when its enclosing
+ * class (or object literal) is exported. Walk to the nearest class-like ancestor, then look for
+ * the export_statement that wraps IT. Stopping at a nested class matters: a class declared inside
+ * a method of an exported class is local, not exported.
+ */
+function isExportedMethod(node: SyntaxNode): boolean {
+  let owner: SyntaxNode | null = node.parent;
+  while (owner && !isClassLike(owner)) owner = owner.parent;
+  if (!owner) return false;
+  let ancestor: SyntaxNode | null = owner.parent;
+  while (ancestor) {
+    if (ancestor.type === 'export_statement') return true;
+    if (isClassLike(ancestor)) return false;
+    ancestor = ancestor.parent;
+  }
+  return false;
+}
+
 function nodeToSymbol(
   node: SyntaxNode,
   langKey: string,
@@ -257,6 +302,7 @@ function nodeToSymbol(
   const config = LANGUAGE_CONFIGS[langKey];
   if (!config) return null;
   let name: string | null = null;
+  let nameNode: SyntaxNode | null = null;
 
   for (const field of config.nameFields) {
     const n = node.childForFieldName(field);
@@ -268,10 +314,12 @@ function nodeToSymbol(
         const inner = n.childForFieldName('declarator');
         if (inner) {
           name = inner.text;
+          nameNode = inner;
           break;
         }
       }
       name = n.text;
+      nameNode = n;
       break;
     }
   }
@@ -282,7 +330,10 @@ function nodeToSymbol(
     const id = node.namedChildren.find(
       (c) => c.type === 'type_identifier' || c.type === 'identifier' || c.type === 'simple_identifier'
     );
-    if (id) name = id.text;
+    if (id) {
+      name = id.text;
+      nameNode = id;
+    }
   }
 
   if (!name) {
@@ -290,19 +341,30 @@ function nodeToSymbol(
       const c = node.child(i);
       if (c && c.type === 'identifier') {
         name = c.text;
+        nameNode = c;
         break;
       }
     }
   }
 
   if (!name) return null;
+  nameNode ??= node;
+
+  const exportedByDefault = isExportedByDefault(node, config, name);
+  const exported =
+    node.type === 'method_definition' && (langKey === 'typescript' || langKey === 'javascript')
+      ? exportedByDefault || isExportedMethod(node)
+      : exportedByDefault;
 
   return {
     name,
     kind: config.nodeMap[node.type] || 'unknown',
     startLine: node.startPosition.row,
     endLine: node.endPosition.row,
-    exported: isExportedByDefault(node, config, name),
+    nameLine: nameNode.startPosition.row + 1,
+    nameStartCol: nameNode.startPosition.column,
+    nameEndCol: nameNode.endPosition.column,
+    exported,
     complexity: calculateComplexity(node),
     docstring: extractDocstring(docNode),
   };
