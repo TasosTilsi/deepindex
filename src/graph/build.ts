@@ -281,7 +281,7 @@ function buildFileLevelEdges(db: Database.Database): void {
     .all() as { id: number; file_id: number; resolved_file_id: number }[];
 
   const insertEdge = db.prepare(
-    `INSERT INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, 'imports')`
+    `INSERT OR IGNORE INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, 'imports')`
   );
   // For each import, find one representative symbol in source file (first exported)
   // and link to all exported symbols in target file. Skip if no exports.

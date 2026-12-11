@@ -172,21 +172,6 @@ DELETE FROM edges
  WHERE id NOT IN (SELECT MIN(id) FROM edges GROUP BY from_symbol_id, to_symbol_id, kind);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
   ON edges(from_symbol_id, to_symbol_id, kind);
--- Existing writers still emit plain INSERTs (buildFileLevelEdges in src/graph/build.ts), and one
--- import can resolve to the same (from, to, kind) pair more than once. The unique index would now
--- reject those writes and abort a build. Skip the duplicate instead: the stored graph is identical,
--- and the index still guarantees uniqueness for every consumer.
-CREATE TRIGGER IF NOT EXISTS edges_dedupe_insert
-BEFORE INSERT ON edges
-WHEN EXISTS (
-  SELECT 1 FROM edges
-   WHERE from_symbol_id = NEW.from_symbol_id
-     AND to_symbol_id = NEW.to_symbol_id
-     AND kind = NEW.kind
-)
-BEGIN
-  SELECT RAISE(IGNORE);
-END;
 `;
 
 const SCHEMA_V6 = `
