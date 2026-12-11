@@ -98,6 +98,27 @@ describe('git extract', () => {
     expect(rels.length).toBeGreaterThan(0);
     expect(rels[0].relationship).toBe('fixes');
   });
+
+  it('caps derived relationships to the most recent entities per file', () => {
+    const entities = [
+      { type: 'bug_fix' as const, name: 'oldest', content: '', commitSha: 'a' },
+      { type: 'bug_fix' as const, name: 'middle', content: '', commitSha: 'b' },
+      { type: 'bug_fix' as const, name: 'newest', content: '', commitSha: 'c' },
+    ];
+    const files = new Map<string, string[]>(
+      entities.map((e) => [entityId(e), ['src/hot.ts']] as [string, string[]])
+    );
+    // A small input with no options keeps the full cross product (3*2 ordered pairs).
+    expect(deriveRelationships(entities, files)).toHaveLength(6);
+    // With a cap, each per-file bucket keeps only its last N entities (entities
+    // arrive oldest-first): the oldest drops out, leaving 2*2 ordered pairs.
+    const capped = deriveRelationships(entities, files, { maxPerFile: 2 });
+    expect(capped).toHaveLength(2);
+    const ids = new Set(capped.flatMap((r) => [r.from, r.to]));
+    expect(ids.has(entityId(entities[0]))).toBe(false);
+    expect(ids.has(entityId(entities[1]))).toBe(true);
+    expect(ids.has(entityId(entities[2]))).toBe(true);
+  });
 });
 
 describe('git sanitize', () => {

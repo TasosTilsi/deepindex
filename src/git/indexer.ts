@@ -8,6 +8,7 @@ import {
   extractDeterministic,
   deriveRelationships,
   entityId,
+  DEFAULT_MAX_RELATIONSHIPS_PER_FILE,
   type EntityRecord,
   type RelationshipRecord,
 } from './extract.js';
@@ -145,7 +146,11 @@ function processCommits(
       commitFilesByEntity.set(entityId(e), c.filesChanged);
     }
   }
-  const rels = deriveRelationships(allEntities, commitFilesByEntity);
+  // Thread the shared default explicitly so production `git-index`/`git-sync`
+  // stay bounded on a large history by the same cap direct callers get.
+  const rels = deriveRelationships(allEntities, commitFilesByEntity, {
+    maxPerFile: DEFAULT_MAX_RELATIONSHIPS_PER_FILE,
+  });
   writeBacklinks(db, rels);
   return { inserted, updated, relationships: rels.length * 2 };
 }
