@@ -16,6 +16,9 @@ import { runFind } from './commands/find.js';
 import { runUsages } from './commands/usages.js';
 import { runCallers, runCallees } from './commands/callgraph.js';
 import { runImpact } from './commands/impact.js';
+import { runExplain } from './commands/explain.js';
+import { runHistory } from './commands/history.js';
+import { runAnalyze } from './commands/analyze.js';
 import type { CommandResult } from './commands/result.js';
 import { repair } from './repair.js';
 import { createWatcher } from './watcher.js';
@@ -971,6 +974,113 @@ program
         db.close();
       }
     });
+
+  program
+    .command('explain')
+    .description('Explain a symbol: definitions, usages, impact, risk and history')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--budget <n>', 'token budget for the response', '4000')
+    .option('--no-history', 'skip git history')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        symbol: string,
+        opts: { db: string; budget: string; history?: boolean; json: boolean }
+      ) => {
+        const dbPath = resolve(opts.db);
+        if (!existsSync(dbPath)) {
+          console.error(`deepindex explain: no index — run \`deepindex index <repo>\` first`);
+          process.exit(2);
+        }
+        const db = initDb(dbPath);
+        try {
+          emitCommandResult(
+            runExplain(db, {
+              symbol,
+              repoPath: process.cwd(),
+              budget: opts.budget,
+              history: opts.history,
+              json: opts.json,
+            })
+          );
+        } finally {
+          db.close();
+        }
+      }
+    );
+
+  program
+    .command('history')
+    .description('Show file history (--path) or a symbol timeline')
+    .argument('<target>', 'symbol name, id, path:name, or file path with --path')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--path', 'treat the target as a file path', false)
+    .option('--limit <n>', 'number of commits', '50')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        target: string,
+        opts: { db: string; path: boolean; limit: string; json: boolean }
+      ) => {
+        const dbPath = resolve(opts.db);
+        if (!existsSync(dbPath)) {
+          console.error(`deepindex history: no index — run \`deepindex index <repo>\` first`);
+          process.exit(2);
+        }
+        const db = initDb(dbPath);
+        try {
+          emitCommandResult(
+            runHistory(db, {
+              target,
+              path: opts.path,
+              repoPath: process.cwd(),
+              limit: opts.limit,
+              json: opts.json,
+            })
+          );
+        } finally {
+          db.close();
+        }
+      }
+    );
+
+  program
+    .command('analyze')
+    .description('Repository analysis: dead-code, cycles, hotspots, architecture, similar')
+    .argument('<kind>', 'dead-code | cycles | hotspots | architecture | similar')
+    .argument('[target]', 'symbol target (required for similar)')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of results', '20')
+    .option('--offset <n>', 'results to skip', '0')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        kind: string,
+        target: string | undefined,
+        opts: { db: string; limit: string; offset: string; json: boolean }
+      ) => {
+        const dbPath = resolve(opts.db);
+        if (!existsSync(dbPath)) {
+          console.error(`deepindex analyze: no index — run \`deepindex index <repo>\` first`);
+          process.exit(2);
+        }
+        const db = initDb(dbPath);
+        try {
+          emitCommandResult(
+            runAnalyze(db, {
+              kind,
+              target,
+              limit: opts.limit,
+              offset: opts.offset,
+              json: opts.json,
+            })
+          );
+        } finally {
+          db.close();
+        }
+      }
+    );
 
   program
     .command('install')

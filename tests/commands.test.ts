@@ -7,13 +7,16 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
-import { makeRefDb, addFile, addSymbol, addRef } from './helpers/ref-db.js';
+import { makeRefDb, addFile, addSymbol, addRef, addImport, addCommitFile } from './helpers/ref-db.js';
 import { runRetrieve } from '../src/commands/retrieve.js';
 import { runSearch } from '../src/commands/search.js';
 import { runFind } from '../src/commands/find.js';
 import { runUsages } from '../src/commands/usages.js';
 import { runCallers, runCallees } from '../src/commands/callgraph.js';
 import { runImpact } from '../src/commands/impact.js';
+import { runExplain } from '../src/commands/explain.js';
+import { runHistory } from '../src/commands/history.js';
+import { runAnalyze } from '../src/commands/analyze.js';
 
 /** A non-git directory: syncSafe fails silently and never touches the test repo. */
 let repoPath: string;
@@ -362,5 +365,266 @@ describe('runImpact', () => {
     const result = runImpact(db, { symbol: 'no-such-symbol' });
     expect(result.exitCode).toBe(2);
     expect(result.error).toMatch(/symbol not found/);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 7.3: explain, history and analysis verbs.
+
+describe('runExplain', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = buildCodeDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('emits the explain API result as JSON', () => {
+    const result = runExplain(db, {
+      symbol: 'uniqueFn',
+      repoPath,
+      history: false,
+      json: true,
+    });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as {
+      target: { name: string };
+      risk: { level: string };
+      budget: { usedTokens: number; truncated: boolean };
+      usages: { total: number };
+    };
+    expect(parsed.target.name).toBe('uniqueFn');
+    expect(parsed.risk.level).toBe('medium');
+    expect(parsed.usages.total).toBe(2);
+    expect(parsed.budget).toHaveProperty('usedTokens');
+    expect(parsed.budget.truncated).toBe(false);
+  });
+
+  it('emits a deterministic summary as text', () => {
+    const result = runExplain(db, {
+      symbol: 'uniqueFn',
+      repoPath,
+      history: false,
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toContain('symbol: src/a.ts:uniqueFn (function)');
+    expect(result.output).toContain('risk: medium (breaking change possible)');
+    expect(result.output).toContain('confidence: exact');
+    expect(result.output).toContain('usages: 2');
+    expect(result.output).toContain('impact: breaking=possible files=1 tests=0');
+    expect(result.output).toContain('budget: used=');
+  });
+
+  it('reports a truncated response when the budget is zero', () => {
+    const result = runExplain(db, {
+      symbol: 'uniqueFn',
+      repoPath,
+      history: false,
+      budget: 0,
+      json: true,
+    });
+    const parsed = JSON.parse(result.output) as { budget: { truncated: boolean } };
+    expect(parsed.budget.truncated).toBe(true);
+  });
+
+  it('reports ambiguous and unknown targets as exit 2', () => {
+    const ambiguous = runExplain(db, { symbol: 'foo', repoPath, history: false });
+    expect(ambiguous.exitCode).toBe(2);
+    expect(ambiguous.error).toMatch(/ambiguous symbol/);
+
+    const missing = runExplain(db, { symbol: 'no-such-symbol', repoPath, history: false });
+    expect(missing.exitCode).toBe(2);
+    expect(missing.error).toMatch(/symbol not found/);
+  });
+
+  it('rejects an invalid --budget with exit 2', () => {
+    const result = runExplain(db, { symbol: 'uniqueFn', budget: 'nope', history: false });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/invalid --budget/);
+  });
+});
+
+describe('runHistory', () => {
+  let db: Database.Database;
+  const sha = 'a'.repeat(40);
+
+  beforeEach(() => {
+    db = buildCodeDb();
+    const file = db
+      .prepare('SELECT id FROM files WHERE path = ?')
+      .get('src/a.ts') as { id: number };
+    addCommitFile(db, sha, file.id, '2026-01-01T00:00:00Z');
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('emits a file history page for --path', () => {
+    const result = runHistory(db, {
+      target: 'src/a.ts',
+      path: true,
+      repoPath,
+      json: true,
+    });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as {
+      total: number;
+      items: Array<{ sha: string; confidence: string }>;
+    };
+    expect(parsed.total).toBe(1);
+    expect(parsed.items[0]!.sha).toBe(sha);
+    expect(parsed.items[0]!.confidence).toBe('file-level');
+  });
+
+  it('emits a symbol timeline (file-level fallback) as JSON', () => {
+    const result = runHistory(db, { target: 'uniqueFn', repoPath, json: true });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as {
+      symbol: { name: string };
+      commits: Array<{ sha: string; confidence: string }>;
+    };
+    expect(parsed.symbol.name).toBe('uniqueFn');
+    expect(parsed.commits[0]!.sha).toBe(sha);
+    expect(parsed.commits[0]!.confidence).toBe('file-level');
+  });
+
+  it('renders one deterministic line per commit', () => {
+    const result = runHistory(db, { target: 'src/a.ts', path: true, repoPath });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe(`aaaaaaaa  ${'2026-01-01T00:00:00Z'}  test  commit ${sha}`);
+  });
+
+  it('reports ambiguous and unknown symbols as exit 2', () => {
+    const ambiguous = runHistory(db, { target: 'foo', repoPath });
+    expect(ambiguous.exitCode).toBe(2);
+    expect(ambiguous.error).toMatch(/ambiguous symbol/);
+
+    const missing = runHistory(db, { target: 'no-such-symbol', repoPath });
+    expect(missing.exitCode).toBe(2);
+    expect(missing.error).toMatch(/symbol not found/);
+  });
+
+  it('rejects an invalid --limit with exit 2', () => {
+    const result = runHistory(db, { target: 'src/a.ts', path: true, limit: '0' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/invalid --limit/);
+  });
+});
+
+describe('runAnalyze', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = buildCodeDb();
+    const fileId = (path: string): number =>
+      (db.prepare('SELECT id FROM files WHERE path = ?').get(path) as { id: number }).id;
+    const a = fileId('src/a.ts');
+    const b = fileId('src/b.ts');
+    addImport(db, b, a);
+    addImport(db, a, b);
+
+    const symbolId = (name: string): number =>
+      (db.prepare('SELECT id FROM symbols WHERE name = ? ORDER BY id ASC LIMIT 1').get(name) as {
+        id: number;
+      }).id;
+    const insertPrint = db.prepare(
+      'INSERT INTO symbol_fingerprints (symbol_id, hash, token_count) VALUES (?, ?, ?)'
+    );
+    insertPrint.run(symbolId('uniqueFn'), '0000000000000001', 10);
+    insertPrint.run(symbolId('Widget'), '0000000000000001', 10);
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('finds dead exported symbols', () => {
+    const result = runAnalyze(db, { kind: 'dead-code', json: true });
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as {
+      total: number;
+      items: Array<{ symbols: Array<{ name: string }> }>;
+    };
+    // Widget (src/a.ts) and bar (src/b.ts) are exported, unreferenced, and in imported files.
+    expect(parsed.total).toBe(2);
+    expect(parsed.items[0]!.symbols[0]!.name).toBe('Widget');
+
+    const text = runAnalyze(db, { kind: 'dead-code' });
+    expect(text.output).toContain('src/a.ts:Widget');
+  });
+
+  it('lists import cycles', () => {
+    const result = runAnalyze(db, { kind: 'cycles', json: true });
+    const parsed = JSON.parse(result.output) as Array<{ files: string[]; kind: string }>;
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0]).toEqual({ files: ['src/a.ts', 'src/b.ts'], kind: 'import' });
+
+    const text = runAnalyze(db, { kind: 'cycles' });
+    expect(text.output).toContain('import cycle: src/a.ts -> src/b.ts');
+  });
+
+  it('ranks hotspots', () => {
+    const result = runAnalyze(db, { kind: 'hotspots', json: true, limit: 5 });
+    const parsed = JSON.parse(result.output) as {
+      total: number;
+      items: Array<{ symbol: { name: string }; score: number; fanIn: number }>;
+    };
+    expect(parsed.total).toBe(6);
+    expect(parsed.items[0]).toHaveProperty('score');
+    expect(parsed.items[0]).toHaveProperty('fanIn');
+
+    const text = runAnalyze(db, { kind: 'hotspots', limit: 5 });
+    expect(text.output).toMatch(/score=\d+/);
+  });
+
+  it('reports module architecture', () => {
+    const result = runAnalyze(db, { kind: 'architecture', json: true });
+    const parsed = JSON.parse(result.output) as {
+      files: Array<{ path: string; imports: string[] }>;
+      modules: Array<{ name: string }>;
+    };
+    expect(parsed.files).toContainEqual({ path: 'src/a.ts', imports: ['src/b.ts'] });
+    expect(parsed.modules.map((module) => module.name)).toEqual(['src', 'tests']);
+
+    const text = runAnalyze(db, { kind: 'architecture' });
+    expect(text.output).toContain('files: 2');
+    expect(text.output).toContain('modules: 2');
+    expect(text.output).toContain('entry points:');
+  });
+
+  it('finds similar symbols by fingerprint', () => {
+    const result = runAnalyze(db, { kind: 'similar', target: 'uniqueFn', json: true });
+    const parsed = JSON.parse(result.output) as {
+      items: Array<{ symbol: { name: string }; similarity: number }>;
+    };
+    expect(parsed.items[0]!.symbol.name).toBe('Widget');
+    expect(parsed.items[0]!.similarity).toBe(1);
+
+    const text = runAnalyze(db, { kind: 'similar', target: 'uniqueFn' });
+    expect(text.output).toBe('src/a.ts:Widget  similarity=1.000');
+  });
+
+  it('requires a target for similar and rejects unknown kinds', () => {
+    const missing = runAnalyze(db, { kind: 'similar' });
+    expect(missing.exitCode).toBe(2);
+    expect(missing.error).toMatch(/requires a target symbol/);
+
+    const ambiguous = runAnalyze(db, { kind: 'similar', target: 'foo' });
+    expect(ambiguous.exitCode).toBe(2);
+    expect(ambiguous.error).toMatch(/ambiguous symbol/);
+
+    const unknown = runAnalyze(db, { kind: 'vibes' });
+    expect(unknown.exitCode).toBe(2);
+    expect(unknown.error).toMatch(/unknown kind: vibes/);
+  });
+
+  it('rejects an invalid --limit with exit 2', () => {
+    const result = runAnalyze(db, { kind: 'hotspots', limit: '0' });
+    expect(result.exitCode).toBe(2);
+    expect(result.error).toMatch(/invalid --limit/);
   });
 });
