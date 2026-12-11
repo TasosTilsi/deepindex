@@ -1,13 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
 import { initDb, closeDb } from '../src/graph/db.js';
 import { gitIndex } from '../src/git/indexer.js';
 import { sessionStart } from '../src/hooks/session-start.js';
 import { userPromptSubmit } from '../src/hooks/user-prompt-submit.js';
 import { postToolUse } from '../src/hooks/post-tool-use.js';
 import { sessionEnd } from '../src/hooks/session-end.js';
+import { parseHookPayload } from '../src/hooks/payload.js';
 import { installClaudeSettings } from '../src/mcp/install.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 import type { Embedder } from '../src/semantic/embedder.js';
@@ -276,6 +278,91 @@ describe('hooks: sessionStart auto-repair (step 4, D-06/D-29)', () => {
       expect(r.message).not.toContain('auto-repair');
     } finally {
       rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+});
+
+// Claude Code delivers hook context on stdin as JSON; SessionEnd used to
+// ignore it and write session-unknown.md for every real session.
+function runHook(
+  args: string[],
+  cwd: string,
+  input: string
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    const tsxBin = resolve(process.cwd(), 'node_modules/.bin/tsx');
+    const cli = resolve(process.cwd(), 'src/cli.ts');
+    const child = spawn(tsxBin, [cli, 'hook', ...args], {
+      cwd,
+      env: { ...process.env, DEEPINDEX_MODEL_CACHE_DIR: join(cwd, '.empty-model-cache') },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+    child.on('error', (err) => resolveRun({ code: -1, stdout, stderr: stderr + '\n' + err.message }));
+    child.stdin.end(input);
+  });
+}
+
+describe('hook stdin payload', () => {
+  it('maps Claude Code snake_case fields to the hook payload', () => {
+    expect(parseHookPayload('{"session_id":"abc","hook_event_name":"SessionEnd"}')).toEqual({
+      sessionId: 'abc',
+      event: 'SessionEnd',
+    });
+  });
+
+  it('is defensive: empty, malformed or non-object JSON is an empty payload', () => {
+    expect(parseHookPayload('')).toEqual({});
+    expect(parseHookPayload('not json')).toEqual({});
+    expect(parseHookPayload('null')).toEqual({});
+    expect(parseHookPayload('[]')).toEqual({});
+  });
+
+  it('session-end records the real session id from stdin', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-stdin-'));
+    try {
+      const r = await runHook(
+        ['session-end'],
+        cwd,
+        '{"session_id":"abc","hook_event_name":"SessionEnd","summary":"did work"}'
+      );
+      expect(r.code).toBe(0);
+      expect(existsSync(join(cwd, '.deepindex', 'session-abc.md'))).toBe(true);
+      expect(existsSync(join(cwd, '.deepindex', 'session-unknown.md'))).toBe(false);
+      expect(readFileSync(join(cwd, '.deepindex', 'session-abc.md'), 'utf8')).toContain('did work');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('session-end is a no-op with empty or invalid stdin', async () => {
+    const empty = mkdtempSync(join(tmpdir(), 'deepindex-hook-empty-'));
+    const invalid = mkdtempSync(join(tmpdir(), 'deepindex-hook-invalid-'));
+    try {
+      const a = await runHook(['session-end'], empty, '');
+      expect(a.code).toBe(0);
+      expect(existsSync(join(empty, '.deepindex'))).toBe(false);
+
+      const b = await runHook(['session-end'], invalid, '{"session_id":');
+      expect(b.code).toBe(0);
+      expect(existsSync(join(invalid, '.deepindex'))).toBe(false);
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+      rmSync(invalid, { recursive: true, force: true });
+    }
+  });
+
+  it('session-end still honours --session when there is no stdin payload', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-flag-'));
+    try {
+      const r = await runHook(['session-end', '--session', 'flag-id', '--summary', 'from flag'], cwd, '');
+      expect(r.code).toBe(0);
+      expect(existsSync(join(cwd, '.deepindex', 'session-flag-id.md'))).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 });

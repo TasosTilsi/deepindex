@@ -54,6 +54,7 @@ import { sessionStart } from './hooks/session-start.js';
 import { userPromptSubmit } from './hooks/user-prompt-submit.js';
 import { postToolUse } from './hooks/post-tool-use.js';
 import { sessionEnd } from './hooks/session-end.js';
+import { parseHookPayload, readHookStdin } from './hooks/payload.js';
 import { embed, autoEmbedStep } from './semantic/embed.js';
 import {
   fetchModel,
@@ -1055,9 +1056,16 @@ program
         case 'post-tool-use':
           result = postToolUse(opts.tool ?? '', opts.session ?? 'unknown');
           break;
-        case 'session-end':
-          result = sessionEnd(opts.session ?? 'unknown', opts.summary ?? '');
+        case 'session-end': {
+          // Claude Code passes the session context on stdin; the installed
+          // command has no session id of its own. Explicit flags win (the
+          // OpenCode plugin drives the same verb through argv).
+          const payload = parseHookPayload(await readHookStdin());
+          const sessionId = opts.session ?? payload.sessionId;
+          if (!sessionId) return; // no session id -> nothing to write, exit 0
+          result = sessionEnd(sessionId, opts.summary ?? payload.summary ?? '');
           break;
+        }
         default:
           console.error(`deepindex hook: unknown hook: ${name}`);
           process.exit(2);
