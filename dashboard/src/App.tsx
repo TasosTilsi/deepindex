@@ -10,8 +10,9 @@ const Episodes = lazy(() => import('./views/Episodes'));
 const Search = lazy(() => import('./views/Search'));
 const DataFlow = lazy(() => import('./views/DataFlow'));
 const Symbols = lazy(() => import('./views/Symbols'));
+const Architecture = lazy(() => import('./views/Architecture'));
 
-type View = 'dashboard' | 'knowledge' | 'entities' | 'relations' | 'episodes' | 'search' | 'dataflow' | 'symbols';
+type View = 'dashboard' | 'knowledge' | 'entities' | 'relations' | 'episodes' | 'search' | 'dataflow' | 'symbols' | 'architecture';
 
 const NAV_MAIN: { id: View; label: string; icon: string }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'space_dashboard' },
@@ -24,6 +25,7 @@ const NAV_MORE: { id: View; label: string; icon: string }[] = [
   { id: 'search', label: 'Search', icon: 'search' },
   { id: 'dataflow', label: 'Data Flow', icon: 'schema' },
   { id: 'symbols', label: 'Symbols', icon: 'data_object' },
+  { id: 'architecture', label: 'Architecture', icon: 'lan' },
 ];
 
 interface Project { name: string; path: string; lastIndexed: string }
@@ -163,6 +165,7 @@ export default function App() {
             {view === 'search' && <Search qs={qs} initialQuery={searchQuery} onSelectEntity={selectEntity} onOpenInGraph={openInGraph} onOpenSymbols={openSymbols} onSelectSymbol={selectSymbol} />}
             {view === 'dataflow' && <DataFlow qs={qs} />}
             {view === 'symbols' && <Symbols qs={qs} initialPath={symbolsPath} onClearFilter={() => setSymbolsPath('')} />}
+            {view === 'architecture' && <Architecture qs={qs} />}
           </Suspense>
         </div>
       </main>
