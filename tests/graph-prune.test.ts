@@ -258,6 +258,60 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
     expect(hashesAfter).toEqual(hashesBefore);
   });
 
+  it('marks extraction complete and does not re-sweep a zero-reference repo', async () => {
+    const repo = makeRepo({ 'a.ts': 'export function declarationOnly() { return 1; }\n' });
+
+    const buildAndDetectSweep = async (): Promise<boolean> => {
+      const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+      let swept = false;
+      try {
+        await buildGraph(repo.db, repo.dir);
+        swept = spy.mock.calls.some((call) =>
+          String(call[0]).includes('re-extracted references')
+        );
+      } finally {
+        spy.mockRestore();
+      }
+      return swept;
+    };
+
+    // Fresh build: every walked file is parsed, so the normal path already wrote occurrences.
+    expect(await buildAndDetectSweep()).toBe(false);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM symbol_refs')).toBe(0);
+    expect(
+      repo.db
+        .prepare("SELECT value FROM metadata WHERE key = 'references_extracted_at'")
+        .get()
+    ).toBeDefined();
+
+    // Unchanged rebuild: the marker, not the raw row count, suppresses a pointless sweep.
+    expect(await buildAndDetectSweep()).toBe(false);
+  });
+
+  it('sweeps when the extraction marker is missing even if symbol names are unchanged', async () => {
+    const repo = makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller() { return helper(); }',
+      ].join('\n'),
+    });
+    await buildGraph(repo.db, repo.dir);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM symbol_refs')).toBeGreaterThan(0);
+
+    // Simulate an interrupted/older store: file hashes are current, but refs and the marker
+    // never landed. No forced reparse, so only the marker can trigger the sweep.
+    repo.db.prepare('DELETE FROM symbol_refs').run();
+    repo.db.prepare("DELETE FROM metadata WHERE key = 'references_extracted_at'").run();
+    await buildGraph(repo.db, repo.dir);
+
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM symbol_refs')).toBeGreaterThan(0);
+    expect(
+      repo.db
+        .prepare("SELECT value FROM metadata WHERE key = 'references_extracted_at'")
+        .get()
+    ).toBeDefined();
+  });
+
   it('refuses to prune an existing store when the walk finds no files', async () => {
     const repo = makeRepo({ 'a.ts': 'export function keep() { return 1; }\n' });
     await buildGraph(repo.db, repo.dir);

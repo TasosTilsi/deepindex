@@ -40,6 +40,10 @@ export interface BuildOptions {
   force?: boolean;
 }
 
+/** Metadata marker: references have been extracted for the store's current file set. Its
+ *  absence means a store can carry file rows with no occurrences (an upgrade, or an interrupted
+ *  build), which the name-set comparison alone cannot detect. */
+const REFERENCES_EXTRACTED_KEY = 'references_extracted_at';
 
 // Supported extensions = every tree-sitter language (single source:
 // EXT_TO_LANG from languages.ts) + '.sql' (handled by extractSql, not a
@@ -305,26 +309,21 @@ export async function buildGraph(
 
   // Reference-only sweep. The hash cache means unchanged files keep the occurrences they got on
   // the build that last parsed them; plain `reference`/`type` occurrences are name-filtered, so a
-  // name added later (or a name that disappeared) leaves those files incomplete. The same gap
-  // exists on a fresh build: the filter grows in walk order, so a file parsed early misses usages
-  // of a symbol declared later. Re-extracting occurrences for every walked file — without
-  // touching symbols, imports or fingerprints — closes both. `refsMissing` covers an upgraded
-  // store that has file rows but no reference rows.
+  // name added later (or a name that disappeared) leaves those files incomplete. Only files the
+  // parse loop skipped can be stale: when every walked file was parsed this run (a fresh build, or
+  // a forced reparse) the normal path just wrote every file's occurrences, so no sweep is needed.
+  // The persisted marker covers an upgrade/interrupted store that has file rows but no reference
+  // rows; it is set once extraction has completed and stays set for zero-reference repos.
   const namesAfter = new Set<string>(
     (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
   );
   const namesChanged =
     namesBefore.size !== namesAfter.size ||
     [...namesBefore].some((name) => !namesAfter.has(name));
-  const refCount = (
-    db.prepare('SELECT COUNT(*) AS c FROM symbol_refs').get() as { c: number }
-  ).c;
-  const storedFileCount = (
-    db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number }
-  ).c;
-  const refsMissing = refCount === 0 && storedFileCount > 0;
+  const allParsed = needsParse.length === files.length;
+  const referencesExtracted = hasReferencesMarker(db);
 
-  if (namesChanged || refsMissing) {
+  if (!allParsed && (namesChanged || !referencesExtracted)) {
     await sweepReferences(db, files, absRoot, namesAfter);
     console.error(
       `deepindex: ${
@@ -332,6 +331,9 @@ export async function buildGraph(
       } — re-extracted references for ${files.length} file(s)`
     );
   }
+  // Do not mark a transient empty walk: nothing was extracted, so a later populated build must
+  // still be able to sweep.
+  if (files.length > 0) markReferencesExtracted(db);
 
   // Build edges: for each import that resolved, link source file's first symbol
   // to each exported symbol of target file. Cheap approximation of symbol-level
@@ -466,6 +468,31 @@ async function sweepReferences(
 
 function symbolKey(name: string, startLine: number): string {
   return `${name}\u0000${startLine}`;
+}
+
+/** Whether a previous build completed reference extraction for the store. Tolerates a database
+ *  old enough to lack the metadata table: treat it as never extracted. */
+function hasReferencesMarker(db: Database.Database): boolean {
+  try {
+    return Boolean(
+      db.prepare('SELECT value FROM metadata WHERE key = ?').get(REFERENCES_EXTRACTED_KEY)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Record that reference extraction is complete. Best-effort: without a metadata table the next
+ *  build simply decides to sweep again. */
+function markReferencesExtracted(db: Database.Database): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      REFERENCES_EXTRACTED_KEY,
+      String(Date.now())
+    );
+  } catch {
+    // nothing to mark
+  }
 }
 
 function buildFileLevelEdges(db: Database.Database): void {
