@@ -25,9 +25,10 @@ function run(
   return new Promise((resolveRun) => {
     // Use the absolute tsx binary so we can spawn from any cwd (avoids
     // pnpm's ERR_PNPM_RECURSIVE_EXEC_NO_PACKAGE in tmpdirs without a
-    // package.json).
+    // package.json). The CLI path is absolute too, so a temp cwd works.
     const tsxBin = resolve(process.cwd(), 'node_modules/.bin/tsx');
-    const child = spawn(tsxBin, ['src/cli.ts', ...args], {
+    const cliPath = resolve(process.cwd(), 'src/cli.ts');
+    const child = spawn(tsxBin, [cliPath, ...args], {
       cwd: opts.cwd ?? process.cwd(),
       env: { ...process.env, ...(opts.env ?? {}) },
     });
@@ -250,5 +251,77 @@ describe('cli', { timeout: 30_000 }, () => {
     } finally {
       rmSync(watchDir, { recursive: true, force: true });
     }
+  });
+});
+
+// Documented exit codes, exercised through the real CLI. Usage errors,
+// unknown/ambiguous symbols and missing prerequisites exit 2; success exits 0.
+describe('cli documented exit codes', { timeout: 60_000 }, () => {
+  let dir: string;
+  let indexedDb: string;
+
+  beforeAll(async () => {
+    dir = mkdtempSync(join(tmpdir(), 'deepindex-cli-exit-'));
+    indexedDb = join(dir, 'indexed.db');
+    // Build once so index-dependent checks are about the flag, not a missing DB.
+    const indexed = await run(['index', FIXTURE, '--db', indexedDb]);
+    expect(indexed.code).toBe(0);
+  }, 60_000);
+
+  afterAll(() => {
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('index on a missing repository exits 2', async () => {
+    const r = await run(['index', join(dir, 'does-not-exist'), '--db', join(dir, 'x.db')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/repository not found/);
+  });
+
+  it('retrieve with a bad --top-k exits 2', async () => {
+    const r = await run(['retrieve', 'auth', '--db', indexedDb, '--top-k', '0']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/invalid --top-k/);
+  });
+
+  it('search with a bad --limit exits 2', async () => {
+    const r = await run(['search', 'auth', '--db', indexedDb, '--limit', '0']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/invalid --limit/);
+  });
+
+  it('search with a bad --mode exits 2', async () => {
+    const r = await run(['search', 'auth', '--db', indexedDb, '--mode', 'bogus']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/invalid --mode/);
+  });
+
+  it('install with an unknown --harness exits 2', async () => {
+    const target = mkdtempSync(join(tmpdir(), 'deepindex-cli-install-'));
+    try {
+      const r = await run(['install', '--harness', 'bogus', '--no-index'], { cwd: target });
+      expect(r.code).toBe(2);
+      expect(r.stderr).toMatch(/unknown harness/);
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  it('mcp serve with no index exits 2', async () => {
+    const r = await run(['mcp', 'serve', '--db', join(dir, 'missing.db')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/no index/);
+  });
+
+  it('find with an unknown query succeeds with empty output', async () => {
+    const r = await run(['find', 'zzzz-no-such-symbol', '--db', indexedDb]);
+    expect(r.code).toBe(0);
+    expect(r.stdout.trim()).toBe('');
+  });
+
+  it('usages for an unknown symbol exits 2', async () => {
+    const r = await run(['usages', 'zzzz-no-such-symbol', '--db', indexedDb]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/symbol not found/);
   });
 });
