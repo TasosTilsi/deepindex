@@ -743,6 +743,18 @@ describe('callPath', () => {
     expect(paths[0]!.nodes.map((n) => n.name)).toEqual(['a', 'b']);
   });
 
+  it('dedupes an ordered pair carrying two traversable edge kinds', () => {
+    const [a, b] = makeChain(['a', 'b']);
+    // `edges` is unique per (from, to, kind), so both rows exist.
+    addEdge(db, a!, b!, 'calls');
+    addEdge(db, a!, b!, 'extends');
+
+    const paths = callPath(db, a!, b!);
+
+    expect(paths).toHaveLength(1);
+    expect(paths[0]!.nodes.map((n) => n.id)).toEqual([a, b]);
+  });
+
   it('finds a 3-hop path across calls/extends/implements edges', () => {
     const [a, b, c, d] = makeChain(['a', 'b', 'c', 'd']);
     addEdge(db, a!, b!, 'calls');

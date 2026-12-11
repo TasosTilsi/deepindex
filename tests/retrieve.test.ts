@@ -100,15 +100,32 @@ describe('retrieve', () => {
       expect(keys).toBe('callerCount,path,score,summary,symbols,usageCount');
     });
 
-    it('keeps the original path/score/summary/order output unchanged', () => {
-      const r = retrieve(db, 'auth', { topK: 3 });
+    it('keeps multi-hit path order and per-hit symbol order unchanged', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-order-'));
+      const localDb = initDb(join(dir, 'test.db'));
+      localDb.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('a.ts','h',1,1,'ts',1)`);
+      localDb.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('b.ts','h',1,1,'ts',1)`);
+      const a = (localDb.prepare(`SELECT id FROM files WHERE path='a.ts'`).get() as { id: number }).id;
+      const b = (localDb.prepare(`SELECT id FROM files WHERE path='b.ts'`).get() as { id: number }).id;
+      // Insert authHelper before auth so the pre-existing per-file symbol order
+      // (row insertion order) is observable in the result.
+      localDb.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'authHelper', 'function', 5, 6, 1)`).run(a);
+      localDb.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 1, 2, 1)`).run(a);
+      localDb.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'authB', 'function', 1, 2, 1)`).run(b);
 
-      // The fixture has a single seed file at depth 0 with no lexical tfidf match,
-      // so its score is 0.4 * proximity(0) = 0.4 and the summary is empty.
-      expect(r.map((h) => h.path)).toEqual(['a.ts']);
-      expect(r[0]!.score).toBeCloseTo(0.4, 10);
-      expect(r[0]!.summary).toBe('');
-      expect(r[0]!.symbols.map((s) => s.name)).toEqual(['authenticate']);
+      const r = retrieve(localDb, 'auth', { topK: 5 });
+
+      // Two seed files at depth 0: a.ts wins on lexical tfidf, b.ts has proximity only.
+      expect(r.map((h) => h.path)).toEqual(['a.ts', 'b.ts']);
+      expect(r.map((h) => h.symbols.map((s) => s.name))).toEqual([
+        ['authHelper', 'auth'],
+        ['authB'],
+      ]);
+      expect(r[0]!.score).toBeGreaterThan(r[1]!.score);
+      expect(r[1]!.score).toBeCloseTo(0.4, 10);
+      expect(r.map((h) => h.summary)).toEqual(['', '']);
+      localDb.close();
+      rmSync(dir, { recursive: true, force: true });
     });
 
     it('exposes zero usage and caller counts when the store has no references', () => {

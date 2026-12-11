@@ -682,8 +682,11 @@ export function callPath(
   const maxPaths = normalizeMaxPaths(opts.maxPaths);
   if (maxDepth === 0 || maxPaths === 0) return [];
 
+  // DISTINCT: one ordered pair can carry several traversable kinds (for example a
+  // class both extending and constructing the same target), and would otherwise be
+  // visited twice and emit the identical path twice.
   const neighborStmt = db.prepare(
-    `SELECT to_symbol_id AS id
+    `SELECT DISTINCT to_symbol_id AS id
        FROM edges
       WHERE from_symbol_id = ?
         AND kind IN (${CALL_PATH_EDGE_KINDS.map(() => '?').join(', ')})
