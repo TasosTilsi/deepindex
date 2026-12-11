@@ -22,6 +22,7 @@ import {
   apiImpact,
   apiArchitecture,
   apiHotspots,
+  apiHistory,
   handleApi,
 } from '../src/dashboard/api.js';
 import { registerProject } from '../src/registry.js';
@@ -373,5 +374,58 @@ describe('dashboard api', () => {
     expect(hot.status).toBe(200);
     expect((hot.body as { items: unknown[] }).items.length).toBeLessThanOrEqual(20);
     expect((await handleApi(db, '/api/architecture?limit=abc')).status).toBe(200);
+  });
+
+  // --- symbol history endpoint (dashboard review follow-up) ---
+
+  it('apiHistory returns the SymbolHistory contract', () => {
+    const r = apiHistory(db, SAMPLE_FIXTURE, sampleSymbol.id);
+    expect(r).not.toBeNull();
+    expect(r?.symbol.id).toBe(sampleSymbol.id);
+    expect(Array.isArray(r?.commits)).toBe(true);
+    expect(Array.isArray(r?.authors)).toBe(true);
+    expect(r?.related).toHaveProperty('decisions');
+    expect(r?.related).toHaveProperty('bugs');
+    expect(r?.related).toHaveProperty('patterns');
+    expect(Array.isArray(r?.related.requirements)).toBe(true);
+    expect(r?.firstSeen === null || typeof r?.firstSeen === 'string').toBe(true);
+    expect(apiHistory(db, SAMPLE_FIXTURE, 99_999_999)).toBeNull();
+  });
+
+  it('apiHistory clamps the commit limit to 200', () => {
+    const r = apiHistory(db, SAMPLE_FIXTURE, sampleSymbol.id, 9999);
+    expect(r).not.toBeNull();
+    expect(r!.commits.length).toBeLessThanOrEqual(200);
+  });
+
+  it('handleApi /api/history 400s malformed ids, 404s unknown and 200s a valid id', async () => {
+    expect(
+      (await handleApi(db, `/api/history?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE)).status
+    ).toBe(200);
+    expect((await handleApi(db, '/api/history?id=abc', undefined, SAMPLE_FIXTURE)).status).toBe(400);
+    expect((await handleApi(db, '/api/history?id=', undefined, SAMPLE_FIXTURE)).status).toBe(400);
+    expect((await handleApi(db, '/api/history', undefined, SAMPLE_FIXTURE)).status).toBe(400);
+    expect((await handleApi(db, '/api/history?id=99999999', undefined, SAMPLE_FIXTURE)).status).toBe(404);
+  });
+
+  it('handleApi /api/history clamps limits and degrades on a non-git repo root', async () => {
+    const big = await handleApi(db, `/api/history?id=${sampleSymbol.id}&limit=9999`, undefined, SAMPLE_FIXTURE);
+    expect(big.status).toBe(200);
+    expect((big.body as { commits: unknown[] }).commits.length).toBeLessThanOrEqual(200);
+    const neg = await handleApi(db, `/api/history?id=${sampleSymbol.id}&limit=-1`, undefined, SAMPLE_FIXTURE);
+    expect(neg.status).toBe(200);
+    // Non-git root: symbolHistory degrades to indexed file-level history and
+    // never throws, so the endpoint still answers 200.
+    const nonGit = await handleApi(db, `/api/history?id=${sampleSymbol.id}`, undefined, tmpDir);
+    expect(nonGit.status).toBe(200);
+  });
+
+  it('symbol context, impact and history resolve independently for one id', async () => {
+    const [sym, imp, hist] = await Promise.all([
+      handleApi(db, `/api/symbol?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE),
+      handleApi(db, `/api/impact?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE),
+      handleApi(db, `/api/history?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE),
+    ]);
+    expect([sym.status, imp.status, hist.status]).toEqual([200, 200, 200]);
   });
 });

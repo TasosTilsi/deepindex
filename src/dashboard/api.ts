@@ -14,6 +14,7 @@ import {
   impact,
 } from '../graph/analysis.js';
 import { findSymbols, symbolContext } from '../graph/query.js';
+import { symbolHistory } from '../git/history.js';
 import { listProjects, discoverProjects, type ProjectEntry } from '../registry.js';
 import type {
   ArchitectureReport,
@@ -23,6 +24,7 @@ import type {
   Page,
   SymbolContext,
   SymbolDef,
+  SymbolHistory,
 } from '../types.js';
 
 /** List all projects: registered (home registry) + discovered (.deepindex.db
@@ -170,6 +172,18 @@ export function apiSymbol(
 /** Blast-radius report for one symbol id, or null when the id is unknown. */
 export function apiImpact(db: Database.Database, id: number): ImpactReport | null {
   return impact(db, id);
+}
+
+/** Git-history timeline for one symbol id, or null when the id is unknown.
+ *  `symbolHistory` degrades to indexed file-level history on non-git / dirty /
+ *  shallow repos and never throws, so the endpoint stays read-only and safe. */
+export function apiHistory(
+  db: Database.Database,
+  repoRoot: string,
+  id: number,
+  limit = 50
+): SymbolHistory | null {
+  return symbolHistory(db, repoRoot, id, { limit });
 }
 
 /** Architecture rollup: file import edges, module rollups and entry points,
@@ -351,6 +365,14 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     const n = raw === null ? Number.NaN : Number(raw);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : dflt;
   };
+  // Symbol ids are integers; a missing/empty/non-integer id is a malformed
+  // request (400), while a well-formed unknown id is a 404.
+  const idParam = (): number | null => {
+    const raw = q.get('id');
+    if (raw === null || raw.trim() === '') return null;
+    const n = Number(raw);
+    return Number.isInteger(n) ? n : null;
+  };
 
   if (path === '/api/projects') return { status: 200, body: apiProjects(registryPath, rootDir) };
   if (path === '/api/overview') return { status: 200, body: apiOverview(db) };
@@ -403,18 +425,24 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     return { status: 200, body: apiSymbolSearch(db, query, limit) };
   }
   if (path === '/api/symbol') {
-    const raw = q.get('id');
-    const id = raw === null ? Number.NaN : Number(raw);
-    if (!Number.isInteger(id)) return { status: 400, body: { error: 'invalid id' } };
+    const id = idParam();
+    if (id === null) return { status: 400, body: { error: 'invalid id' } };
     const body = apiSymbol(db, id);
     if (!body) return { status: 404, body: { error: 'symbol not found' } };
     return { status: 200, body };
   }
   if (path === '/api/impact') {
-    const raw = q.get('id');
-    const id = raw === null ? Number.NaN : Number(raw);
-    if (!Number.isInteger(id)) return { status: 400, body: { error: 'invalid id' } };
+    const id = idParam();
+    if (id === null) return { status: 400, body: { error: 'invalid id' } };
     const body = apiImpact(db, id);
+    if (!body) return { status: 404, body: { error: 'symbol not found' } };
+    return { status: 200, body };
+  }
+  if (path === '/api/history') {
+    const id = idParam();
+    if (id === null) return { status: 400, body: { error: 'invalid id' } };
+    const limit = Math.min(limitParam(q.get('limit'), 50), 200);
+    const body = apiHistory(db, rootDir ?? process.cwd(), id, limit);
     if (!body) return { status: 404, body: { error: 'symbol not found' } };
     return { status: 200, body };
   }

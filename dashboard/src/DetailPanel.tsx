@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   useApi,
+  fetchHistory,
   fetchImpact,
   fetchSymbolContext,
   type ImpactReport,
   type SymbolContextResponse,
+  type SymbolHistory,
 } from './useApi';
 import { withProject, timeAgo } from './util';
 
@@ -161,6 +163,7 @@ function EntityPanel({ id, qs, onClose, onSelectEntity, onOpenInGraph }: Props &
 function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }) {
   const [context, setContext] = useState<SymbolContextResponse | null>(null);
   const [impactReport, setImpactReport] = useState<ImpactReport | null>(null);
+  const [history, setHistory] = useState<SymbolHistory | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -168,15 +171,18 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
     let cancelled = false;
     setLoading(true);
     setError(null);
-    // Impact is an enhancement: a 404 there must not hide the symbol context.
+    // Impact and history are enhancements: a failure there must not hide the
+    // symbol context, so each degrades to null independently.
     Promise.all([
       fetchSymbolContext(id, qs),
       fetchImpact(id, qs).catch(() => null),
+      fetchHistory(id, qs).catch(() => null),
     ])
-      .then(([ctx, report]) => {
+      .then(([ctx, report, timeline]) => {
         if (cancelled) return;
         setContext(ctx);
         setImpactReport(report);
+        setHistory(timeline);
       })
       .catch((e) => {
         if (!cancelled) setError(e instanceof Error ? e.message : String(e));
@@ -271,6 +277,40 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
           )}
         </section>
       )}
+
+      <section>
+        <h3 className="detail-section-title">History</h3>
+        {history === null ? (
+          <p className="detail-meta">History unavailable.</p>
+        ) : history.commits.length === 0 ? (
+          <p className="detail-meta">No commits recorded.</p>
+        ) : (
+          <div className="timeline">
+            {history.commits.map((c) => (
+              <div key={c.sha} className="tl-row" style={{ cursor: 'default' }}>
+                <span className="tl-dot" />
+                <div className="tl-main">
+                  <div className="tl-title" title={c.message}>{c.message}</div>
+                  <div className="tl-sub">
+                    <span className="mono-label">{c.sha.slice(0, 8)}</span>
+                    <span>{c.date.slice(0, 10)}</span>
+                    <span>{c.author}</span>
+                    <span className="tl-tag">{c.change}</span>
+                    <span className="mono-label">{c.confidence}</span>
+                  </div>
+                  {c.entities.length > 0 && (
+                    <div className="chips" style={{ marginTop: 6 }}>
+                      {c.entities.map((e) => (
+                        <span key={e.id} className="chip">{e.type.replace('_', ' ')}: {e.name}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
 
       <section>
         <h3 className="detail-section-title">Definitions</h3>

@@ -102,6 +102,38 @@ export interface Hotspot {
   churn: number;
 }
 
+export interface EntitySummary {
+  id: string;
+  type: string;
+  name: string;
+}
+
+export interface SymbolCommit {
+  sha: string;
+  message: string;
+  author: string;
+  date: string;
+  change: 'introduced' | 'modified' | 'renamed' | 'reverted' | 'deleted';
+  insertions?: number;
+  deletions?: number;
+  entities: EntitySummary[];
+  confidence: 'exact' | 'file-level';
+}
+
+export interface SymbolHistory {
+  symbol: SymbolDef;
+  commits: SymbolCommit[];
+  authors: { name: string; commits: number }[];
+  firstSeen: string | null;
+  lastChanged: string | null;
+  related: {
+    decisions: EntitySummary[];
+    bugs: EntitySummary[];
+    patterns: EntitySummary[];
+    requirements: string[];
+  };
+}
+
 /** Typed GET against the dashboard API. Throws on non-2xx so callers can
  *  surface the same error state the `useApi` hook renders. */
 async function apiGet<T>(path: string, qs: string): Promise<T> {
@@ -132,6 +164,10 @@ export function fetchArchitecture(limit = 200, qs = ''): Promise<ArchitectureDat
 
 export function fetchHotspots(limit = 20, qs = ''): Promise<Page<Hotspot>> {
   return apiGet(`/api/hotspots?limit=${limit}`, qs);
+}
+
+export function fetchHistory(id: number, qs = ''): Promise<SymbolHistory> {
+  return apiGet(`/api/history?id=${id}`, qs);
 }
 
 /** Fetch a dashboard API endpoint with loading/error state. */

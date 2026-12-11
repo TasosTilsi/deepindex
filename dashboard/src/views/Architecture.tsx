@@ -25,7 +25,8 @@ export default function Architecture({ qs }: Props) {
     let cancelled = false;
     setLoading(true);
     setError(null);
-    Promise.all([fetchArchitecture(200, qs), fetchHotspots(20, qs)])
+    // Hotspots are secondary: a failure must not blank the architecture report.
+    Promise.all([fetchArchitecture(200, qs), fetchHotspots(20, qs).catch(() => null)])
       .then(([arch, hot]) => {
         if (cancelled) return;
         setArchitecture(arch);
@@ -123,7 +124,9 @@ export default function Architecture({ qs }: Props) {
               <h2><span className="dot" /> Top hotspots</h2>
               <span className="mono-label">{hotspots?.items.length ?? 0} ranked</span>
             </div>
-            {!hotspots || hotspots.items.length === 0 ? (
+            {hotspots === null ? (
+              <p className="detail-meta">Hotspots unavailable.</p>
+            ) : hotspots.items.length === 0 ? (
               <p className="detail-meta">No hotspots detected.</p>
             ) : (
               <table>

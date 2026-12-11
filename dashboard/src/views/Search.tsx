@@ -73,6 +73,9 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
     const id = ++requestRef.current; // E-08: superseded responses are discarded
     setLoading(true);
     setError(null);
+    // A new query invalidates symbol rows from the previous one immediately;
+    // a same-query re-run (mode change) keeps them (the effect below reuses them).
+    if (query !== lastExecuted) setSymbolMatches([]);
     try {
       const r = await fetch(withProject(`/api/search?q=${encodeURIComponent(query)}&mode=${mode}&limit=20`, qs));
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
@@ -143,6 +146,9 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
   const filtered = results?.filter((h) => kindFilter === 'all' || rowKind(h) === kindFilter) ?? [];
   const kindLabel = KIND_FILTERS.find((k) => k.kind === kindFilter)?.label ?? 'all';
   const filteredEmpty = results !== null && kindFilter !== 'all' && filtered.length === 0 && results.length > 0;
+  // The additive symbol section is the symbol-kind result surface, so the
+  // generic "No symbols results" state must not contradict visible rows.
+  const hideSymbolsEmpty = kindFilter === 'symbol' && symbolMatches.length > 0;
 
   return (
     <>
@@ -245,8 +251,8 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
       )}
       {loading && <div className="state"><h2>Searching…</h2></div>}
       {error && <div className="state"><h2>Could not load data</h2><p>{error}</p></div>}
-      {results && results.length === 0 && <div className="state"><h2>No results</h2><p>Try a different query.</p></div>}
-      {filteredEmpty && (
+      {results && results.length === 0 && symbolMatches.length === 0 && <div className="state"><h2>No results</h2><p>Try a different query.</p></div>}
+      {filteredEmpty && !hideSymbolsEmpty && (
         <div className="state" style={{ padding: 24 }}>
           <p>No {kindLabel} results for this query.</p>
         </div>
