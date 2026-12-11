@@ -16,6 +16,8 @@ export interface InstallResult {
   path: string;
   ok: boolean;
   message: string;
+  /** Claude Code reads hooks at startup; set when this run added or rewrote them. */
+  restartRequired?: boolean;
 }
 
 // --- Codex ---
@@ -241,7 +243,13 @@ export function installHarness(
     case 'claude-code': {
       const r = installClaudeSettings(projectRoot);
       if (r.refused) return { harness, path: r.path, ok: false, message: r.refused };
-      return { harness, path: r.path, ok: true, message: `installed Claude Code MCP + hooks into ${r.path}` };
+      return {
+        harness,
+        path: r.path,
+        ok: true,
+        message: `installed Claude Code MCP + hooks into ${r.path}`,
+        restartRequired: r.restartRequired,
+      };
     }
     case 'codex':
       return installCodex(projectRoot);

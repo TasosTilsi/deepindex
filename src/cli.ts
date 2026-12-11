@@ -920,6 +920,11 @@ program
       }) => {
         const projectRoot = process.cwd();
         const say = (line: string) => console.log(opts.dryRun ? `[dry-run] ${line}` : line);
+        const reportInstall = (result: { message: string; restartRequired?: boolean }) => {
+          console.log(result.message);
+          // Hooks are read when Claude Code starts; a config written mid-run does nothing until then.
+          if (result.restartRequired) console.log('Restart Claude Code for hooks to take effect.');
+        };
 
         // 1. Guard BEFORE anything writes. installClaudeSettings swallows a parse failure and
         //    would replace the whole file, losing whatever the user had in it.
@@ -949,10 +954,10 @@ program
         if (opts.dryRun) {
           say(`would install the ${opts.harness ?? 'selected'} harness wiring`);
         } else if (opts.harness) {
-          console.log(installHarness(projectRoot, opts.harness as Harness, { backup: false }).message);
+          reportInstall(installHarness(projectRoot, opts.harness as Harness, { backup: false }));
         } else {
           const results = await installInteractive(projectRoot);
-          for (const r of results) console.log(r.message);
+          for (const r of results) reportInstall(r);
           if (results.length === 0) console.log('no harness selected — nothing installed');
         }
 

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
+import { installHarness } from '../src/install.js';
 
 /**
  * `deepindex install` as the single onboarding command.
@@ -192,6 +193,29 @@ describe('install: the whole onboarding', () => {
         expect(existsSync(join(repo, rel)), `${rel} must not be created`).toBe(false);
       }
       expect(r.stdout).toMatch(/dry-run/i);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('reports restartRequired when hooks changed, and only then', () => {
+    const repo = tempRepo();
+    try {
+      const first = installHarness(repo, 'claude-code');
+      expect(first.restartRequired).toBe(true);
+      // The second install adds nothing, so no restart is needed.
+      expect(installHarness(repo, 'claude-code').restartRequired).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('tells the user to restart Claude Code after hook changes', async () => {
+    const repo = tempRepo();
+    try {
+      const r = await run(['install', '--harness', 'claude-code', '--no-index'], repo);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toContain('Restart Claude Code for hooks to take effect.');
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
