@@ -142,3 +142,191 @@ describe('language reference config', () => {
     expect(LANGUAGE_CONFIGS.go.referenceNodes).toContain('field_identifier');
   });
 });
+
+describe('reference extraction', () => {
+  it('distinguishes a call from a plain reference and excludes declarations', async () => {
+    const src = `export function helper() {}\nexport function caller() { helper(); }\nconst x = helper;\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'call', startLine: 2 })
+    );
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'reference', startLine: 3 })
+    );
+    expect(references.filter((r) => r.name === 'helper' && r.startLine === 1)).toHaveLength(0);
+  });
+
+  it('records 1-based lines and columns for each occurrence', async () => {
+    const { references } = await parseFile('a.ts', 'const x = helper;\n', '.ts');
+    const ref = references.find((r) => r.name === 'helper')!;
+    expect(ref.startLine).toBe(1);
+    expect(ref.startCol).toBe(10);
+    expect(ref.endLine).toBe(1);
+    expect(ref.endCol).toBe(16);
+  });
+
+  it('excludes imported names', async () => {
+    const src = `import { helper } from './x.js';\nhelper();\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references.filter((r) => r.name === 'helper' && r.startLine === 1)).toHaveLength(0);
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'call', startLine: 2 })
+    );
+  });
+
+  it('extracts the receiver of a member call', async () => {
+    const { references } = await parseFile('a.ts', 'obj.helper();\n', '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'call', receiver: 'obj' })
+    );
+  });
+
+  it('extracts the receiver of an optional-chain call', async () => {
+    const { references } = await parseFile('a.ts', 'foo?.bar();\n', '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'bar', kind: 'call', receiver: 'foo' })
+    );
+  });
+
+  it('resolves receiverType from a parameter annotation', async () => {
+    const src = `function f(s: Service) { s.run(); }\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({
+        name: 'run',
+        kind: 'call',
+        receiver: 's',
+        receiverType: 'Service',
+      })
+    );
+  });
+
+  it('extracts a Python call', async () => {
+    const src = `def helper():\n    pass\n\ndef caller():\n    helper()\n`;
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'call', startLine: 5 })
+    );
+    expect(references.filter((r) => r.name === 'helper' && r.startLine === 1)).toHaveLength(0);
+  });
+
+  it('extracts a Python receiverType from an annotated parameter', async () => {
+    const src = `def g(s: Service):\n    s.run()\n`;
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'run', receiver: 's', receiverType: 'Service' })
+    );
+  });
+
+  it('classifies a Java construction as new', async () => {
+    const src = `class A { void f() { Service x = new Service(); } }\n`;
+    const { references } = await parseFile('a.java', src, '.java');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Service', kind: 'new', startLine: 1 })
+    );
+  });
+
+  it('extracts a Go method call receiver and receiverType', async () => {
+    const src = `package main\n\ntype T struct{}\n\nfunc (t T) Do() {}\n\nfunc f(t T) {\n\tt.Do()\n}\n`;
+    const { references } = await parseFile('a.go', src, '.go');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Do', kind: 'call', receiver: 't', receiverType: 'T' })
+    );
+  });
+
+  it('keeps calls when a name filter hides non-call references', async () => {
+    const src = `helper();\nconst y = helper;\n`;
+    const { references } = await parseFile('a.ts', src, '.ts', {
+      nameFilter: new Set(['nope']),
+    });
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'call', startLine: 1 })
+    );
+    expect(references.filter((r) => r.name === 'helper' && r.kind === 'reference')).toHaveLength(0);
+  });
+
+  it('stops at maxReferences and flags truncation', async () => {
+    const { references, referencesTruncated } = await parseFile('a.ts', 'a(); b(); c();\n', '.ts', {
+      maxReferences: 2,
+    });
+    expect(references).toHaveLength(2);
+    expect(referencesTruncated).toBe(true);
+  });
+
+  it('does not flag truncation when the cap is exactly met', async () => {
+    const { references, referencesTruncated } = await parseFile('a.ts', 'a(); b();\n', '.ts', {
+      maxReferences: 2,
+    });
+    expect(references).toHaveLength(2);
+    expect(referencesTruncated).toBe(false);
+  });
+
+  it('rethrows a missing grammar when strict', async () => {
+    const cfg = LANGUAGE_CONFIGS.zig;
+    const original = cfg.wasmFile;
+    cfg.wasmFile = 'definitely-missing.wasm';
+    try {
+      await expect(
+        parseFile('a.zig', 'fn f() void {}\n', '.zig', { strict: true })
+      ).rejects.toThrow(/Grammar not available/);
+    } finally {
+      cfg.wasmFile = original;
+    }
+  });
+
+  it('treats a TS shorthand property value as a usage', async () => {
+    const src = `export function helper() {}\nconst o = { helper };\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'reference', startLine: 2 })
+    );
+  });
+
+  it('extracts the final identifier of a Rust scoped call', async () => {
+    const src = `fn f() {\n    foo::bar();\n}\n`;
+    const { references } = await parseFile('a.rs', src, '.rs');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'bar', kind: 'call', startLine: 2 })
+    );
+  });
+
+  it('classifies a JSX element name as jsx', async () => {
+    const { references } = await parseFile('a.jsx', 'const x = <Service />;\n', '.jsx');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Service', kind: 'jsx', startLine: 1 })
+    );
+  });
+
+  it('keeps JSX attribute expressions and skips the attribute name', async () => {
+    const { references } = await parseFile(
+      'a.jsx',
+      'const x = <Service prop={helper} />;\n',
+      '.jsx'
+    );
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'reference' })
+    );
+    expect(references.some((r) => r.name === 'prop')).toBe(false);
+  });
+
+  it('does not emit object-literal keys or method names as references', async () => {
+    const { references } = await parseFile('a.ts', 'const o = { helper: 1, run() {} };\n', '.ts');
+    expect(references.some((r) => r.name === 'helper')).toBe(false);
+    expect(references.some((r) => r.name === 'run')).toBe(false);
+  });
+
+  it('classifies TS extends and implements clauses', async () => {
+    const src = `class A extends Base implements I {}\n`;
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(expect.objectContaining({ name: 'Base', kind: 'extends' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'I', kind: 'implements' }));
+  });
+
+  it('documents PHP per-segment name references', async () => {
+    const src = `<?php\nA\\B\\foo();\n`;
+    const { references } = await parseFile('a.php', src, '.php');
+    const names = references.filter((r) => r.kind === 'call').map((r) => r.name);
+    expect(names).toEqual(expect.arrayContaining(['A', 'B', 'foo']));
+    expect(names).not.toContain('A\\B\\foo');
+  });
+});

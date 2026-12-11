@@ -2,7 +2,14 @@ import { Parser, Language, type Node as SyntaxNode } from 'web-tree-sitter';
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LANGUAGE_CONFIGS, langForExt, type LanguageConfig, type NormalizedKind } from '../parser/languages.js';
+import {
+  LANGUAGE_CONFIGS,
+  langForExt,
+  COMMON_CALL_NODES,
+  type LanguageConfig,
+  type NormalizedKind,
+} from '../parser/languages.js';
+import type { ReferenceKind } from '../types.js';
 
 export interface ParsedSymbol {
   name: string;
@@ -29,9 +36,46 @@ export interface ParsedImport {
   isStatic?: boolean;
 }
 
+/** One identifier occurrence found in a parsed file (Task 1.2). */
+export interface ParsedReference {
+  name: string;
+  kind: ReferenceKind;
+  /** 1-based line of the identifier, matching `ParsedSymbol.nameLine`. */
+  startLine: number;
+  /** 0-based column of the identifier's first character. */
+  startCol: number;
+  /** 1-based line one past the identifier. */
+  endLine: number;
+  /** 0-based column one past the identifier. */
+  endCol: number;
+  /** For member/field calls: the text before the final separator (`obj` in `obj.run()`). */
+  receiver?: string;
+  /** Best-effort type of `receiver` from an enclosing parameter/local annotation. */
+  receiverType?: string;
+}
+
+export interface ParseOptions {
+  /** Hard cap on emitted occurrences; truncation is reported. Defaults to 20_000. */
+  maxReferences?: number;
+  /**
+   * Names to keep for plain `reference`/`type` occurrences. Calls, constructions, JSX,
+   * extends and implements are always kept so an incremental build retains unchanged
+   * callers.
+   */
+  nameFilter?: ReadonlySet<string>;
+  /** Rethrow missing grammars and parse errors instead of returning an empty result. */
+  strict?: boolean;
+}
+
 export interface ParseResult {
   symbols: ParsedSymbol[];
   imports: ParsedImport[];
+  references: ParsedReference[];
+  referencesTruncated: boolean;
+}
+
+function emptyParseResult(): ParseResult {
+  return { symbols: [], imports: [], references: [], referencesTruncated: false };
 }
 
 let _initPromise: Promise<void> | null = null;
@@ -84,18 +128,25 @@ async function getParser(lang: Language): Promise<Parser> {
 export async function parseFile(
   filePath: string,
   content: string,
-  extHint?: string
+  extHint?: string,
+  opts: ParseOptions = {}
 ): Promise<ParseResult> {
   const ext = extHint ?? filePath.slice(filePath.lastIndexOf('.'));
 
   const langKey = langForExt(ext);
-  if (!langKey) return { symbols: [], imports: [] };
+  if (!langKey) return emptyParseResult();
 
   try {
     const lang = await getLanguage(langKey);
     const parser = await getParser(lang);
     const tree = parser.parse(content);
-    if (!tree) return { symbols: [], imports: [] };
+    if (!tree) {
+      if (opts.strict) throw new Error(`No parse tree for ${filePath} (${langKey})`);
+      return emptyParseResult();
+    }
+    if (opts.strict && tree.rootNode.hasError) {
+      throw new Error(`Parse error for ${filePath} (${langKey})`);
+    }
 
     const symbols: ParsedSymbol[] = [];
     const imports: ParsedImport[] = [];
@@ -103,13 +154,22 @@ export async function parseFile(
     collectSymbols(tree.rootNode, symbols, langKey);
     collectImports(tree.rootNode, imports, langKey);
 
-    return { symbols, imports };
+    const config = LANGUAGE_CONFIGS[langKey];
+    const references: ParsedReference[] = [];
+    let referencesTruncated = false;
+    if (config) {
+      referencesTruncated = collectReferences(tree.rootNode, references, symbols, config, opts);
+    }
+
+    return { symbols, imports, references, referencesTruncated };
   } catch (e) {
     // Missing grammar (e.g. a language whose .wasm isn't vendored) is not an
-    // error — skip the file silently. Real parse errors are logged.
-    if (e instanceof GrammarUnavailableError) return { symbols: [], imports: [] };
+    // error — skip the file silently. Real parse errors are logged. `strict`
+    // callers (tests, one-shot analysis) get the failure instead.
+    if (opts.strict) throw e;
+    if (e instanceof GrammarUnavailableError) return emptyParseResult();
     console.error(`Parsing error for ${filePath} (${langKey}):`, e);
-    return { symbols: [], imports: [] };
+    return emptyParseResult();
   }
 }
 
@@ -644,4 +704,382 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     const c = node.child(i);
     if (c) collectImports(c, out, langKey);
   }
+}
+
+// ---------------------------------------------------------------------------
+// Reference occurrence extraction (Task 1.2).
+
+/** Kinds that incremental builds must retain even when their name is filtered out. */
+const NON_FILTERABLE_KINDS: ReadonlySet<ReferenceKind> = new Set<ReferenceKind>([
+  'call',
+  'new',
+  'jsx',
+  'extends',
+  'implements',
+]);
+
+/** Node types that build a value rather than call one. */
+const CONSTRUCTION_NODES: ReadonlySet<string> = new Set([
+  'new_expression',
+  'object_creation_expression',
+  'explicit_constructor_invocation',
+]);
+
+/** Tag ancestors whose `name` field is the JSX element name. */
+const JSX_ELEMENT_NODES: ReadonlySet<string> = new Set([
+  'jsx_self_closing_element',
+  'jsx_opening_element',
+  'jsx_closing_element',
+]);
+
+const EXTENDS_NODES: ReadonlySet<string> = new Set(['extends_clause', 'superclass', 'extends_type_clause']);
+
+const IMPLEMENTS_NODES: ReadonlySet<string> = new Set(['implements_clause', 'super_interfaces']);
+
+/** Ancestors that put a name in a type position. */
+const TYPE_NODES: ReadonlySet<string> = new Set([
+  'type_annotation',
+  'type',
+  'type_arguments',
+  'generic_type',
+  'type_parameter',
+  'type_list',
+  'type_alias_declaration',
+]);
+
+/**
+ * Import/re-export node types recognised by `collectImports` across the vendored grammars.
+ * Occurrences under these subtrees are never references. `export_statement` is handled
+ * separately: only the re-export form (one carrying a `source` field) is skipped.
+ */
+const KNOWN_IMPORT_NODE_TYPES: ReadonlySet<string> = new Set([
+  'import_statement',
+  'import_from_statement',
+  'import_declaration',
+  'import_header',
+  'use_declaration',
+  'preproc_include',
+  'using_directive',
+  'import_or_export',
+  'require_expression',
+  'require_once_expression',
+  'include_expression',
+  'include_once_expression',
+]);
+
+const CALLEE_FIELDS = ['function', 'name', 'method', 'field', 'callee'] as const;
+const CONSTRUCTED_FIELDS = ['constructor', 'type', 'name', 'class'] as const;
+
+const BINDING_NODE_TYPES: ReadonlySet<string> = new Set([
+  'required_parameter',
+  'optional_parameter',
+  'typed_parameter',
+  'typed_default_parameter',
+  'default_parameter',
+  'formal_parameter',
+  'parameter_declaration',
+  'parameter',
+]);
+
+interface ClassifiedReference {
+  kind: ReferenceKind;
+  receiver?: string;
+}
+
+function sameNode(a: SyntaxNode | null | undefined, b: SyntaxNode | null | undefined): boolean {
+  return !!a && !!b && a.startIndex === b.startIndex && a.endIndex === b.endIndex && a.type === b.type;
+}
+
+function isAncestorOrSelf(ancestor: SyntaxNode, node: SyntaxNode): boolean {
+  for (let cur: SyntaxNode | null = node; cur; cur = cur.parent) {
+    if (sameNode(cur, ancestor)) return true;
+  }
+  return false;
+}
+
+function fieldChild(node: SyntaxNode, fields: readonly string[]): SyntaxNode | null {
+  for (const field of fields) {
+    const child = node.childForFieldName(field);
+    if (child) return child;
+  }
+  return null;
+}
+
+/** Whether `node` sits inside the callee/constructed-type portion of a call-like node. */
+function isInCallee(node: SyntaxNode, call: SyntaxNode, fields: readonly string[]): boolean {
+  const callee = fieldChild(call, fields);
+  if (callee) return isAncestorOrSelf(callee, node);
+  // Grammar without a useful field: everything except the argument list is the callee.
+  for (const child of call.namedChildren) {
+    if (
+      child.type === 'arguments' ||
+      child.type === 'argument_list' ||
+      child.type === 'type_arguments'
+    ) {
+      continue;
+    }
+    if (isAncestorOrSelf(child, node)) return true;
+  }
+  return false;
+}
+
+/** Text before the final separator of a member/path callee (`obj` in `obj?.run()`). */
+function extractReceiver(node: SyntaxNode, call: SyntaxNode): string | undefined {
+  const callee = fieldChild(call, CALLEE_FIELDS);
+  if (callee && !sameNode(callee, node) && callee.text.endsWith(node.text)) {
+    const prefix = callee.text.slice(0, callee.text.length - node.text.length);
+    const receiver = prefix.replace(/(?:\\|::|\?\.|->|\.)+\s*$/, '').trim();
+    if (receiver) return receiver;
+  }
+  // Java's `method_invocation` keeps the receiver in an `object` field instead of inside
+  // the callee text (`name` is the bare method name). Go selectors have no `object` field
+  // (the callee text covers them), so this is a fallback only.
+  const object =
+    call.childForFieldName('object') ??
+    call.childForFieldName('receiver') ??
+    call.childForFieldName('operand');
+  if (object && !sameNode(object, node) && (!callee || sameNode(callee, node))) {
+    return object.text;
+  }
+  return undefined;
+}
+
+function classifyReference(node: SyntaxNode, callTypes: ReadonlySet<string>): ClassifiedReference {
+  const ancestors: SyntaxNode[] = [];
+  for (let cur = node.parent; cur; cur = cur.parent) ancestors.push(cur);
+
+  // A JSX element name: `<Service />`. Only the tag's `name` field is the element name —
+  // expressions inside attributes and children are ordinary references.
+  for (const ancestor of ancestors) {
+    if (!JSX_ELEMENT_NODES.has(ancestor.type)) continue;
+    const name = ancestor.childForFieldName('name');
+    if (name && isAncestorOrSelf(name, node)) return { kind: 'jsx' };
+  }
+
+  // Nearest call/construction first. Arguments are not callees, so a name passed to
+  // `helper(other)` keeps climbing (and ends up a plain reference).
+  for (const ancestor of ancestors) {
+    if (CONSTRUCTION_NODES.has(ancestor.type) && isInCallee(node, ancestor, CONSTRUCTED_FIELDS)) {
+      return { kind: 'new' };
+    }
+    if (callTypes.has(ancestor.type) && isInCallee(node, ancestor, CALLEE_FIELDS)) {
+      return { kind: 'call', receiver: extractReceiver(node, ancestor) };
+    }
+  }
+
+  for (const ancestor of ancestors) {
+    if (EXTENDS_NODES.has(ancestor.type)) return { kind: 'extends' };
+    if (IMPLEMENTS_NODES.has(ancestor.type)) return { kind: 'implements' };
+    // Python class bases: `class A(Service):` stores them under `superclasses`.
+    if (ancestor.type === 'argument_list' && ancestor.parent?.type === 'class_definition') {
+      const superclasses = ancestor.parent.childForFieldName('superclasses');
+      if (superclasses && sameNode(superclasses, ancestor)) return { kind: 'extends' };
+    }
+  }
+
+  if (node.type.endsWith('type_identifier')) return { kind: 'type' };
+  if (ancestors.some((a) => TYPE_NODES.has(a.type))) return { kind: 'type' };
+
+  return { kind: 'reference' };
+}
+
+/** The last identifier of a type expression (`pkg.Service` -> `Service`). */
+function normalizeTypeName(text: string): string | undefined {
+  const identifiers = text.match(/[A-Za-z_$][\w$]*/g);
+  return identifiers && identifiers.length > 0 ? identifiers[identifiers.length - 1] : undefined;
+}
+
+function bindingType(binding: SyntaxNode, receiver: string): string | undefined {
+  const nameNode =
+    binding.childForFieldName('name') ??
+    binding.namedChildren.find(
+      (c) => (c.type === 'identifier' || c.type === 'simple_identifier') && c.text === receiver
+    );
+  if (!nameNode || nameNode.text !== receiver) return undefined;
+  const typeNode =
+    binding.childForFieldName('type') ??
+    binding.descendantsOfType('type_annotation')[0] ??
+    binding.descendantsOfType('type')[0];
+  return typeNode ? normalizeTypeName(typeNode.text) : undefined;
+}
+
+function typeFromParameters(params: SyntaxNode, receiver: string): string | undefined {
+  for (const binding of params.namedChildren) {
+    if (!BINDING_NODE_TYPES.has(binding.type)) continue;
+    const type = bindingType(binding, receiver);
+    if (type) return type;
+  }
+  return undefined;
+}
+
+/** Local declarations before `beforeIndex` in a statement block. */
+function typeFromLocals(body: SyntaxNode, beforeIndex: number, receiver: string): string | undefined {
+  for (const statement of body.namedChildren) {
+    if (statement.startIndex >= beforeIndex) break;
+    const declarationType = statement.childForFieldName('type');
+    const declarators: SyntaxNode[] = [];
+    if (statement.type === 'lexical_declaration' || statement.type === 'variable_declaration') {
+      declarators.push(...statement.descendantsOfType('variable_declarator'));
+    } else if (statement.type === 'local_variable_declaration') {
+      declarators.push(...statement.descendantsOfType('variable_declarator'));
+    }
+    for (const declarator of declarators) {
+      const nameNode = declarator.childForFieldName('name');
+      if (nameNode?.text !== receiver) continue;
+      const typeNode =
+        declarator.childForFieldName('type') ??
+        declarator.descendantsOfType('type_annotation')[0] ??
+        declarationType;
+      const normalized = typeNode ? normalizeTypeName(typeNode.text) : undefined;
+      if (normalized) return normalized;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Best-effort receiver type: the nearest enclosing declaration's parameter or preceding
+ * local annotation for `receiver`. TS/JS, Python, Java and Go shapes are handled; anything
+ * else returns undefined rather than guessing.
+ */
+function findReceiverType(node: SyntaxNode, receiver: string): string | undefined {
+  let child: SyntaxNode = node;
+  for (let cur = node.parent; cur; child = cur, cur = cur.parent) {
+    const params =
+      cur.childForFieldName('parameters') ??
+      cur.childForFieldName('formal_parameters') ??
+      cur.namedChildren.find(
+        (c) => c.type === 'formal_parameters' || c.type === 'parameters' || c.type === 'parameter_list'
+      );
+    if (params) {
+      const type = typeFromParameters(params, receiver);
+      if (type) return type;
+    }
+    // Go methods declare their receiver before the body rather than as a parameter.
+    const methodReceiver = cur.childForFieldName('receiver');
+    if (methodReceiver) {
+      const type = typeFromParameters(methodReceiver, receiver);
+      if (type) return type;
+    }
+    const body =
+      cur.childForFieldName('body') ??
+      cur.namedChildren.find(
+        (c) => c.type === 'statement_block' || c.type === 'block' || c.type === 'function_body'
+      );
+    if (body && isAncestorOrSelf(body, child)) {
+      const type = typeFromLocals(body, child.startIndex, receiver);
+      if (type) return type;
+    }
+  }
+  return undefined;
+}
+
+/** Parameter binding names (and local declarators) are declarations, not usages. */
+function isBindingName(node: SyntaxNode): boolean {
+  const parent = node.parent;
+  if (!parent) return false;
+  if (parent.type === 'variable_declarator') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'formal_parameter' || parent.type === 'parameter_declaration') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'typed_parameter') {
+    // Python wraps the annotated type in a `type` node, so a direct identifier child is
+    // the parameter name.
+    return node.type === 'identifier' && parent.namedChildren.some((c) => sameNode(c, node));
+  }
+  if (parent.type === 'required_parameter' || parent.type === 'optional_parameter') {
+    return node.type === 'identifier' && parent.namedChildren.some((c) => sameNode(c, node));
+  }
+  // Object-literal keys and class/interface member names are declarations, not usages.
+  // Object-literal methods are deliberately not symbols (no phantom method), so the
+  // position-based symbol check cannot catch their names.
+  if (parent.type === 'pair') return sameNode(parent.childForFieldName('key'), node);
+  if (parent.type === 'property_signature') return sameNode(parent.childForFieldName('name'), node);
+  if (parent.type === 'jsx_attribute') return node.type === 'property_identifier';
+  if (
+    parent.type === 'public_field_definition' ||
+    parent.type === 'field_definition' ||
+    parent.type === 'method_definition'
+  ) {
+    return node.type === 'property_identifier';
+  }
+  return false;
+}
+
+/**
+ * Walk the tree once, emitting identifier occurrences. Returns whether the occurrence cap
+ * was hit (`referencesTruncated`).
+ */
+function collectReferences(
+  root: SyntaxNode,
+  out: ParsedReference[],
+  symbols: ParsedSymbol[],
+  config: LanguageConfig,
+  opts: ParseOptions
+): boolean {
+  const referenceTypes = new Set(config.referenceNodes ?? ['identifier']);
+  const callTypes = new Set<string>(config.callNodes ?? COMMON_CALL_NODES);
+  const importTypes = new Set<string>([
+    ...(config.importNodes ?? []),
+    ...KNOWN_IMPORT_NODE_TYPES,
+  ]);
+  // Declaration names are skipped by exact source position, matching the span recorded on
+  // the symbol by Task 1.1.
+  const declarationNames = new Set(symbols.map((s) => `${s.nameLine}:${s.nameStartCol}`));
+  const max = opts.maxReferences ?? 20_000;
+  const seen = new Set<string>();
+  let truncated = false;
+
+  const visit = (node: SyntaxNode): boolean => {
+    // Skip the whole import/re-export subtree.
+    if (importTypes.has(node.type)) return true;
+    if (node.type === 'export_statement' && node.childForFieldName('source')) return true;
+
+    if (referenceTypes.has(node.type)) {
+      const position = `${node.startPosition.row + 1}:${node.startPosition.column}`;
+      if (!declarationNames.has(position) && !isBindingName(node)) {
+        const classified = classifyReference(node, callTypes);
+        const keepRegardless = NON_FILTERABLE_KINDS.has(classified.kind);
+        const filtered =
+          opts.nameFilter !== undefined &&
+          !keepRegardless &&
+          !opts.nameFilter.has(node.text);
+        if (!filtered) {
+          const dedupeKey = `${position}:${node.text}`;
+          if (!seen.has(dedupeKey)) {
+            if (out.length >= max) {
+              truncated = true;
+              return false;
+            }
+            const reference: ParsedReference = {
+              name: node.text,
+              kind: classified.kind,
+              startLine: node.startPosition.row + 1,
+              startCol: node.startPosition.column,
+              endLine: node.endPosition.row + 1,
+              endCol: node.endPosition.column,
+            };
+            if (classified.receiver) {
+              reference.receiver = classified.receiver;
+              const receiverType = findReceiverType(node, classified.receiver);
+              if (receiverType) reference.receiverType = receiverType;
+            }
+            seen.add(dedupeKey);
+            out.push(reference);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < node.childCount; i++) {
+      const child = node.child(i);
+      if (child && !visit(child)) return false;
+    }
+    return true;
+  };
+
+  visit(root);
+  return truncated;
 }

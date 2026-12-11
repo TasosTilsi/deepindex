@@ -1,5 +1,23 @@
 export type NormalizedKind = 'class' | 'method' | 'interface' | 'type' | 'enum' | 'const' | 'unknown';
 
+/**
+ * Node types that denote a call or construction across the vendored grammars. Used when a
+ * language config has no `callNodes` (Task 1.2); the callee subtree test is the same.
+ */
+export const COMMON_CALL_NODES: readonly string[] = [
+  'call_expression',
+  'call',
+  'function_call',
+  'function_call_expression',
+  'method_invocation',
+  'invocation_expression',
+  'object_creation_expression',
+  'new_expression',
+  'explicit_constructor_invocation',
+  'member_call_expression',
+  'scoped_call_expression',
+];
+
 export interface LanguageConfig {
   wasmFile: string;
   extensions: string[];
@@ -22,8 +40,8 @@ export interface LanguageConfig {
   /** Languages where a name prefix hides a symbol (Dart's `_` is library-private). */
   hiddenByPrefix?: string;
   /**
-   * Node types whose callee subtree denotes a call or construction (Task 1.2). Languages without
-   * `callNodes` infer no calls.
+   * Node types whose callee subtree denotes a call or construction (Task 1.2). When absent,
+   * reference extraction falls back to `COMMON_CALL_NODES`.
    */
   callNodes?: string[];
   /**
@@ -54,7 +72,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     },
     nameFields: ['name'],
     callNodes: ['call_expression', 'new_expression'],
-    referenceNodes: ['identifier', 'type_identifier', 'property_identifier'],
+    referenceNodes: ['identifier', 'type_identifier', 'property_identifier', 'shorthand_property_identifier'],
     importNodes: ['import_statement'],
   },
   javascript: {
@@ -68,7 +86,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     },
     nameFields: ['name'],
     callNodes: ['call_expression', 'new_expression'],
-    referenceNodes: ['identifier', 'property_identifier'],
+    referenceNodes: ['identifier', 'property_identifier', 'shorthand_property_identifier'],
     importNodes: ['import_statement'],
   },
   python: {
@@ -151,7 +169,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     },
     nameFields: ['name'],
     callNodes: ['call_expression', 'macro_invocation'],
-    referenceNodes: ['identifier', 'type_identifier', 'field_identifier', 'scoped_identifier'],
+    // `scoped_identifier` is a composite wrapper: its inner identifiers already cover
+    // `foo::bar`, so listing it here would emit the full path as a duplicate reference.
+    referenceNodes: ['identifier', 'type_identifier', 'field_identifier'],
     importNodes: ['use_declaration'],
   },
   c: {
