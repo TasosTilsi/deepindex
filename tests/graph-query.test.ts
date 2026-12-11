@@ -14,6 +14,7 @@ import {
   symbolContext,
   callers,
   callees,
+  callPath,
 } from '../src/graph/query.js';
 
 describe('findSymbols (task 2.1)', () => {
@@ -708,5 +709,109 @@ describe('callers and callees', () => {
 
     expect(callers(db, 'Dup')).toEqual({ total: 0, items: [], omitted: 0 });
     expect(callees(db, 'Dup')).toEqual({ total: 0, items: [], omitted: 0 });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Task 2.3: call-path tracing.
+// ---------------------------------------------------------------------------
+
+describe('callPath', () => {
+  let db: Database.Database;
+
+  beforeEach(() => {
+    db = makeRefDb();
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  function makeChain(names: string[]): number[] {
+    const file = addFile(db, 'src/chain.ts');
+    return names.map((name) => addSymbol(db, file, name));
+  }
+
+  it('returns one 2-node path for a direct edge', () => {
+    const [a, b] = makeChain(['a', 'b']);
+    addEdge(db, a!, b!, 'calls');
+
+    const paths = callPath(db, a!, b!);
+
+    expect(paths).toHaveLength(1);
+    expect(paths[0]!.nodes.map((n) => n.id)).toEqual([a, b]);
+    expect(paths[0]!.nodes.map((n) => n.name)).toEqual(['a', 'b']);
+  });
+
+  it('finds a 3-hop path across calls/extends/implements edges', () => {
+    const [a, b, c, d] = makeChain(['a', 'b', 'c', 'd']);
+    addEdge(db, a!, b!, 'calls');
+    addEdge(db, b!, c!, 'extends');
+    addEdge(db, c!, d!, 'implements');
+
+    const paths = callPath(db, a!, d!);
+
+    expect(paths).toHaveLength(1);
+    expect(paths[0]!.nodes.map((n) => n.id)).toEqual([a, b, c, d]);
+  });
+
+  it('returns [] when no path exists', () => {
+    const [a, b] = makeChain(['a', 'b']);
+    addEdge(db, b!, a!, 'calls');
+
+    expect(callPath(db, a!, b!)).toEqual([]);
+  });
+
+  it('does not loop forever on a cycle', () => {
+    const [a, b, c] = makeChain(['a', 'b', 'c']);
+    addEdge(db, a!, b!, 'calls');
+    addEdge(db, b!, a!, 'calls');
+    addEdge(db, b!, c!, 'calls');
+
+    const paths = callPath(db, a!, c!);
+
+    expect(paths).toHaveLength(1);
+    expect(paths[0]!.nodes.map((n) => n.id)).toEqual([a, b, c]);
+  });
+
+  it('honours maxDepth and excludes a 3-hop path at maxDepth 2', () => {
+    const [a, b, c, d] = makeChain(['a', 'b', 'c', 'd']);
+    addEdge(db, a!, b!, 'calls');
+    addEdge(db, b!, c!, 'calls');
+    addEdge(db, c!, d!, 'calls');
+
+    expect(callPath(db, a!, d!, { maxDepth: 2 })).toEqual([]);
+    expect(callPath(db, a!, d!, { maxDepth: 3 })).toHaveLength(1);
+  });
+
+  it('honours maxPaths and yields a deterministic first path', () => {
+    const [a, b, c, d] = makeChain(['a', 'b', 'c', 'd']);
+    // Diamond: a->b->d and a->c->d. b has the lower id and is explored first.
+    addEdge(db, a!, b!, 'calls');
+    addEdge(db, a!, c!, 'calls');
+    addEdge(db, b!, d!, 'calls');
+    addEdge(db, c!, d!, 'calls');
+
+    const all = callPath(db, a!, d!);
+    expect(all).toHaveLength(2);
+    expect(all.map((p) => p.nodes.map((n) => n.id))).toEqual([
+      [a, b, d],
+      [a, c, d],
+    ]);
+
+    const capped = callPath(db, a!, d!, { maxPaths: 1 });
+    expect(capped).toHaveLength(1);
+    expect(capped[0]!.nodes.map((n) => n.id)).toEqual([a, b, d]);
+  });
+
+  it('returns [] for not-found and ambiguous endpoints', () => {
+    const [a, b] = makeChain(['a', 'b']);
+    addEdge(db, a!, b!, 'calls');
+    const z = addFile(db, 'src/z.ts');
+    addSymbol(db, z, 'a');
+
+    expect(callPath(db, 'missing', b!)).toEqual([]);
+    expect(callPath(db, a!, 'missing')).toEqual([]);
+    expect(callPath(db, 'a', b!)).toEqual([]);
   });
 });

@@ -626,3 +626,109 @@ export function callees(
     offset: normalizeOffset(opts.offset),
   });
 }
+
+/** Edge kinds the call-path tracer follows (reference-graph edges, not imports). */
+const CALL_PATH_EDGE_KINDS: readonly string[] = ['calls', 'extends', 'implements'];
+
+const DEFAULT_MAX_DEPTH = 5;
+const MAX_MAX_DEPTH = 10;
+const DEFAULT_MAX_PATHS = 10;
+const MAX_MAX_PATHS = 50;
+
+function normalizeMaxDepth(depth: number | undefined): number {
+  if (depth === undefined || !Number.isFinite(depth) || depth < 0) {
+    return DEFAULT_MAX_DEPTH;
+  }
+  return Math.min(Math.floor(depth), MAX_MAX_DEPTH);
+}
+
+function normalizeMaxPaths(paths: number | undefined): number {
+  if (paths === undefined || !Number.isFinite(paths) || paths < 0) {
+    return DEFAULT_MAX_PATHS;
+  }
+  return Math.min(Math.floor(paths), MAX_MAX_PATHS);
+}
+
+export interface CallPathOptions {
+  /** Maximum number of edges in a path. Defaults to 5, clamped to 10. */
+  maxDepth?: number;
+  /** Maximum number of paths returned. Defaults to 10, clamped to 50. */
+  maxPaths?: number;
+}
+
+/**
+ * Every simple call path from `from` to `to`, as node lists.
+ *
+ * Traverses `edges` of kind `calls`/`extends`/`implements`, never revisiting a node within
+ * one path (so cycles terminate), and visits neighbours in ascending symbol-id order. Both
+ * endpoints resolve through `resolveSymbolTarget`; ambiguous or unknown endpoints return no
+ * paths. Depth is counted in edges, so a direct edge is a 2-node path at depth 1.
+ */
+export function callPath(
+  db: Database.Database,
+  from: string | number,
+  to: string | number,
+  opts: CallPathOptions = {}
+): { nodes: SymbolDef[] }[] {
+  const fromResolution = resolveSymbolTarget(db, from);
+  const toResolution = resolveSymbolTarget(db, to);
+  if (fromResolution.kind !== 'symbol' || toResolution.kind !== 'symbol') return [];
+
+  const start = fromResolution.symbol;
+  const goal = toResolution.symbol;
+  if (start.id === goal.id) return [];
+
+  const maxDepth = normalizeMaxDepth(opts.maxDepth);
+  const maxPaths = normalizeMaxPaths(opts.maxPaths);
+  if (maxDepth === 0 || maxPaths === 0) return [];
+
+  const neighborStmt = db.prepare(
+    `SELECT to_symbol_id AS id
+       FROM edges
+      WHERE from_symbol_id = ?
+        AND kind IN (${CALL_PATH_EDGE_KINDS.map(() => '?').join(', ')})
+      ORDER BY to_symbol_id ASC`
+  );
+
+  const symbols = new Map<number, SymbolDef>([
+    [start.id, start],
+    [goal.id, goal],
+  ]);
+  function requireSymbol(id: number): SymbolDef | null {
+    const cached = symbols.get(id);
+    if (cached) return cached;
+    const symbol = getSymbolById(db, id);
+    if (symbol) symbols.set(id, symbol);
+    return symbol;
+  }
+
+  const paths: { nodes: SymbolDef[] }[] = [];
+  const path: SymbolDef[] = [start];
+  const visited = new Set<number>([start.id]);
+
+  function visit(current: SymbolDef, depth: number): void {
+    if (paths.length >= maxPaths || depth >= maxDepth) return;
+    const neighbors = neighborStmt.all(
+      current.id,
+      ...CALL_PATH_EDGE_KINDS
+    ) as { id: number }[];
+    for (const neighbor of neighbors) {
+      if (paths.length >= maxPaths) return;
+      if (visited.has(neighbor.id)) continue;
+      const next = requireSymbol(neighbor.id);
+      if (next === null) continue;
+      visited.add(neighbor.id);
+      path.push(next);
+      if (neighbor.id === goal.id) {
+        paths.push({ nodes: [...path] });
+      } else {
+        visit(next, depth + 1);
+      }
+      path.pop();
+      visited.delete(neighbor.id);
+    }
+  }
+
+  visit(start, 0);
+  return paths;
+}
