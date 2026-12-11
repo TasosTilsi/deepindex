@@ -111,7 +111,7 @@ describe('git extract', () => {
     // A small input with no options keeps the full cross product (3*2 ordered pairs).
     expect(deriveRelationships(entities, files)).toHaveLength(6);
     // With a cap, each per-file bucket keeps only its last N entities (entities
-    // arrive oldest-first): the oldest drops out, leaving 2*2 ordered pairs.
+    // arrive oldest-first): the oldest drops out, leaving 2 ordered pairs.
     const capped = deriveRelationships(entities, files, { maxPerFile: 2 });
     expect(capped).toHaveLength(2);
     const ids = new Set(capped.flatMap((r) => [r.from, r.to]));
