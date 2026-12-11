@@ -9,12 +9,20 @@ import type Database from 'better-sqlite3';
 
 const A_SOURCE = [
   'export function helper(x: number) { return x + 1; }',
+  'helper(9);',
   'export function caller() { extern(1); return helper(1); }',
 ].join('\n');
 
 const B_SOURCE = [
   "import { helper } from './a.js';",
   'export function useHelper() { return helper(2); }',
+].join('\n');
+
+// Two same-line attribution traps: a class and its method share one row, and two
+// sibling functions share one row. The occurrence must go to the innermost symbol.
+const C_SOURCE = [
+  'export class K { inner() { return helper(3); } }',
+  'export function first() { return helper(4); } export function second() { return other(5); }',
 ].join('\n');
 
 describe('reference persistence (task 1.3)', () => {
@@ -32,6 +40,25 @@ describe('reference persistence (task 1.3)', () => {
     return row!.id;
   };
 
+  const symbolIdIn = (path: string, name: string): number => {
+    const row = db
+      .prepare('SELECT id FROM symbols WHERE file_id = ? AND name = ?')
+      .get(fileId(path), name) as { id: number } | undefined;
+    expect(row).toBeDefined();
+    return row!.id;
+  };
+
+  const refOwnerIn = (path: string, name: string, line: number): number | null => {
+    const rows = db
+      .prepare(
+        `SELECT from_symbol_id FROM symbol_refs
+          WHERE file_id = ? AND name = ? AND start_line = ?`
+      )
+      .all(fileId(path), name, line) as Array<{ from_symbol_id: number | null }>;
+    expect(rows).toHaveLength(1);
+    return rows[0]!.from_symbol_id;
+  };
+
   beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'deepindex-refs-'));
     repoDir = join(tmpDir, 'repo');
@@ -40,6 +67,7 @@ describe('reference persistence (task 1.3)', () => {
     bPath = join(repoDir, 'b.ts');
     writeFileSync(aPath, A_SOURCE);
     writeFileSync(bPath, B_SOURCE);
+    writeFileSync(join(repoDir, 'c.ts'), C_SOURCE);
 
     db = initDb(join(tmpDir, 'test.db'));
     await buildGraph(db, repoDir);
@@ -59,7 +87,8 @@ describe('reference persistence (task 1.3)', () => {
       .prepare(
         `SELECT name, kind, from_symbol_id, confidence, start_line, start_col, target_symbol_id
            FROM symbol_refs
-          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'
+            AND from_symbol_id IS NOT NULL`
       )
       .all(aid) as Array<{
       name: string;
@@ -78,6 +107,22 @@ describe('reference persistence (task 1.3)', () => {
     expect(row.start_line).not.toBeNull();
     expect(row.start_col).not.toBeNull();
     expect(row.target_symbol_id).toBeNull();
+  });
+
+  it('attributes a one-line nested call to the method, not its class', () => {
+    // `class K { inner() { helper(3) } }` on one row: the method, not the class.
+    const classId = symbolIdIn('c.ts', 'K');
+    const methodId = symbolIdIn('c.ts', 'inner');
+    expect(refOwnerIn('c.ts', 'helper', 1)).toBe(methodId);
+    expect(refOwnerIn('c.ts', 'helper', 1)).not.toBe(classId);
+  });
+
+  it('attributes one-line sibling calls to their own functions', () => {
+    // `first` and `second` share one row: each call goes to its own function.
+    const firstId = symbolIdIn('c.ts', 'first');
+    const secondId = symbolIdIn('c.ts', 'second');
+    expect(refOwnerIn('c.ts', 'helper', 2)).toBe(firstId);
+    expect(refOwnerIn('c.ts', 'other', 2)).toBe(secondId);
   });
 
   it('does not persist the declaration name of helper as a reference', () => {
@@ -139,6 +184,16 @@ describe('reference persistence (task 1.3)', () => {
     const aid = fileId('a.ts');
     const bid = fileId('b.ts');
 
+    // `helper(9);` at file scope has no enclosing symbol: its from_symbol_id is NULL,
+    // so deleting the file's symbols cannot cascade it away. Only deleteRefsForFile can.
+    const topLevelBefore = db
+      .prepare(
+        `SELECT id FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND from_symbol_id IS NULL`
+      )
+      .all(aid) as Array<{ id: number }>;
+    expect(topLevelBefore).toHaveLength(1);
+
     writeFileSync(
       aPath,
       [
@@ -149,6 +204,14 @@ describe('reference persistence (task 1.3)', () => {
     await buildGraph(db, repoDir);
 
     expect(fileId('a.ts')).toBe(aid);
+    const staleTopLevel = db
+      .prepare(
+        `SELECT COUNT(*) AS c FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND from_symbol_id IS NULL`
+      )
+      .get(aid) as { c: number };
+    expect(staleTopLevel.c).toBe(0);
+
     const stale = db
       .prepare("SELECT COUNT(*) AS c FROM symbol_refs WHERE file_id = ? AND name IN ('helper','extern')")
       .get(aid) as { c: number };

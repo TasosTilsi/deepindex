@@ -174,12 +174,24 @@ export async function buildGraph(
     const { symbols, imports, references } = await parseFile(absPath, content, ext, { nameFilter });
     // Capture inserted symbol ids so @req annotations, reference attribution and
     // fingerprints can link back to them.
-    const insertedSymbols: { id: number; startLine: number; endLine: number }[] = [];
+    const insertedSymbols: {
+      id: number;
+      startLine: number;
+      endLine: number;
+      nameLine: number;
+      nameStartCol: number;
+    }[] = [];
     for (const s of symbols) {
       const info = insertSymbol.run(
         fileId, s.name, s.kind, s.startLine, s.endLine, s.exported ? 1 : 0, s.complexity, s.docstring ?? '',
       );
-      insertedSymbols.push({ id: Number(info.lastInsertRowid), startLine: s.startLine, endLine: s.endLine });
+      insertedSymbols.push({
+        id: Number(info.lastInsertRowid),
+        startLine: s.startLine,
+        endLine: s.endLine,
+        nameLine: s.nameLine,
+        nameStartCol: s.nameStartCol,
+      });
       symbolCount++;
       nameFilter.add(s.name);
     }

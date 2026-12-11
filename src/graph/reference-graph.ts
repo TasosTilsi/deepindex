@@ -17,6 +17,14 @@ export interface FingerprintSymbol {
   endLine: number;
 }
 
+/** A symbol span plus the declaration-name position used to break same-line ties. */
+export interface ReferenceSymbol extends FingerprintSymbol {
+  /** 1-based line of the declaration's name token. */
+  nameLine: number;
+  /** 0-based column of the declaration's name token. */
+  nameStartCol: number;
+}
+
 /** Remove every occurrence recorded for a file. Must run before a re-parse: deleting
  *  symbols cascades to rows with a `from_symbol_id`, but top-level occurrences (NULL
  *  enclosing symbol) would otherwise survive and duplicate on the next build. */
@@ -33,11 +41,11 @@ export function insertReferences(
   db: Database.Database,
   fileId: number,
   refs: ParsedReference[],
-  symbols: FingerprintSymbol[]
+  symbols: ReferenceSymbol[]
 ): number {
   if (refs.length === 0) return 0;
 
-  const ownerAtLine = buildLineOwners(symbols);
+  const byLine = buildLineCandidates(symbols);
   const insert = db.prepare(
     `INSERT INTO symbol_refs
        (file_id, from_symbol_id, name, kind, start_line, start_col, end_line, end_col,
@@ -48,14 +56,10 @@ export function insertReferences(
   let inserted = 0;
   const writeAll = db.transaction(() => {
     for (const ref of refs) {
-      const row = ref.startLine - 1;
-      const owner =
-        ownerAtLine !== null && row >= 0 && row < ownerAtLine.length
-          ? (ownerAtLine[row] ?? -1)
-          : -1;
+      const owner = byLine ? enclosingSymbolId(byLine, ref) : null;
       insert.run(
         fileId,
-        owner >= 0 ? owner : null,
+        owner,
         ref.name,
         ref.kind,
         ref.startLine,
@@ -72,11 +76,17 @@ export function insertReferences(
   return inserted;
 }
 
-/**
- * Line -> innermost symbol id. Symbols are assigned smallest span first, so a nested
- * declaration wins over its enclosing one; each line is claimed exactly once.
- */
-function buildLineOwners(symbols: FingerprintSymbol[]): Int32Array | null {
+interface LineCandidate {
+  id: number;
+  span: number;
+  nameLine: number;
+  nameStartCol: number;
+}
+
+/** Line -> every symbol whose span covers that line. Built once per file. */
+function buildLineCandidates(
+  symbols: ReferenceSymbol[]
+): Array<LineCandidate[] | undefined> | null {
   if (symbols.length === 0) return null;
   let maxLine = -1;
   for (const symbol of symbols) {
@@ -84,20 +94,66 @@ function buildLineOwners(symbols: FingerprintSymbol[]): Int32Array | null {
   }
   if (maxLine < 0) return null;
 
-  const owner = new Int32Array(maxLine + 1).fill(-1);
-  const bySpan = [...symbols].sort((a, b) => {
-    const spanA = a.endLine - a.startLine;
-    const spanB = b.endLine - b.startLine;
-    return spanA - spanB || a.startLine - b.startLine || a.id - b.id;
-  });
-  for (const symbol of bySpan) {
+  const byLine: Array<LineCandidate[] | undefined> = new Array(maxLine + 1);
+  for (const symbol of symbols) {
+    const candidate: LineCandidate = {
+      id: symbol.id,
+      span: symbol.endLine - symbol.startLine,
+      nameLine: symbol.nameLine,
+      nameStartCol: symbol.nameStartCol,
+    };
     const start = Math.max(0, symbol.startLine);
     const end = Math.min(maxLine, symbol.endLine);
     for (let line = start; line <= end; line++) {
-      if (owner[line] === -1) owner[line] = symbol.id;
+      const list = byLine[line];
+      if (list) list.push(candidate);
+      else byLine[line] = [candidate];
     }
   }
-  return owner;
+  return byLine;
+}
+
+/**
+ * Innermost containing declaration for an occurrence. Smallest line span is the primary
+ * rule; when spans tie (several declarations on one line) the candidate whose name sits
+ * latest at or before the occurrence's column wins — `m` over its one-line class `A`,
+ * or the right sibling function on a shared row. A reference preceding every candidate
+ * name (a decorator/annotation) falls back to the tightest span.
+ */
+function enclosingSymbolId(
+  byLine: Array<LineCandidate[] | undefined>,
+  ref: ParsedReference
+): number | null {
+  const row = ref.startLine - 1;
+  if (row < 0 || row >= byLine.length) return null;
+  const candidates = byLine[row];
+  if (!candidates || candidates.length === 0) return null;
+
+  let best: LineCandidate | undefined;
+  for (const candidate of candidates) {
+    if (!namePrecedesOccurrence(candidate, ref)) continue;
+    if (isInnermost(candidate, best)) best = candidate;
+  }
+  if (!best) {
+    for (const candidate of candidates) {
+      if (isInnermost(candidate, best)) best = candidate;
+    }
+  }
+  return best ? best.id : null;
+}
+
+function namePrecedesOccurrence(candidate: LineCandidate, ref: ParsedReference): boolean {
+  return (
+    candidate.nameLine < ref.startLine ||
+    (candidate.nameLine === ref.startLine && candidate.nameStartCol <= ref.startCol)
+  );
+}
+
+function isInnermost(candidate: LineCandidate, best: LineCandidate | undefined): boolean {
+  if (!best) return true;
+  if (candidate.span !== best.span) return candidate.span < best.span;
+  if (candidate.nameLine !== best.nameLine) return candidate.nameLine > best.nameLine;
+  return candidate.nameStartCol > best.nameStartCol;
 }
 
 const TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]*|\d+|[^\sA-Za-z0-9_]+/g;
