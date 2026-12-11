@@ -133,3 +133,81 @@ export function batchCommits(commits: CommitRecord[], batchSize = 10): CommitRec
   }
   return out;
 }
+
+/** One raw commit touching a symbol's line span, before DB entity/confidence enrichment. */
+export interface RawSymbolCommit {
+  sha: string;
+  message: string;
+  author: string;
+  /** Author date, ISO 8601 (git's `%aI`). */
+  date: string;
+  change: 'introduced' | 'modified' | 'reverted';
+}
+
+export const SYMBOL_LOG_DEFAULT_LIMIT = 50;
+
+/**
+ * Read the commits that touched a 1-based, inclusive line span in one file.
+ *
+ * Backed by `git log -L <start>,<end>:<path>` against HEAD, newest first. `-L`
+ * follows the tracked content across renames by itself, so `--follow` must not be
+ * passed (git rejects the combination); a rename surfaces as `modified`.
+ *
+ * Parsing: with `-L` git prints a patch after every commit header, so splitting the
+ * stream on the `%x1e` record separator glues patch text onto the next header.
+ * `--no-patch` keeps the headers and drops the patches (validated on git 2.47.3) and
+ * the line scan below also ignores any non-header lines, so either shape parses.
+ *
+ * Never throws: missing path, non-git directory, shallow history and rename edge
+ * cases all return `[]`.
+ */
+export function fetchSymbolLog(
+  repoRoot: string,
+  path: string,
+  startLine: number,
+  endLine: number,
+  limit: number = SYMBOL_LOG_DEFAULT_LIMIT,
+): RawSymbolCommit[] {
+  if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return [];
+  if (startLine < 1 || endLine < startLine) return [];
+  if (!Number.isFinite(limit)) return [];
+  const cap = Math.floor(limit);
+  if (cap < 1) return [];
+
+  const raw = git(repoRoot, [
+    'log',
+    '-n',
+    String(cap),
+    '--no-patch',
+    '--format=%H%x1f%an%x1f%aI%x1f%s',
+    '-L',
+    `${startLine},${endLine}:${path}`,
+    'HEAD',
+  ]);
+  if (!raw) return [];
+
+  const parsed: Array<Omit<RawSymbolCommit, 'change'>> = [];
+  for (const line of raw.split('\n')) {
+    // A header line is sha \x1f author \x1f ISO date \x1f subject. Patch lines have
+    // no \x1f (or too few fields) and their first field is not a 40-hex sha.
+    const fields = line.split('\x1f');
+    if (fields.length < 4) continue;
+    const sha = fields[0] ?? '';
+    if (!/^[0-9a-f]{40}$/.test(sha)) continue;
+    parsed.push({
+      sha,
+      author: fields[1] ?? '',
+      date: fields[2] ?? '',
+      message: (fields[3] ?? '').trim(),
+    });
+  }
+
+  const capped = parsed.slice(0, cap);
+  return capped.map((commit, index) => {
+    let change: RawSymbolCommit['change'];
+    if (/^revert/i.test(commit.message)) change = 'reverted';
+    else if (index === capped.length - 1) change = 'introduced';
+    else change = 'modified';
+    return { ...commit, change };
+  });
+}
