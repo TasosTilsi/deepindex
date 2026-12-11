@@ -209,14 +209,26 @@ describe('symbolHistory / fileHistory', () => {
     return root;
   }
 
-  /** Write, stage and commit one file at a fixed author/committer date. */
-  function commitAt(root: string, path: string, content: string, message: string, date: string): void {
+  /** Write, stage and commit one file at a fixed author/committer date (and optional author). */
+  function commitAt(
+    root: string,
+    path: string,
+    content: string,
+    message: string,
+    date: string,
+    author?: string
+  ): void {
     writeFileSync(join(root, path), content);
     execFileSync('git', ['add', '-A'], { cwd: root, stdio: 'ignore' });
     execFileSync('git', ['commit', '-q', '-m', message], {
       cwd: root,
       stdio: 'ignore',
-      env: { ...process.env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+      env: {
+        ...process.env,
+        GIT_AUTHOR_DATE: date,
+        GIT_COMMITTER_DATE: date,
+        ...(author ? { GIT_AUTHOR_NAME: author, GIT_COMMITTER_NAME: author } : {}),
+      },
     });
   }
 
@@ -359,6 +371,8 @@ describe('symbolHistory / fileHistory', () => {
     // Invalid (zero) and over-max limits fall back / clamp without error.
     expect(symbolHistory(db, repo, 'thing', { limit: 0 })!.commits).toHaveLength(5);
     expect(symbolHistory(db, repo, 'thing', { limit: 999 })!.commits).toHaveLength(5);
+    // A positive sub-1 fraction must round up to 1, never become LIMIT 0.
+    expect(symbolHistory(db, repo, 'thing', { limit: 0.5 })!.commits).toHaveLength(1);
 
     const firstPage = fileHistory(db, repo, 'src/thing.ts', { limit: 2 });
     expect(firstPage.total).toBe(5);
@@ -367,15 +381,95 @@ describe('symbolHistory / fileHistory', () => {
     expect(firstPage.items[0]!.message).toBe('chore: bump thing 5');
     expect(firstPage.items.every((c) => c.confidence === 'file-level')).toBe(true);
 
+    // `omitted` counts every row not on this page, including rows before offset.
     const tail = fileHistory(db, repo, 'src/thing.ts', { limit: 2, offset: 4 });
     expect(tail.total).toBe(5);
     expect(tail.items).toHaveLength(1);
-    expect(tail.omitted).toBe(0);
+    expect(tail.omitted).toBe(4);
 
     const beyond = fileHistory(db, repo, 'src/thing.ts', { limit: 2, offset: 10 });
     expect(beyond.total).toBe(5);
     expect(beyond.items).toEqual([]);
-    expect(beyond.omitted).toBe(0);
+    expect(beyond.omitted).toBe(5);
+
+    // Fractional limits promote to 1 on the page path too.
+    const fractional = fileHistory(db, repo, 'src/thing.ts', { limit: 0.5 });
+    expect(fractional.total).toBe(5);
+    expect(fractional.items).toHaveLength(1);
+    expect(fractional.omitted).toBe(4);
+  });
+
+  it('keeps authors and first/last dates global when the commit page is truncated', async () => {
+    const repo = makeRepo();
+    commitAt(repo, 'src/span.ts', 'export function span() { return 1; }\n', 'feat: add span', D1);
+    commitAt(repo, 'src/span.ts', 'export function span() { return 2; }\n', 'feat: expand span', D2);
+    commitAt(repo, 'src/span.ts', 'export function span() { return 3; }\n', 'feat: widen span', D3, 'Second Author');
+    commitAt(repo, 'src/span.ts', 'export function span() { return 4; }\n', 'feat: finish span', D4, 'Third Author');
+    const db = await buildIndexed(repo);
+
+    const exact = symbolHistory(db, repo, 'span', { limit: 1 });
+    expect(exact!.commits).toHaveLength(1);
+    expect(exact!.commits[0]!.message).toBe('feat: finish span');
+    // The aggregates describe the full history, not the one-commit page.
+    expect(Date.parse(exact!.firstSeen!)).toBe(Date.parse(D1));
+    expect(Date.parse(exact!.lastChanged!)).toBe(Date.parse(D4));
+    expect(exact!.authors.map((a) => a.name)).toEqual([AUTHOR, 'Second Author', 'Third Author']);
+    expect(exact!.authors[0]).toEqual({ name: AUTHOR, commits: 2 });
+
+    // The same must hold on the file-level path (dirty tree forces it).
+    writeFileSync(join(repo, 'src/span.ts'), 'export function span() { return 99; }\n');
+    await buildGraph(db, repo);
+    const fileLevel = symbolHistory(db, repo, 'span', { limit: 1 });
+    expect(fileLevel!.commits).toHaveLength(1);
+    expect(fileLevel!.commits[0]!.confidence).toBe('file-level');
+    expect(Date.parse(fileLevel!.firstSeen!)).toBe(Date.parse(D1));
+    expect(Date.parse(fileLevel!.lastChanged!)).toBe(Date.parse(D4));
+    expect(fileLevel!.authors.map((a) => a.name)).toEqual([
+      AUTHOR,
+      'Second Author',
+      'Third Author',
+    ]);
+  });
+
+  it('surfaces an entity linked directly via entity_symbols with no shared commit', async () => {
+    const repo = makeRepo();
+    commitAt(repo, 'src/helper.ts', 'export function helper(a: number) { return a; }\n', 'feat: add helper', D1);
+    const db = await buildIndexed(repo);
+
+    const symbolRow = db.prepare('SELECT id FROM symbols WHERE name = ?').get('helper') as {
+      id: number;
+    };
+    db.prepare(
+      'INSERT INTO entities (id, type, name, content, commit_sha) VALUES (?, ?, ?, ?, NULL)'
+    ).run('direct-decision', 'decision', 'use-helper-directly', 'linked directly to the symbol');
+    db.prepare('INSERT INTO entity_symbols (entity_id, symbol_id) VALUES (?, ?)').run(
+      'direct-decision',
+      symbolRow.id
+    );
+
+    const history = symbolHistory(db, repo, 'helper');
+    expect(history!.related.decisions).toContainEqual({
+      id: 'direct-decision',
+      type: 'decision',
+      name: 'use-helper-directly',
+    });
+  });
+
+  it('classifies decision and pattern entities attached to the symbol history', async () => {
+    const repo = makeRepo();
+    commitAt(repo, 'src/helper.ts', 'export function helper(a: number) { return a; }\n', 'feat: add helper', D1);
+    commitAt(
+      repo,
+      'src/helper.ts',
+      'export function helper(a: number) { return a * 2; }\n',
+      'decision: choose helper strategy',
+      D2
+    );
+    const db = await buildIndexed(repo);
+
+    const history = symbolHistory(db, repo, 'helper');
+    expect(history!.related.decisions.some((e) => e.type === 'decision')).toBe(true);
+    expect(history!.related.patterns.some((e) => e.type === 'pattern')).toBe(true);
   });
 
   it('returns null for an ambiguous or unknown target', async () => {

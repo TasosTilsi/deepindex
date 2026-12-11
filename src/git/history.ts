@@ -28,14 +28,22 @@ const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
 /** Cap per related-entity bucket (decisions/bugs/patterns). */
 const RELATED_LIMIT = 20;
+/**
+ * Generous cap for the exact-history fetch that backs the aggregate fields
+ * (`authors`, `firstSeen`, `lastChanged`). The returned `commits` page is then
+ * sliced to the caller's limit. A span with more than this many commits is
+ * reported best-effort: the aggregates describe this window, not all of time.
+ */
+const AGGREGATE_FETCH_LIMIT = 10_000;
 
 /**
  * Normalize a caller-supplied limit: missing, non-finite, zero and negative
- * values fall back to the default; positive values are floored and clamped.
+ * values fall back to the default; positive values are floored and clamped,
+ * with sub-1 fractions promoted to 1 so the query never becomes `LIMIT 0`.
  */
 function normalizeLimit(limit: number | undefined): number {
   if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return DEFAULT_LIMIT;
-  return Math.min(Math.floor(limit), MAX_LIMIT);
+  return Math.min(Math.max(1, Math.floor(limit)), MAX_LIMIT);
 }
 
 /** Normalize an offset: missing, non-finite and negative values become 0. */
@@ -61,6 +69,25 @@ function headBlobHash(repoRoot: string, path: string): string | null {
     return createHash('sha256').update(blob).digest('hex');
   } catch {
     return null;
+  }
+}
+
+/**
+ * Whether the repository is shallow (a `--depth` clone). `-L` history over a
+ * shallow history is incomplete, so it must degrade to the indexed file-level
+ * history. Older git versions lack the flag; a failed call counts as
+ * non-shallow, matching "fall back only when we know".
+ */
+function isShallowRepository(repoRoot: string): boolean {
+  try {
+    const out = execFileSync('git', ['rev-parse', '--is-shallow-repository'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return out.trim() === 'true';
+  } catch {
+    return false;
   }
 }
 
@@ -103,6 +130,46 @@ function countFileCommits(db: Database.Database, path: string): number {
     )
     .get(path) as { c: number } | undefined;
   return row?.c ?? 0;
+}
+
+/**
+ * File-level aggregates over the FULL commit history of `path`, never the
+ * returned page. `commits` may be capped for the caller, but `authors` and the
+ * first/last dates must describe all commits touching the file.
+ */
+function readFileAggregates(
+  db: Database.Database,
+  path: string
+): {
+  authors: { name: string; commits: number }[];
+  firstSeen: string | null;
+  lastChanged: string | null;
+} {
+  const bounds = db
+    .prepare(
+      `SELECT MIN(c.author_date) AS first, MAX(c.author_date) AS last
+         FROM commits c
+         JOIN commit_files cf ON cf.commit_sha = c.sha
+         JOIN files f ON f.id = cf.file_id
+        WHERE f.path = ?`
+    )
+    .get(path) as { first: string | null; last: string | null } | undefined;
+  const authors = db
+    .prepare(
+      `SELECT c.author AS name, COUNT(*) AS commits
+         FROM commits c
+         JOIN commit_files cf ON cf.commit_sha = c.sha
+         JOIN files f ON f.id = cf.file_id
+        WHERE f.path = ?
+        GROUP BY c.author
+        ORDER BY commits DESC, c.author ASC`
+    )
+    .all(path) as { name: string; commits: number }[];
+  return {
+    authors,
+    firstSeen: bounds?.first ?? null,
+    lastChanged: bounds?.last ?? null,
+  };
 }
 
 /** Entities attached to the given commits, grouped by commit sha. */
@@ -151,7 +218,9 @@ function readFileHistoryItems(
 }
 
 /** Count commits per author, most prolific first, then by name. */
-function aggregateAuthors(commits: SymbolCommit[]): { name: string; commits: number }[] {
+function aggregateAuthors(
+  commits: Array<{ author: string }>
+): { name: string; commits: number }[] {
   const counts = new Map<string, number>();
   for (const commit of commits) {
     counts.set(commit.author, (counts.get(commit.author) ?? 0) + 1);
@@ -164,8 +233,8 @@ function aggregateAuthors(commits: SymbolCommit[]): { name: string; commits: num
     );
 }
 
-/** Oldest/newest commit dates in the returned set, ignoring unparsable dates. */
-function seenRange(commits: SymbolCommit[]): {
+/** Oldest/newest commit dates in a set, ignoring unparsable dates. */
+function seenRange(commits: Array<{ date: string }>): {
   firstSeen: string | null;
   lastChanged: string | null;
 } {
@@ -235,9 +304,17 @@ function relatedEntities(
  * Timeline for one symbol, or null when the target is ambiguous or unknown.
  *
  * Exact history is used only when the indexed file hash equals the SHA-256 of
- * `HEAD:<path>`; otherwise (dirty tree, index behind HEAD, moved symbol, non-git
- * directory) the result degrades to file-level history from the indexed commit
- * graph and every commit is labelled `confidence: 'file-level'`. Never throws.
+ * `HEAD:<path>` and the repository is not shallow; otherwise (dirty tree, index
+ * behind HEAD, moved symbol, shallow clone, non-git directory) the result
+ * degrades to file-level history from the indexed commit graph and every commit
+ * is labelled `confidence: 'file-level'`. Never throws.
+ *
+ * `commits` is capped at the requested limit, but `authors`/`firstSeen`/
+ * `lastChanged` always describe the full known history: exact history is read
+ * with a generous cap (`AGGREGATE_FETCH_LIMIT`), and file-level aggregates come
+ * from uncapped SQL. A span longer than that generous cap is best-effort for
+ * those three fields. Each `related` bucket (decisions/bugs/patterns) is capped
+ * at 20 entities.
  */
 export function symbolHistory(
   db: Database.Database,
@@ -255,16 +332,32 @@ export function symbolHistory(
     | { hash: string }
     | undefined;
   const headHash = fileRow ? headBlobHash(repoRoot, symbol.path) : null;
-  const exactEligible = fileRow !== undefined && headHash !== null && headHash === fileRow.hash;
+  const matchesHead = fileRow !== undefined && headHash !== null && headHash === fileRow.hash;
+  // Short-circuit: only ask git about shallowness when the hash comparison passed.
+  const exactEligible = matchesHead && !isShallowRepository(repoRoot);
 
-  let commits: SymbolCommit[];
+  // Fetch the full (generous-cap) span so the aggregate fields are not
+  // page-local; the returned commits page is sliced below.
   const raw = exactEligible
     ? // Symbol row lines are 0-based; the git `-L` API is 1-based inclusive.
-      fetchSymbolLog(repoRoot, symbol.path, symbol.startLine + 1, symbol.endLine + 1, limit)
+      fetchSymbolLog(
+        repoRoot,
+        symbol.path,
+        symbol.startLine + 1,
+        symbol.endLine + 1,
+        AGGREGATE_FETCH_LIMIT
+      )
     : [];
+
+  let commits: SymbolCommit[];
+  let authors: { name: string; commits: number }[];
+  let firstSeen: string | null;
+  let lastChanged: string | null;
+
   if (raw.length > 0) {
-    const entities = entitiesByCommit(db, raw.map((r) => r.sha));
-    commits = raw.map((record) => ({
+    const page = raw.slice(0, limit);
+    const entities = entitiesByCommit(db, page.map((r) => r.sha));
+    commits = page.map((record) => ({
       sha: record.sha,
       message: record.message,
       author: record.author,
@@ -273,16 +366,17 @@ export function symbolHistory(
       entities: entities.get(record.sha) ?? [],
       confidence: 'exact',
     }));
+    ({ firstSeen, lastChanged } = seenRange(raw));
+    authors = aggregateAuthors(raw);
   } else {
     commits = readFileHistoryItems(db, symbol.path, limit, 0);
+    ({ firstSeen, lastChanged, authors } = readFileAggregates(db, symbol.path));
   }
-
-  const { firstSeen, lastChanged } = seenRange(commits);
 
   return {
     symbol,
     commits,
-    authors: aggregateAuthors(commits),
+    authors,
     firstSeen,
     lastChanged,
     related: relatedEntities(db, symbol, commits.map((c) => c.sha)),
@@ -310,6 +404,8 @@ export function fileHistory(
   return {
     total,
     items,
-    omitted: Math.max(0, total - offset - items.length),
+    // Matches every other page producer: all rows not on this page, including
+    // rows skipped by the offset.
+    omitted: Math.max(0, total - items.length),
   };
 }

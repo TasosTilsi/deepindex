@@ -158,7 +158,9 @@ export type ReferenceKind =
 /** Resolution outcome stored in `symbol_refs.confidence`. */
 export type ResolutionConfidence = 'exact' | 'heuristic' | 'unresolved';
 
-/** A paged result: `total` counts all matches, `items` the requested page. */
+/** A paged result: `total` counts all matches and `items` is the requested page.
+ *  `omitted` counts every matching row not on this page — including rows before
+ *  `offset` — so it is `total - items.length`, not `total - offset - items.length`. */
 export interface Page<T> {
   total: number;
   items: T[];
