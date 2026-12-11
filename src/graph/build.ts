@@ -15,7 +15,13 @@ import {
 import { rustMissesInCrate } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
 import { REPARSE_REQUIRED_KEY } from './db.js';
-import { deleteRefsForFile, insertReferences, writeFingerprints } from './reference-graph.js';
+import {
+  buildReferenceEdges,
+  deleteRefsForFile,
+  insertReferences,
+  resolveReferences,
+  writeFingerprints,
+} from './reference-graph.js';
 import { extractSql } from '../parser/sql-extractor.js';
 import { EXT_TO_LANG, langForExt } from '../parser/languages.js';
 
@@ -280,6 +286,11 @@ export async function buildGraph(
   // to each exported symbol of target file. Cheap approximation of symbol-level
   // import resolution; enough for BFS.
   buildFileLevelEdges(db);
+  // Resolution runs over every stored ref, not only the files parsed this run: an
+  // unchanged caller must pick up a symbol added later. It runs after the import-edge
+  // pass because that pass clears the edge table.
+  resolveReferences(db);
+  buildReferenceEdges(db);
 
   if (reparseRequired) {
     try {

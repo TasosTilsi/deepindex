@@ -78,10 +78,13 @@ describe('reference persistence (task 1.3)', () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('persists a call occurrence with its enclosing symbol and no target', () => {
+  it('persists a call occurrence attributed to its enclosing symbol and resolves it', () => {
     const aid = fileId('a.ts');
     const caller = db
       .prepare("SELECT id FROM symbols WHERE file_id = ? AND name = 'caller'")
+      .get(aid) as { id: number };
+    const helper = db
+      .prepare("SELECT id FROM symbols WHERE file_id = ? AND name = 'helper'")
       .get(aid) as { id: number };
     const rows = db
       .prepare(
@@ -103,10 +106,11 @@ describe('reference persistence (task 1.3)', () => {
     expect(rows).toHaveLength(1);
     const row = rows[0]!;
     expect(row.from_symbol_id).toBe(caller.id);
-    expect(row.confidence).toBe('unresolved');
+    // Task 1.4 resolves the same-file definition.
+    expect(row.confidence).toBe('exact');
     expect(row.start_line).not.toBeNull();
     expect(row.start_col).not.toBeNull();
-    expect(row.target_symbol_id).toBeNull();
+    expect(row.target_symbol_id).toBe(helper.id);
   });
 
   it('attributes a one-line nested call to the method, not its class', () => {
