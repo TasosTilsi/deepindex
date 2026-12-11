@@ -1,4 +1,4 @@
-// Phase 6: MCP stdio server (D-07). 1 read-only tools over the merged store.
+// Phase 6: MCP stdio server (D-07). 7 read-only tools over the merged store.
 // stderr-only logging — never write to stdout (corrupts MCP protocol).
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -26,7 +26,7 @@ export interface McpServeOptions {
 
 const DEFAULT_DB = '.deepindex.db';
 
-/** Create the MCP server with 1 read-only tools registered. */
+/** Create the MCP server with 7 read-only tools registered. */
 export function createMcpServer(db: Database.Database): McpServer {
   const server = new McpServer(
     // N-01: serverInfo must report the real package version (was a stale
@@ -35,6 +35,9 @@ export function createMcpServer(db: Database.Database): McpServer {
     {
       instructions:
         'deepindex is an engineering knowledge graph built from this repository. ' +
+        'All tools are read-only: they never modify the working tree, git history, or remotes. ' +
+        'A query tool may first run an incremental git sync, which updates only DeepIndex ' +
+        'index metadata (commits, entities, backlinks) in its local SQLite store. ' +
         'Use search_knowledge for keyword search, semantic_search for hybrid semantic ' +
         '(RRF-fused vector + lexical + file) search, get_decisions/get_bugs/get_patterns to browse by category, ' +
         'get_entity to fetch details by UUID or name, and get_backlinks to explore relationships. ' +
@@ -44,7 +47,7 @@ export function createMcpServer(db: Database.Database): McpServer {
 
   server.registerTool(
     'search_knowledge',
-    { title: 'Search knowledge', description: 'Full-text search across entity names and content (FTS5).', inputSchema: searchKnowledgeSchema },
+    { title: 'Search knowledge', description: 'Full-text search across entity names and content (FTS5). Read-only; may sync index metadata first.', inputSchema: searchKnowledgeSchema },
     (args) => ({ content: [{ type: 'text', text: JSON.stringify(searchKnowledge(db, args)) }] })
   );
 
@@ -57,7 +60,8 @@ export function createMcpServer(db: Database.Database): McpServer {
       title: 'Semantic search',
       description:
         'Hybrid semantic search: fuses FTS5, vector KNN and file-level retrieval by RRF. ' +
-        'Degrades to lexical FTS5 results when embeddings are unavailable.',
+        'Degrades to lexical FTS5 results when embeddings are unavailable. ' +
+        'Read-only; may sync index metadata first.',
       inputSchema: semanticSearchSchema,
     },
     async (args) => ({
@@ -67,31 +71,31 @@ export function createMcpServer(db: Database.Database): McpServer {
 
   server.registerTool(
     'get_entity',
-    { title: 'Get entity', description: 'Fetch a single entity by UUID or exact name, with linked symbols + data-flow.', inputSchema: getEntitySchema },
+    { title: 'Get entity', description: 'Fetch a single entity by UUID or exact name, with linked symbols + data-flow. Read-only; may sync index metadata first.', inputSchema: getEntitySchema },
     (args) => ({ content: [{ type: 'text', text: JSON.stringify(getEntity(db, args)) }] })
   );
 
   server.registerTool(
     'get_backlinks',
-    { title: 'Get backlinks', description: 'Traverse entity relationships (multi-hop with cycle guard).', inputSchema: getBacklinksSchema },
+    { title: 'Get backlinks', description: 'Traverse entity relationships (multi-hop with cycle guard). Read-only; may sync index metadata first.', inputSchema: getBacklinksSchema },
     (args) => ({ content: [{ type: 'text', text: JSON.stringify(getBacklinks(db, args)) }] })
   );
 
   server.registerTool(
     'get_decisions',
-    { title: 'Get decisions', description: 'List decision entities.', inputSchema: typeListSchema },
+    { title: 'Get decisions', description: 'List decision entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
     (args) => ({ content: [{ type: 'text', text: JSON.stringify(getDecisions(db, args)) }] })
   );
 
   server.registerTool(
     'get_bugs',
-    { title: 'Get bugs', description: 'List bug_fix entities.', inputSchema: typeListSchema },
+    { title: 'Get bugs', description: 'List bug_fix entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
     (args) => ({ content: [{ type: 'text', text: JSON.stringify(getBugs(db, args)) }] })
   );
 
   server.registerTool(
     'get_patterns',
-    { title: 'Get patterns', description: 'List pattern entities.', inputSchema: typeListSchema },
+    { title: 'Get patterns', description: 'List pattern entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
     (args) => ({ content: [{ type: 'text', text: JSON.stringify(getPatterns(db, args)) }] })
   );
 

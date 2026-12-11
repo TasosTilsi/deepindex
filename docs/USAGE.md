@@ -175,6 +175,7 @@ enabled = true
 ```
 
 - **Dependency**: `@huggingface/transformers` ships as an `optionalDependency` — installed by default, so pinned `npx -y deepindex@<version>` consumers get the vector layer. Escape hatch: `npm i --omit=optional` / `pnpm i --no-optional`. Without it every semantic feature degrades to a warning + lexical fallback — never a crash.
+- **Audit advisories**: `npm audit` can report findings against `sharp` and `onnxruntime-node`, which `@huggingface/transformers` pulls in as its own optional native dependencies. They are reached only through the semantic layer; core indexing, health scoring, lexical retrieval, and the MCP server never load them. If those advisories are unacceptable to your policy, install with `--omit=optional` (or `pnpm i --no-optional`): the vector layer degrades to the documented lexical fallback, and no native binary is installed.
 - **Model**: `Xenova/all-MiniLM-L6-v2` (Apache-2.0, [huggingface.co/Xenova/all-MiniLM-L6-v2](https://huggingface.co/Xenova/all-MiniLM-L6-v2)) — 384-dim MiniLM; `Xenova/bge-small-en-v1.5` is selectable. Inference is local-only — code snippets never leave the machine; only the one-time model fetch touches the network.
 - **Reproducibility pin**: the model revision is pinned per release (commit sha recorded in `MODEL_CONFIGS` in the source) and passed to every pipeline fetch/load — two machines running the same deepindex version fetch identical weights. A cached model fetched under a different revision triggers a stderr warning on load; re-run `deepindex embed --fetch-model` to re-pin.
 - **Supply chain**: fetched LFS weight files are sha256-verified against the HuggingFace tree listing at fetch time; the verified digests + revision are recorded in `<cache>/<model>/.deepindex-model.json`. NOTE for audit tooling: the weights arrive via this explicit out-of-band download and are NOT visible to CycloneDX / osv-scanner SBOMs — account for the artifact via the marker file. Cache location: `~/.deepindex/models` (override: `DEEPINDEX_MODEL_CACHE_DIR`).
@@ -299,7 +300,7 @@ deepindex mcp serve
 deepindex mcp install
 ```
 
-The MCP server exposes 1 read-only tools: `search_knowledge`, `get_entity`, `get_backlinks`, `get_decisions`, `get_bugs`, `get_patterns`. All logging goes to stderr (stdout is the protocol).
+The MCP server exposes 7 read-only tools: `search_knowledge`, `semantic_search`, `get_entity`, `get_backlinks`, `get_decisions`, `get_bugs`, `get_patterns`. They never modify the working tree, git history, or remotes. A query tool may first run an **incremental git-sync** (the same sync-on-read `search`/`retrieve` perform); that only updates DeepIndex's own index metadata — commits, entities, and backlinks in the local SQLite store — never repository contents. All logging goes to stderr (stdout is the protocol).
 
 ## Harness Integration
 

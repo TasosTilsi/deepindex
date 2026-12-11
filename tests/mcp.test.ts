@@ -134,6 +134,25 @@ describe('mcp', () => {
     await server.close();
   });
 
+  // Docs correction (#23.10): the server is read-only, but its query handlers do
+  // run an incremental git-sync first. The instructions a client receives must
+  // say both, or a user may reasonably believe the tool mutates the repo.
+  it('instructions describe read-only tools with sync-on-read of index metadata', async () => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const server = createMcpServer(db);
+    const client = new Client({ name: 'instructions-test', version: '0.0.1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    const instructions = client.getInstructions() ?? '';
+    expect(instructions).toMatch(/read-only/i);
+    expect(instructions).toMatch(/sync/i);
+    expect(instructions).toMatch(/index metadata/i);
+    await client.close();
+    await server.close();
+  });
+
   // DI-06: MCP tool handlers must git-sync before querying. Long-lived MCP
   // sessions otherwise serve a stale knowledge graph — decisions/bugfixes
   // from commits made AFTER `mcp serve` started are invisible. The CLI
