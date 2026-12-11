@@ -33,45 +33,77 @@ function hookGroup(command: string, async = false): HookGroup[] {
   return [{ hooks: [{ type: 'command', command, ...(async ? { async: true } : {}) }] }];
 }
 
-/** True when the deepindex command is already registered for this event.
- *  Handles the legacy bare-string form so an old install is not duplicated. */
-function hasHookCommand(value: unknown, command: string): boolean {
-  if (!Array.isArray(value)) return value === command;
-  return value.some((group) => {
-    if (!group || typeof group !== 'object') return false;
+/** True when a command is one this installer owns for the `hook` subcommand
+ *  (session-start, ...), from any version. The generated command embeds the
+ *  package version, so exact equality would leave the previous version's
+ *  hooks behind on upgrade. */
+function isDeepindexHookCommand(command: string, hook: string): boolean {
+  const escapedHook = hook.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`^npx\\s+-y\\s+deepindex@\\S+\\s+hook\\s+${escapedHook}(?:\\s|$)`).test(
+    command.trim()
+  );
+}
+
+function isDeepindexHook(entry: unknown, hook: string): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const { type, command } = entry as { type?: unknown; command?: unknown };
+  return type === 'command' && typeof command === 'string' && isDeepindexHookCommand(command, hook);
+}
+
+/** Remove every hook this installer owns for `hook`, including legacy
+ *  bare-string groups. User hooks inside a mixed group are kept (in order),
+ *  as is the group's other metadata. */
+function stripDeepindexHooks(groups: HookGroup[], hook: string): HookGroup[] {
+  const kept: HookGroup[] = [];
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') {
+      kept.push(group);
+      continue;
+    }
     const hooks = (group as { hooks?: unknown }).hooks;
-    if (!Array.isArray(hooks)) return false;
-    return hooks.some(
-      (hook) => hook && typeof hook === 'object' && (hook as { command?: unknown }).command === command
-    );
-  });
+    if (!Array.isArray(hooks)) {
+      kept.push(group);
+      continue;
+    }
+    const remaining = hooks.filter((entry) => !isDeepindexHook(entry, hook));
+    if (remaining.length === hooks.length) {
+      kept.push(group);
+      continue;
+    }
+    if (remaining.length > 0) kept.push({ ...group, hooks: remaining });
+  }
+  return kept;
 }
 
 /** Normalize an event value to groups without throwing away what was there.
- *  Anything already array-shaped is kept verbatim; a legacy bare command is
- *  wrapped in the group shape Claude Code expects; other values are kept as
- *  an opaque group so no user handler is lost. */
+ *  Anything already array-shaped is kept verbatim (bare strings inside it are
+ *  normalized too); a legacy bare command is wrapped in the group shape Claude
+ *  Code expects; other values are kept as an opaque group so no user handler
+ *  is lost. */
 function normalizeGroups(value: unknown): HookGroup[] {
   if (value === undefined || value === null) return [];
-  if (Array.isArray(value)) return value as HookGroup[];
   if (typeof value === 'string') return hookGroup(value);
-  return [value as HookGroup];
+  if (!Array.isArray(value)) return [value as HookGroup];
+  return value.map((group) =>
+    typeof group === 'string' ? { hooks: [{ type: 'command', command: group }] } : (group as HookGroup)
+  );
 }
 
-/** Additive merge: append our group only when this exact command is absent. */
+/** Replace this installer's hooks for one event with a single fresh group.
+ *  Every existing deepindex entry (any version, any shape) is removed first;
+ *  user handlers keep their relative order. Reports `changed` only when the
+ *  resulting config differs, so a same-version reinstall stays a no-op. */
 function mergeHookEvent(
   value: unknown,
+  hook: string,
   command: string,
   async = false
 ): { groups: HookGroup[]; changed: boolean } {
-  const groups = normalizeGroups(value);
-  if (hasHookCommand(value, command)) {
-    // The command was already there; normalizing a legacy string to groups is
-    // still a settings change.
-    return { groups, changed: !Array.isArray(value) };
-  }
-  groups.push(...hookGroup(command, async));
-  return { groups, changed: true };
+  const normalized = normalizeGroups(value);
+  const preserved = stripDeepindexHooks(normalized, hook);
+  const groups = [...preserved, ...hookGroup(command, async)];
+  const changed = JSON.stringify(groups) !== JSON.stringify(normalized);
+  return { groups, changed };
 }
 
 /** Additively install the deepindex MCP server into root .mcp.json and the
@@ -145,18 +177,32 @@ export function installClaudeSettings(projectRoot: string): {
     }
   }
 
-  const hookSpecs: Array<{ event: string; command: string; async?: boolean }> = [
-    { event: 'SessionStart', command: npxCommand('hook', 'session-start') },
-    { event: 'UserPromptSubmit', command: npxCommand('hook', 'user-prompt-submit') },
-    { event: 'PostToolUse', command: npxCommand('hook', 'post-tool-use') },
+  const hookSpecs: Array<{ event: string; hook: string; command: string; async?: boolean }> = [
+    { event: 'SessionStart', hook: 'session-start', command: npxCommand('hook', 'session-start') },
+    {
+      event: 'UserPromptSubmit',
+      hook: 'user-prompt-submit',
+      command: npxCommand('hook', 'user-prompt-submit'),
+    },
+    { event: 'PostToolUse', hook: 'post-tool-use', command: npxCommand('hook', 'post-tool-use') },
     // SessionEnd runs while the session is shutting down; async keeps it from
     // blocking Claude Code's exit path.
-    { event: 'SessionEnd', command: npxCommand('hook', 'session-end'), async: true },
+    {
+      event: 'SessionEnd',
+      hook: 'session-end',
+      command: npxCommand('hook', 'session-end'),
+      async: true,
+    },
   ];
   const mergedHooks: Record<string, unknown> = { ...(settings.hooks ?? {}) };
   let hooksChanged = false;
   for (const spec of hookSpecs) {
-    const merged = mergeHookEvent(mergedHooks[spec.event], spec.command, spec.async);
+    const merged = mergeHookEvent(
+      mergedHooks[spec.event],
+      spec.hook,
+      spec.command,
+      spec.async
+    );
     mergedHooks[spec.event] = merged.groups;
     if (merged.changed) hooksChanged = true;
   }
