@@ -719,4 +719,147 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('same.ts', 'render')).toMatchObject({ confidence: 'exact' });
     expect(repo.ref('same.ts', 'render').target).not.toBeNull();
   });
+
+  // Direct members are excluded from module-level name matching, but deeper
+  // locals (declared inside a method) are not members of the type and must stay
+  // resolvable: a TS local helper, a Python nested def, a Kotlin local function.
+  it('resolves a TS local helper declared inside a class method', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export class A {',
+        '  caller() {',
+        '    function helper() { return 1; }',
+        '    return helper();',
+        '  }',
+        '}',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.ts', 'helper');
+    expect(repo.ref('a.ts', 'helper')).toMatchObject({ target: helper, confidence: 'exact' });
+  });
+
+  it('resolves a Python nested def inside a method', async () => {
+    const repo = await makeRepo({
+      'a.py': [
+        'class A:',
+        '    def caller(self):',
+        '        def helper():',
+        '            return 1',
+        '        return helper()',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.py', 'helper');
+    expect(repo.ref('a.py', 'helper')).toMatchObject({ target: helper, confidence: 'exact' });
+  });
+
+  // C#/Kotlin/Ruby/Scala resolve a bare call inside a type member to that
+  // type's direct member (implicit `this`). The member is still excluded from
+  // module-level name matching, so a free call elsewhere cannot bind to it.
+  it('resolves a C# implicit-this call to a direct member', async () => {
+    const repo = await makeRepo({
+      'a.cs': ['class A {', '  void m() {}', '  void caller() { m(); }', '}'].join('\n'),
+    });
+
+    const m = repo.symbolId('a.cs', 'm');
+    const caller = repo.symbolId('a.cs', 'caller');
+    expect(repo.ref('a.cs', 'm')).toMatchObject({ target: m, confidence: 'heuristic' });
+    expect(repo.callEdges(caller)).toContainEqual({ to: m, kind: 'calls' });
+  });
+
+  it('resolves an implicit-this call in Kotlin', async () => {
+    const repo = await makeRepo({
+      'a.kt': [
+        'class A {',
+        '  fun m() = 1',
+        '  fun caller() = m()',
+        '}',
+      ].join('\n'),
+    });
+
+    const m = repo.symbolId('a.kt', 'm');
+    expect(repo.ref('a.kt', 'm')).toMatchObject({ target: m, confidence: 'heuristic' });
+  });
+
+  it('keeps a nested/inner type resolvable', async () => {
+    const repo = await makeRepo({
+      'a.cs': [
+        'class Outer {',
+        '  class Inner {}',
+        '  void caller() { var x = new Inner(); }',
+        '}',
+      ].join('\n'),
+    });
+
+    const inner = repo.symbolId('a.cs', 'Inner');
+    expect(repo.ref('a.cs', 'Inner')).toMatchObject({ target: inner, confidence: 'exact' });
+  });
+
+  // Rust declares methods outside the struct's span, inside `impl` blocks. A
+  // receiverless free call must not bind to an impl method, and a `self` call
+  // through a separate impl block is not resolved in this wave (documented).
+  it('does not bind a Rust free call to an impl method', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'struct Renderer;',
+        'impl Renderer {',
+        '  fn render(&self) {}',
+        '}',
+        'fn caller() { render(); }',
+      ].join('\n'),
+    });
+
+    // The method stays in the symbol index; only the free-call binding is gone.
+    expect(repo.symbolId('a.rs', 'render')).toBeGreaterThan(0);
+    expect(repo.ref('a.rs', 'render')).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
+  it('leaves a Rust self call through a separate impl block unresolved', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'struct Renderer;',
+        'impl Renderer { fn render(&self) {} }',
+        'impl Renderer { fn caller(&self) { self.render(); } }',
+      ].join('\n'),
+    });
+
+    expect(repo.symbolId('a.rs', 'render')).toBeGreaterThan(0);
+    expect(repo.ref('a.rs', 'render')).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
+  // Construction/JSX final members now record their qualifier as `receiver`, so
+  // the receiver branch leaves them unresolved when that qualifier has no
+  // derivable type instead of binding an unrelated same-named local.
+  it('leaves a namespaced construction with no derivable receiver type unresolved', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export class Widget {}\n',
+      'use.ts': [
+        "import * as lib from './lib.js';",
+        'export class Widget {}',
+        'export function make() { return new lib.Widget(); }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('use.ts', 'Widget')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
+  it('leaves a namespaced JSX member with no derivable receiver type unresolved', async () => {
+    const repo = await makeRepo({
+      'lib.js': 'export class Widget {}\n',
+      'use.jsx': [
+        "import * as lib from './lib.js';",
+        'export class Widget {}',
+        'export function View() { return <lib.Widget />; }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('use.jsx', 'Widget')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
 });

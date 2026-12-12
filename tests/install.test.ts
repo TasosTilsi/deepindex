@@ -92,6 +92,43 @@ describe('multi-harness install', () => {
     expect(entries.some((e) => e.id === 'mcp-serena')).toBe(true);
     expect(entries.some((e) => e.id === 'mcp-deepindex')).toBe(true);
   });
+
+  it('installDsh treats a missing or empty file as an empty list', () => {
+    const missing = join(dir, 'dsh4', 'cordis.patch.yml');
+    expect(installDsh(missing).ok).toBe(true);
+    expect((yamlLoad(readFileSync(missing, 'utf8')) as unknown[]).length).toBe(1);
+
+    const empty = join(dir, 'dsh5', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh5'), { recursive: true });
+    writeFileSync(empty, '');
+    const r = installDsh(empty);
+    expect(r.ok).toBe(true);
+    expect((yamlLoad(readFileSync(empty, 'utf8')) as unknown[]).length).toBe(1);
+  });
+
+  it('installDsh refuses a malformed YAML file and writes nothing', () => {
+    const configPath = join(dir, 'dsh6', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh6'), { recursive: true });
+    const malformed = 'entries: [a, b\n';
+    writeFileSync(configPath, malformed);
+
+    const r = installDsh(configPath);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/parse|yaml/i);
+    expect(readFileSync(configPath, 'utf8')).toBe(malformed);
+  });
+
+  it('installDsh refuses a non-array top level and writes nothing', () => {
+    const configPath = join(dir, 'dsh7', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh7'), { recursive: true });
+    const mapping = 'id: mcp-serena\nname: "@deepseek-ai/dsh-mcp-client"\n';
+    writeFileSync(configPath, mapping);
+
+    const r = installDsh(configPath);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/array|list/i);
+    expect(readFileSync(configPath, 'utf8')).toBe(mapping);
+  });
 });
 
 // DI-05: every generated command must be pinned `npx -y deepindex@<version>`

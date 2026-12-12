@@ -62,7 +62,7 @@ import { sessionStart } from './hooks/session-start.js';
 import { userPromptSubmit } from './hooks/user-prompt-submit.js';
 import { postToolUse } from './hooks/post-tool-use.js';
 import { sessionEnd } from './hooks/session-end.js';
-import { parseHookPayload, readHookStdin } from './hooks/payload.js';
+import { readHookPayload } from './hooks/payload.js';
 import { embed, autoEmbedStep } from './semantic/embed.js';
 import {
   fetchModel,
@@ -1037,7 +1037,19 @@ program
       }) => {
         const projectRoot = process.cwd();
         const say = (line: string) => console.log(opts.dryRun ? `[dry-run] ${line}` : line);
-        const reportInstall = (result: { message: string; restartRequired?: boolean }) => {
+        let harnessFailed = false;
+        const reportInstall = (result: {
+          ok: boolean;
+          message: string;
+          restartRequired?: boolean;
+        }) => {
+          // A refused harness write is a failed install, not a successful no-op:
+          // report it on stderr and exit non-zero like `mcp install` does.
+          if (!result.ok) {
+            console.error(`deepindex install: ${result.message}`);
+            harnessFailed = true;
+            return;
+          }
           console.log(result.message);
           // Hooks are read when Claude Code starts; a config written mid-run does nothing until then.
           if (result.restartRequired) console.log('Restart Claude Code for hooks to take effect.');
@@ -1077,6 +1089,9 @@ program
           for (const r of results) reportInstall(r);
           if (results.length === 0) console.log('no harness selected — nothing installed');
         }
+        // Stop before the repo envelope and the index run: the wiring the user
+        // asked for was refused, and a zero exit would hide that.
+        if (harnessFailed) process.exit(1);
 
         // 4. The repo envelope: config, gitignore, npm scripts, optional CLAUDE.md nudge.
         // Ask before touching a file a human owns. --guidance says yes, --skip-guidance says
@@ -1179,15 +1194,21 @@ program
         case 'user-prompt-submit': {
           // The installed command passes no prompt argv; Claude Code delivers
           // it on stdin. Explicit flags win (the OpenCode plugin uses argv).
-          const payload = opts.task === undefined ? parseHookPayload(await readHookStdin()) : {};
+          const payload = opts.task === undefined ? await readHookPayload() : {};
           result = await userPromptSubmit(opts.task ?? payload.prompt ?? '', repo, opts.db);
           break;
         }
         case 'post-tool-use': {
-          const payload = opts.tool === undefined ? parseHookPayload(await readHookStdin()) : {};
+          // Read stdin when EITHER flag is missing: `--tool` alone must not drop
+          // the session id (and `--session` alone must not drop the tool name).
+          const payload =
+            opts.tool === undefined || opts.session === undefined
+              ? await readHookPayload()
+              : {};
           result = postToolUse(
             opts.tool ?? payload.toolName ?? '',
-            opts.session ?? payload.sessionId ?? 'unknown'
+            opts.session ?? payload.sessionId ?? 'unknown',
+            join(repo, '.deepindex')
           );
           break;
         }
@@ -1195,10 +1216,14 @@ program
           // Claude Code passes the session context on stdin; the installed
           // command has no session id of its own. Explicit flags win (the
           // OpenCode plugin drives the same verb through argv).
-          const payload = parseHookPayload(await readHookStdin());
+          const payload = await readHookPayload();
           const sessionId = opts.session ?? payload.sessionId;
           if (!sessionId) return; // no session id -> nothing to write, exit 0
-          result = sessionEnd(sessionId, opts.summary ?? payload.summary ?? '');
+          result = sessionEnd(
+            sessionId,
+            opts.summary ?? payload.summary ?? '',
+            join(repo, '.deepindex')
+          );
           break;
         }
         default:

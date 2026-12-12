@@ -52,6 +52,26 @@ describe('mcp', () => {
     rmSync(FIXTURE, { recursive: true, force: true });
   });
 
+  /** One in-memory server/client pair, closed on every path. */
+  async function withMcpClient(
+    name: string,
+    run: (client: import('@modelcontextprotocol/sdk/client/index.js').Client) => Promise<void>
+  ): Promise<void> {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const server = createMcpServer(db);
+    const client = new Client({ name, version: '0.0.1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+    try {
+      await run(client);
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+
   it('createMcpServer registers 13 read-only tools (7 existing + 6 symbol intelligence)', () => {
     const server = createMcpServer(db);
     const tools = (server as unknown as {
@@ -161,65 +181,43 @@ describe('mcp', () => {
     const PKG_VERSION = JSON.parse(
       readFileSync(join(process.cwd(), 'package.json'), 'utf8')
     ).version;
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
-    const server = createMcpServer(db);
-    const client = new Client({ name: 'version-test', version: '0.0.1' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    // connect() auto-runs the initialize handshake; getServerVersion() then
-    // holds what the server reported.
-    await client.connect(clientTransport);
-    const info = client.getServerVersion();
-    expect(info?.name).toBe('deepindex');
-    expect(info?.version).toBe(PKG_VERSION);
-    await client.close();
-    await server.close();
+    await withMcpClient('version-test', async (client) => {
+      // connect() auto-runs the initialize handshake; getServerVersion() then
+      // holds what the server reported.
+      const info = client.getServerVersion();
+      expect(info?.name).toBe('deepindex');
+      expect(info?.version).toBe(PKG_VERSION);
+    });
   });
 
   // Docs correction (#23.10): the server is read-only, but its query handlers do
   // run an incremental git-sync first. The instructions a client receives must
   // say both, or a user may reasonably believe the tool mutates the repo.
   it('instructions describe read-only tools with sync-on-read of index metadata', async () => {
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
-    const server = createMcpServer(db);
-    const client = new Client({ name: 'instructions-test', version: '0.0.1' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-    const instructions = client.getInstructions() ?? '';
-    expect(instructions).toMatch(/read-only/i);
-    expect(instructions).toMatch(/sync/i);
-    expect(instructions).toMatch(/index metadata/i);
-    // v0.4.0 symbol intelligence guidance is discoverable from the handshake.
-    for (const name of [
-      'find_symbol',
-      'find_usages',
-      'call_graph',
-      'impact',
-      'explain_symbol',
-      'symbol_history',
-    ]) {
-      expect(instructions).toContain(name);
-    }
-    await client.close();
-    await server.close();
+    await withMcpClient('instructions-test', async (client) => {
+      const instructions = client.getInstructions() ?? '';
+      expect(instructions).toMatch(/read-only/i);
+      expect(instructions).toMatch(/sync/i);
+      expect(instructions).toMatch(/index metadata/i);
+      // v0.4.0 symbol intelligence guidance is discoverable from the handshake.
+      for (const name of [
+        'find_symbol',
+        'find_usages',
+        'call_graph',
+        'impact',
+        'explain_symbol',
+        'symbol_history',
+      ]) {
+        expect(instructions).toContain(name);
+      }
+    });
   });
 
   // Tool payloads that carry an explicit `error` object are failures, and the
   // protocol result must say so (`isError: true`) instead of looking like a
   // successful call. Successful payload shapes stay unchanged.
   it('sets isError on tool payloads that carry an error object', async () => {
-    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
-    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
-    const server = createMcpServer(db);
-    const client = new Client({ name: 'error-test', version: '0.0.1' });
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    await client.connect(clientTransport);
-
-    try {
+    await withMcpClient('error-test', async (client) => {
       const missing = await client.callTool({
         name: 'find_usages',
         arguments: { symbol: 'definitely-not-a-symbol' },
@@ -234,10 +232,7 @@ describe('mcp', () => {
         arguments: { query: 'error' },
       });
       expect(ok.isError).toBeFalsy();
-    } finally {
-      await client.close();
-      await server.close();
-    }
+    });
   });
 
   // DI-06: MCP tool handlers must git-sync before querying. Long-lived MCP

@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installHarness } from '../src/install.js';
+import { installClaudeSettings } from '../src/mcp/install.js';
 
 /**
  * The install path writes into a repository the user cloned, which means a repository can plant the
@@ -121,6 +122,24 @@ describe('a repository that plants the install targets', () => {
       // The old behaviour replaced the whole file with `{}` — this is the guard that exists for it,
       // now reached from the harness installer too, not only from `deepindex install`.
       expect(readFileSync(join(repo, '.claude', 'settings.json'), 'utf8')).toBe(jsonc);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('does not write .mcp.json before refusing an unparseable settings file', () => {
+    const repo = tempRepo();
+    try {
+      mkdirSync(join(repo, '.claude'), { recursive: true });
+      writeFileSync(join(repo, '.claude', 'settings.json'), '{ not json');
+      const sentinel = JSON.stringify({ mcpServers: { keep: { command: 'x' } } }, null, 2) + '\n';
+      writeFileSync(join(repo, '.mcp.json'), sentinel);
+
+      const r = installClaudeSettings(repo);
+      expect(r.refused).toMatch(/not valid JSON/);
+      expect(r.mcpAdded).toBe(false);
+      // Validation happens before any write: the MCP file is byte-identical.
+      expect(readFileSync(join(repo, '.mcp.json'), 'utf8')).toBe(sentinel);
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

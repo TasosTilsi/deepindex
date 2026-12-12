@@ -326,6 +326,26 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     }
   });
 
+  it('install exits 1 when a harness installer refuses a planted symlink', async () => {
+    const target = mkdtempSync(join(tmpdir(), 'deepindex-cli-install-refused-'));
+    const outside = join(tmpdir(), `deepindex-cli-install-victim-${Date.now()}.json`);
+    try {
+      writeFileSync(outside, 'ORIGINAL\n');
+      // A symlinked .mcp.json is refused by installHarness; the CLI used to
+      // report the refusal and still exit 0.
+      symlinkSync(outside, join(target, '.mcp.json'));
+
+      const r = await run(['install', '--harness', 'claude-code', '--no-index'], { cwd: target });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toMatch(/symbolic link|refus/i);
+      expect(r.stdout).not.toMatch(/installed Claude Code/);
+      expect(readFileSync(outside, 'utf8')).toBe('ORIGINAL\n');
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+      rmSync(outside, { force: true });
+    }
+  });
+
   it('mcp serve with no index exits 2', async () => {
     const r = await run(['mcp', 'serve', '--db', join(dir, 'missing.db')]);
     expect(r.code).toBe(2);

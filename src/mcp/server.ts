@@ -3,6 +3,7 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type Database from 'better-sqlite3';
 import { readVersion } from '../version.js';
 import {
@@ -38,17 +39,12 @@ export interface McpServeOptions {
 
 const DEFAULT_DB = '.deepindex.db';
 
-type ToolResult = {
-  content: Array<{ type: 'text'; text: string }>;
-  isError?: boolean;
-};
-
 /**
  * Shared envelope for every tool handler. A payload that carries an `error`
  * property is a failed lookup, so the protocol result must set `isError` —
  * otherwise clients treat `{ error: ... }` text as a successful call.
  */
-function toolResult(value: unknown): ToolResult {
+function toolResult(value: unknown): CallToolResult {
   const isError =
     typeof value === 'object' && value !== null && 'error' in value;
   return {

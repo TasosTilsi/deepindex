@@ -221,5 +221,21 @@ describe('install: the whole onboarding', () => {
     }
   });
 
+  it('does not prompt for a harness without a terminal, and installs none', async () => {
+    const repo = tempRepo();
+    try {
+      // A spawned process has a pipe, not a TTY. The interactive prompt must not
+      // block a non-interactive run; it must say how to choose instead.
+      const r = await run(['install', '--no-index'], repo);
+      expect(r.code).toBe(0);
+      expect(r.stdout).toMatch(/no terminal to choose a harness/);
+      expect(r.stdout).toMatch(/--harness <name>/);
+      expect(existsSync(join(repo, '.mcp.json'))).toBe(false);
+      expect(existsSync(join(repo, '.claude', 'settings.json'))).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   // The guidance file (CLAUDE.md / AGENTS.md) has its own suite: tests/install-guidance.test.ts.
 });

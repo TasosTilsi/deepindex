@@ -120,14 +120,16 @@ export function installClaudeSettings(projectRoot: string): {
   /** Set when the write was refused: a symbolic link, or a settings file that cannot be parsed. */
   refused?: string;
 } {
-  // --- MCP server → project-shareable root .mcp.json (DI-05b) ---
+  // --- Validate BOTH files before writing either one ---
+  // The settings write can refuse (unparseable JSONC), and it used to happen after
+  // `.mcp.json` had already been written, leaving a partial install behind. Parse
+  // both up front: a refusal must write nothing.
   mkdirSync(projectRoot, { recursive: true });
   const mcpJsonPath = join(projectRoot, '.mcp.json');
+  const claudeDir = join(projectRoot, '.claude');
+  const settingsPath = join(claudeDir, 'settings.json');
   const symlinkedMcp = refuseSymlinkedTarget(mcpJsonPath, projectRoot);
-  const symlinkedSettings = refuseSymlinkedTarget(
-    join(projectRoot, '.claude', 'settings.json'),
-    projectRoot
-  );
+  const symlinkedSettings = refuseSymlinkedTarget(settingsPath, projectRoot);
   if (symlinkedMcp || symlinkedSettings) {
     return {
       path: mcpJsonPath,
@@ -137,6 +139,25 @@ export function installClaudeSettings(projectRoot: string): {
       refused: symlinkedMcp ?? symlinkedSettings ?? '',
     };
   }
+
+  let settings: Settings = {};
+  if (existsSync(settingsPath)) {
+    try {
+      settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Settings;
+    } catch {
+      // This used to reset to `{}` and write, which replaced the whole file — every hook and
+      // setting the user had — with deepindex's four hooks. `deepindex install` got the guard;
+      // this writer, reached by `mcp install` and by the harness installer, did not.
+      return {
+        path: settingsPath,
+        mcpAdded: false,
+        hooksAdded: false,
+        restartRequired: false,
+        refused: `${settingsPath} is not valid JSON (JSONC or comments?). Refusing to replace it — fix or remove the file, then re-run.`,
+      };
+    }
+  }
+
   let mcp: { mcpServers?: Record<string, unknown> } = {};
   let mcpWritable = true;
   if (existsSync(mcpJsonPath)) {
@@ -158,27 +179,7 @@ export function installClaudeSettings(projectRoot: string): {
 
   // --- Hooks → .claude/settings.json (no mcpServers written here on fresh
   // installs — that entry moved to .mcp.json; pre-existing blocks untouched) ---
-  const claudeDir = join(projectRoot, '.claude');
-  const settingsPath = join(claudeDir, 'settings.json');
   mkdirSync(claudeDir, { recursive: true });
-
-  let settings: Settings = {};
-  if (existsSync(settingsPath)) {
-    try {
-      settings = JSON.parse(readFileSync(settingsPath, 'utf8')) as Settings;
-    } catch {
-      // This used to reset to `{}` and write, which replaced the whole file — every hook and
-      // setting the user had — with deepindex's four hooks. `deepindex install` got the guard;
-      // this writer, reached by `mcp install` and by the harness installer, did not.
-      return {
-        path: settingsPath,
-        mcpAdded: false,
-        hooksAdded: false,
-        restartRequired: false,
-        refused: `${settingsPath} is not valid JSON (JSONC or comments?). Refusing to replace it — fix or remove the file, then re-run.`,
-      };
-    }
-  }
 
   const hookSpecs: Array<{ event: string; hook: string; command: string; async?: boolean }> = [
     { event: 'SessionStart', hook: 'session-start', command: npxCommand('hook', 'session-start') },

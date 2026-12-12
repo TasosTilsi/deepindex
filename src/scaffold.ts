@@ -119,18 +119,18 @@ export function guardClaudeSettings(repoRoot: string): {
  *
  * Walks every component from `target` up to but not including `stopAt` (the trusted repository
  * root) and returns the message to show for the first symlink found, or null when the path is
- * safe (or absent). `stopAt` is optional for direct callers, but production callers pass the root
- * so the walk does not inspect parents the user legitimately controls — including the root
- * itself, which the user supplied and may legitimately have reached through a symlink.
+ * safe (or absent). `stopAt` is required: the walk must not inspect parents the user
+ * legitimately controls — including the root itself, which the user supplied and may
+ * legitimately have reached through a symlink.
  */
-export function refuseSymlinkedTarget(target: string, stopAt?: string): string | null {
+export function refuseSymlinkedTarget(target: string, stopAt: string): string | null {
   const absolute = resolve(target);
-  const stop = stopAt === undefined ? undefined : resolve(stopAt);
+  const stop = resolve(stopAt);
   let current = absolute;
   while (true) {
     // The root is user-supplied: stop before inspecting it, so invoking install through a
     // symlinked root path is not mistaken for a planted target.
-    if (stop !== undefined && current === stop) break;
+    if (current === stop) break;
     try {
       if (lstatSync(current).isSymbolicLink()) {
         return `${current} is a symbolic link — refusing to write through it. Remove it or point it at a real file inside the repository.`;

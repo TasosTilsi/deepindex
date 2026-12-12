@@ -13,6 +13,8 @@ export const NESTED_TYPE_KINDS: ReadonlySet<string> = new Set([
   'struct',
   'trait',
   'record',
+  /** Rust `impl` blocks contain methods outside the struct's own span. */
+  'impl',
 ]);
 
 /** Reference kinds that form call-graph edges (callers/callees/impact). */

@@ -2,6 +2,8 @@
 // payload carries the real session id, which the installer's command cannot
 // know in advance; ignoring it made every session write session-unknown.md.
 
+import { basename } from 'node:path';
+
 export interface HookPayload {
   sessionId?: string;
   event?: string;
@@ -41,4 +43,21 @@ export async function readHookStdin(stream: NodeJS.ReadStream = process.stdin): 
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as string));
   }
   return Buffer.concat(chunks).toString('utf8');
+}
+
+/** Read and parse the hook payload in one step (all hook verbs use this). */
+export async function readHookPayload(
+  stream: NodeJS.ReadStream = process.stdin
+): Promise<HookPayload> {
+  return parseHookPayload(await readHookStdin(stream));
+}
+
+/**
+ * A session id is attacker-influenced input: it is interpolated into a log
+ * file name. Keep it to a safe character set, drop any directory portion, and
+ * never let `.`/`..` survive as the whole name.
+ */
+export function safeSessionId(id: string): string {
+  const base = basename(id).replace(/[^A-Za-z0-9._-]/g, '_');
+  return !base || base === '.' || base === '..' ? 'unknown' : base;
 }

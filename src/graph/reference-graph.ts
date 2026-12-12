@@ -277,6 +277,7 @@ interface RefRow {
   kind: string;
   receiver: string | null;
   receiver_type: string | null;
+  from_symbol_id: number | null;
 }
 
 interface ResolvedSymbolRow {
@@ -294,30 +295,105 @@ interface ResolvedSymbolRow {
 /** Symbol kinds that declare a type whose methods can be receiver-resolved. */
 const TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'type', 'enum']);
 
-/** Members whose span sits inside a type-like symbol are not module-level declarations. */
-function nestedSymbolIds(symbols: readonly ResolvedSymbolRow[]): Set<number> {
+/** A symbol's 0-based, end-inclusive row span. The symbol table stores no columns. */
+interface LineSpan {
+  start_line: number;
+  end_line: number;
+}
+
+/** Whether `inner`'s row span sits inside `outer`'s. */
+function isWithinSpan(inner: LineSpan, outer: LineSpan): boolean {
+  return inner.start_line >= outer.start_line && inner.end_line <= outer.end_line;
+}
+
+/**
+ * Strict row-span containment, used to tell a local function from a member declared
+ * on the same row as its container. Without columns, two siblings declared on one line
+ * share the type's line span and must not be treated as containing each other.
+ */
+function strictlyWithinSpan(inner: LineSpan, outer: LineSpan): boolean {
+  return (
+    isWithinSpan(inner, outer) &&
+    (outer.start_line < inner.start_line || outer.end_line > inner.end_line)
+  );
+}
+
+/**
+ * Whether `symbol` is a DIRECT member of `container`: inside its span, not itself a
+ * type (inner classes stay resolvable), and not inside another non-container symbol
+ * declared inside the container (a local helper or nested function stays module-level
+ * for name matching, so calls to it resolve).
+ */
+function isDirectMember(
+  symbol: ResolvedSymbolRow,
+  container: ResolvedSymbolRow,
+  list: readonly ResolvedSymbolRow[]
+): boolean {
+  if (symbol.id === container.id) return false;
+  if (NESTED_TYPE_KINDS.has(symbol.kind)) return false;
+  if (!isWithinSpan(symbol, container)) return false;
+  return !list.some(
+    (other) =>
+      other.id !== symbol.id &&
+      other.id !== container.id &&
+      !NESTED_TYPE_KINDS.has(other.kind) &&
+      isWithinSpan(other, container) &&
+      strictlyWithinSpan(symbol, other)
+  );
+}
+
+/** Direct members of every type-like container. `byFile` is built once by the caller. */
+function nestedSymbolIds(
+  byFile: ReadonlyMap<number, readonly ResolvedSymbolRow[]>
+): Set<number> {
   const nested = new Set<number>();
-  const byFile = new Map<number, ResolvedSymbolRow[]>();
-  for (const symbol of symbols) {
-    const list = byFile.get(symbol.file_id);
-    if (list) list.push(symbol);
-    else byFile.set(symbol.file_id, [symbol]);
-  }
   for (const list of byFile.values()) {
-    const containers = list.filter((symbol) => NESTED_TYPE_KINDS.has(symbol.kind));
-    for (const container of containers) {
+    for (const container of list) {
+      if (!NESTED_TYPE_KINDS.has(container.kind)) continue;
       for (const symbol of list) {
-        if (
-          symbol.id !== container.id &&
-          symbol.start_line >= container.start_line &&
-          symbol.end_line <= container.end_line
-        ) {
-          nested.add(symbol.id);
-        }
+        if (isDirectMember(symbol, container, list)) nested.add(symbol.id);
       }
     }
   }
   return nested;
+}
+
+function directMembersOf(
+  container: ResolvedSymbolRow,
+  list: readonly ResolvedSymbolRow[]
+): ResolvedSymbolRow[] {
+  return list.filter((symbol) => isDirectMember(symbol, container, list));
+}
+
+/** Languages where a bare call inside a member names a direct member (implicit `this`). */
+const IMPLICIT_THIS_LANGUAGES: ReadonlySet<string> = new Set([
+  'c_sharp',
+  'kotlin',
+  'ruby',
+  'scala',
+]);
+
+/** Innermost type-like container of `symbol` in the same file. */
+function enclosingContainer(
+  symbol: ResolvedSymbolRow,
+  list: readonly ResolvedSymbolRow[]
+): ResolvedSymbolRow | undefined {
+  let best: ResolvedSymbolRow | undefined;
+  for (const container of list) {
+    if (container.id === symbol.id) continue;
+    if (!NESTED_TYPE_KINDS.has(container.kind)) continue;
+    if (!isWithinSpan(symbol, container)) continue;
+    const span = container.end_line - container.start_line;
+    const bestSpan = best === undefined ? Infinity : best.end_line - best.start_line;
+    if (
+      best === undefined ||
+      span < bestSpan ||
+      (span === bestSpan && container.start_line > best.start_line)
+    ) {
+      best = container;
+    }
+  }
+  return best;
 }
 
 /** Kinds that can be the member named by a receiver-typed access (`s.run`). */
@@ -428,9 +504,7 @@ function findReceiverMethod(
     return pool.length === 1 ? pool[0]! : null;
   }
 
-  const nested = candidates.filter(
-    (symbol) => symbol.start_line >= type.start_line && symbol.end_line <= type.end_line
-  );
+  const nested = candidates.filter((symbol) => isWithinSpan(symbol, type));
   return nested.length === 1 ? nested[0]! : null;
 }
 
@@ -459,7 +533,7 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     .all() as ResolvedSymbolRow[];
   const refs = db
     .prepare(
-      `SELECT id, file_id, name, kind, receiver, receiver_type
+      `SELECT id, file_id, name, kind, receiver, receiver_type, from_symbol_id
          FROM symbol_refs
         ORDER BY id`
     )
@@ -480,19 +554,24 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
 
   // Name-based resolution only considers module-level symbols: a free call must never
   // bind to a class/type member. `byFile` keeps every symbol so receiver-typed lookups
-  // (`findReceiverMethod`) can still find the member.
-  const nested = nestedSymbolIds(symbols);
-  const byName = new Map<string, ResolvedSymbolRow[]>();
-  const byNameAndFile = new Map<string, Map<number, ResolvedSymbolRow[]>>();
-  const exportedByName = new Map<string, ResolvedSymbolRow[]>();
+  // (`findReceiverMethod`) can still find the member; `byId` lets a bare implicit-`this`
+  // call find the type member its enclosing symbol belongs to.
   const byFile = new Map<number, ResolvedSymbolRow[]>();
+  const byId = new Map<number, ResolvedSymbolRow>();
   const languageByFile = new Map<number, string | null>();
   for (const file of fileRows) languageByFile.set(file.id, file.language);
   for (const symbol of symbols) {
     const inFile = byFile.get(symbol.file_id);
     if (inFile) inFile.push(symbol);
     else byFile.set(symbol.file_id, [symbol]);
+    byId.set(symbol.id, symbol);
+  }
+  const nested = nestedSymbolIds(byFile);
 
+  const byName = new Map<string, ResolvedSymbolRow[]>();
+  const byNameAndFile = new Map<string, Map<number, ResolvedSymbolRow[]>>();
+  const exportedByName = new Map<string, ResolvedSymbolRow[]>();
+  for (const symbol of symbols) {
     if (nested.has(symbol.id)) continue; // module-level indexes only
 
     const named = byName.get(symbol.name);
@@ -545,37 +624,65 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     for (const ref of refs) {
       const imported = importsByFile.get(ref.file_id);
 
-      // 1. Receiver-typed member call. This runs before the same-file rule: a free
-      //    `run()` beside `s.run()` must not capture a member access as exact. When
-      //    the receiver rule cannot uniquely name the member, the ref is left
-      //    unresolved rather than guessed against an unrelated free function.
-      if (ref.receiver_type) {
-        const types = (byName.get(ref.receiver_type) ?? []).filter(
-          (symbol) =>
-            TYPE_KINDS.has(symbol.kind) &&
-            (symbol.file_id === ref.file_id
-              ? true
-              : imported?.has(symbol.file_id) === true && symbol.exported === 1)
-        );
-        if (types.length === 1) {
-          const cacheKey = `${types[0]!.id}:${ref.name}`;
-          let method = receiverMethodCache.get(cacheKey);
-          if (method === undefined) {
-            method = findReceiverMethod(ref, types[0]!, byFile, languageByFile);
-            receiverMethodCache.set(cacheKey, method);
+      // 0. Implicit `this`: a bare call inside a type member names a direct member of
+      //    that type. The member is still excluded from the name indexes below, so a
+      //    free call elsewhere cannot bind to it; only the enclosing type resolves it.
+      if (
+        ref.kind === 'call' &&
+        !ref.receiver &&
+        !ref.receiver_type &&
+        IMPLICIT_THIS_LANGUAGES.has(languageByFile.get(ref.file_id) ?? '')
+      ) {
+        const from = ref.from_symbol_id === null ? undefined : byId.get(ref.from_symbol_id);
+        const list = byFile.get(ref.file_id);
+        const container = from && list ? enclosingContainer(from, list) : undefined;
+        if (container && list) {
+          const members = directMembersOf(container, list).filter(
+            (member) => member.name === ref.name && kindCompatibleForExact('call', member.kind)
+          );
+          if (members.length === 1) {
+            resolve(ref.id, members[0]!.id, 'heuristic');
+            continue;
           }
-          if (method) {
-            resolve(ref.id, method.id, 'heuristic');
+          // Overloads: the graph cannot pick one, and falling through would bind an
+          // unrelated free function instead.
+          if (members.length > 1) {
+            resolve(ref.id, null, 'unresolved');
             continue;
           }
         }
-        resolve(ref.id, null, 'unresolved');
-        continue;
-      } else if (ref.receiver) {
-        // A member access whose receiver type could not be derived (a compound
-        // annotation such as `A | B`, or a non-`this`/`self` receiver with no
-        // annotation) is not a free call. Name matching could bind it to an unrelated
-        // same-named symbol, so it stays unresolved rather than guessed.
+      }
+
+      // 1. Receiver-typed member call. This runs before the same-file rule: a free
+      //    `run()` beside `s.run()` must not capture a member access as exact. When
+      //    the receiver rule cannot uniquely name the member, the ref is left
+      //    unresolved rather than guessed against an unrelated free function. The
+      //    same holds for a member access whose receiver type could not be derived
+      //    (a compound annotation such as `A | B`, or a non-`this`/`self` receiver
+      //    with no annotation): name matching could bind it to an unrelated
+      //    same-named symbol, so it stays unresolved.
+      if (ref.receiver_type || ref.receiver) {
+        if (ref.receiver_type) {
+          const types = (byName.get(ref.receiver_type) ?? []).filter(
+            (symbol) =>
+              TYPE_KINDS.has(symbol.kind) &&
+              (symbol.file_id === ref.file_id
+                ? true
+                : imported?.has(symbol.file_id) === true && symbol.exported === 1)
+          );
+          if (types.length === 1) {
+            const cacheKey = `${types[0]!.id}:${ref.name}`;
+            let method = receiverMethodCache.get(cacheKey);
+            if (method === undefined) {
+              method = findReceiverMethod(ref, types[0]!, byFile, languageByFile);
+              receiverMethodCache.set(cacheKey, method);
+            }
+            if (method) {
+              resolve(ref.id, method.id, 'heuristic');
+              continue;
+            }
+          }
+        }
         resolve(ref.id, null, 'unresolved');
         continue;
       } else {

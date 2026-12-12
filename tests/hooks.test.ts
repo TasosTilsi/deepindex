@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, symlinkSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -98,33 +98,6 @@ describe('hooks', () => {
 
   // The installed UserPromptSubmit/PostToolUse commands pass no prompt/tool
   // argv — the data arrives on stdin, so the CLI must read it there.
-  function runCliHook(
-    args: string[],
-    stdin: string
-  ): Promise<{ code: number | null; stdout: string; stderr: string }> {
-    return new Promise((resolveRun) => {
-      const tsx = resolve(process.cwd(), 'node_modules/.bin/tsx');
-      const cli = resolve(process.cwd(), 'src/cli.ts');
-      const child = spawn(tsx, [cli, ...args], {
-        cwd: tmpDir,
-        env: { ...process.env, DEEPINDEX_MODEL_CACHE_DIR: join(tmpDir, '.empty-model-cache') },
-      });
-      let stdout = '';
-      let stderr = '';
-      child.stdout.on('data', (d) => (stdout += d.toString()));
-      child.stderr.on('data', (d) => (stderr += d.toString()));
-      child.on('close', (code) => resolveRun({ code, stdout, stderr }));
-      // A spawn failure (missing tsx, EACCES) emits 'error' and no 'close'; settle so the
-      // test fails fast with the message instead of hanging until the suite timeout. The
-      // stdin write can then fail with EPIPE, which must not become an unhandled error.
-      child.on('error', (err) =>
-        resolveRun({ code: -1, stdout, stderr: `${stderr}\n${err.message}` })
-      );
-      child.stdin.on('error', () => {});
-      child.stdin.end(stdin);
-    });
-  }
-
   it('parses prompt and tool name from hook stdin', () => {
     expect(
       parseHookPayload(
@@ -139,16 +112,18 @@ describe('hooks', () => {
   });
 
   it('uses the prompt and tool name from stdin in the installed hook commands', async () => {
-    const prompt = await runCliHook(
-      ['hook', 'user-prompt-submit', '--repo', FIXTURE, '--db', dbPath],
+    const prompt = await runHook(
+      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath],
+      tmpDir,
       JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'counter loop', session_id: 's1' })
     );
     expect(prompt.code).toBe(0);
     const payload = JSON.parse(prompt.stdout) as { topFiles: string[] };
     expect(payload.topFiles.length).toBeGreaterThan(0);
 
-    const tool = await runCliHook(
-      ['hook', 'post-tool-use', '--repo', FIXTURE, '--db', dbPath],
+    const tool = await runHook(
+      ['post-tool-use', '--repo', FIXTURE, '--db', dbPath],
+      tmpDir,
       JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Read', session_id: 's1' })
     );
     expect(tool.code).toBe(0);
@@ -158,8 +133,9 @@ describe('hooks', () => {
   // The explicit-flag guard is load-bearing for the OpenCode argv path: when a
   // flag is present the CLI must NOT let a conflicting stdin payload win.
   it('explicit --tool wins over a conflicting stdin tool_name', async () => {
-    const tool = await runCliHook(
-      ['hook', 'post-tool-use', '--repo', FIXTURE, '--db', dbPath, '--tool', 'Edit'],
+    const tool = await runHook(
+      ['post-tool-use', '--repo', FIXTURE, '--db', dbPath, '--tool', 'Edit'],
+      tmpDir,
       JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Read', session_id: 's1' })
     );
     expect(tool.code).toBe(0);
@@ -170,8 +146,9 @@ describe('hooks', () => {
   it('explicit --task wins over a conflicting stdin prompt', async () => {
     // "counter loop" matches the fixture graph; the stdin prompt matches
     // nothing. Non-empty topFiles therefore proves the flag was used.
-    const prompt = await runCliHook(
-      ['hook', 'user-prompt-submit', '--repo', FIXTURE, '--db', dbPath, '--task', 'counter loop'],
+    const prompt = await runHook(
+      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath, '--task', 'counter loop'],
+      tmpDir,
       JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'zzz_no_such_term', session_id: 's1' })
     );
     expect(prompt.code).toBe(0);
@@ -389,6 +366,9 @@ function runHook(
     child.stderr.on('data', (d) => (stderr += d.toString()));
     child.on('close', (code) => resolveRun({ code, stdout, stderr }));
     child.on('error', (err) => resolveRun({ code: -1, stdout, stderr: stderr + '\n' + err.message }));
+    // A spawn/exit race can make the stdin write fail with EPIPE; that must not
+    // become an unhandled error in the test process.
+    child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
 }
@@ -448,6 +428,63 @@ describe('hook stdin payload', () => {
       const r = await runHook(['session-end', '--session', 'flag-id', '--summary', 'from flag'], cwd, '');
       expect(r.code).toBe(0);
       expect(existsSync(join(cwd, '.deepindex', 'session-flag-id.md'))).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('post-tool-use reads the stdin session id even when --tool is present', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-toolsession-'));
+    try {
+      const r = await runHook(
+        ['post-tool-use', '--tool', 'Edit'],
+        cwd,
+        '{"session_id":"stdin-session","hook_event_name":"PostToolUse"}'
+      );
+      expect(r.code).toBe(0);
+      const log = readFileSync(join(cwd, '.deepindex', 'tool-use.log'), 'utf8').trim();
+      expect(JSON.parse(log)).toMatchObject({ sessionId: 'stdin-session', tool: 'Edit' });
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses to append through a symlinked tool-use.log', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-symlink-'));
+    const outside = join(tmpdir(), `deepindex-hook-victim-${Date.now()}.log`);
+    try {
+      writeFileSync(outside, 'ORIGINAL\n');
+      mkdirSync(join(cwd, '.deepindex'), { recursive: true });
+      symlinkSync(outside, join(cwd, '.deepindex', 'tool-use.log'));
+
+      const r = await runHook(
+        ['post-tool-use', '--tool', 'Edit'],
+        cwd,
+        '{"session_id":"s1","hook_event_name":"PostToolUse"}'
+      );
+
+      expect(r.code).not.toBe(0);
+      expect(r.stderr).toMatch(/symbolic link|refus/i);
+      expect(readFileSync(outside, 'utf8')).toBe('ORIGINAL\n');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(outside, { force: true });
+    }
+  });
+
+  it('sanitizes a session id so it cannot escape the log directory', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-traversal-'));
+    try {
+      const r = await runHook(
+        ['session-end'],
+        cwd,
+        '{"session_id":"x/../../README","hook_event_name":"SessionEnd","summary":"work"}'
+      );
+      expect(r.code).toBe(0);
+      expect(existsSync(join(cwd, 'README.md'))).toBe(false);
+      expect(existsSync(join(cwd, '.deepindex', 'session-README.md'))).toBe(true);
+      const entries = readdirSync(join(cwd, '.deepindex'));
+      expect(entries).toEqual(['session-README.md']);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }

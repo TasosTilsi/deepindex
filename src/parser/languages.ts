@@ -1,4 +1,13 @@
-export type NormalizedKind = 'class' | 'method' | 'interface' | 'type' | 'enum' | 'const' | 'unknown';
+export type NormalizedKind =
+  | 'class'
+  | 'method'
+  | 'interface'
+  | 'type'
+  | 'enum'
+  | 'const'
+  /** Rust `impl` block: a member container, but not a type a receiver can name. */
+  | 'impl'
+  | 'unknown';
 
 /**
  * Node types that denote a call or construction across the vendored grammars. Used when a
@@ -165,7 +174,10 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'struct_item': 'class',
       'enum_item': 'enum',
       'function_item': 'method',
-      'impl_item': 'method',
+      // Methods live inside the impl block, not inside the struct's span. Keeping
+      // `impl` as its own member container lets a free call skip them while
+      // leaving `impl` out of receiver-type lookup (it is not a type).
+      'impl_item': 'impl',
     },
     nameFields: ['name'],
     callNodes: ['call_expression', 'macro_invocation'],

@@ -863,13 +863,19 @@ function finalReferenceNode(
 }
 
 /** Text before the final separator of a member/path callee (`obj` in `obj?.run()`). */
-function extractReceiver(node: SyntaxNode, call: SyntaxNode): string | undefined {
-  const callee = calleeNode(call, CALLEE_FIELDS);
+function receiverBefore(callee: SyntaxNode | null, node: SyntaxNode): string | undefined {
   if (callee && !sameNode(callee, node) && callee.text.endsWith(node.text)) {
     const prefix = callee.text.slice(0, callee.text.length - node.text.length);
     const receiver = prefix.replace(/(?:\\|::|\?\.|->|\.)+\s*$/, '').trim();
     if (receiver) return receiver;
   }
+  return undefined;
+}
+
+function extractReceiver(node: SyntaxNode, call: SyntaxNode): string | undefined {
+  const callee = calleeNode(call, CALLEE_FIELDS);
+  const fromCallee = receiverBefore(callee, node);
+  if (fromCallee) return fromCallee;
   // Java's `method_invocation` keeps the receiver in an `object` field instead of inside
   // the callee text (`name` is the bare method name). Go selectors have no `object` field
   // (the callee text covers them), so this is a fallback only.
@@ -899,7 +905,9 @@ function classifyReference(
     const name = ancestor.childForFieldName('name');
     if (name && isAncestorOrSelf(name, node)) {
       const finalName = finalReferenceNode(name, referenceTypes);
-      return finalName && sameNode(finalName, node) ? { kind: 'jsx' } : { kind: 'reference' };
+      return finalName && sameNode(finalName, node)
+        ? { kind: 'jsx', receiver: receiverBefore(name, node) }
+        : { kind: 'reference' };
     }
   }
 
@@ -914,7 +922,9 @@ function classifyReference(
         return { kind: 'reference' };
       }
       const finalName = constructed ? finalReferenceNode(constructed, referenceTypes) : null;
-      return finalName && sameNode(finalName, node) ? { kind: 'new' } : { kind: 'reference' };
+      return finalName && sameNode(finalName, node)
+        ? { kind: 'new', receiver: receiverBefore(constructed, node) }
+        : { kind: 'reference' };
     }
     if (callTypes.has(ancestor.type) && isInCallee(node, ancestor, CALLEE_FIELDS)) {
       const callee = calleeNode(ancestor, CALLEE_FIELDS);
@@ -959,7 +969,7 @@ function classifyReference(
  *  Pointer/reference/nullability wrappers used by Go, Rust, C++ and Kotlin are peeled. */
 function normalizeTypeName(text: string): string | undefined {
   let trimmed = text.trim();
-  if (/[|<>[\]{},()]|=>/.test(trimmed)) return undefined;
+  if (/[|<>[\]{},()]/.test(trimmed)) return undefined;
   trimmed = trimmed
     // A TypeScript/Swift annotation node carries its leading colon (`: Service`).
     .replace(/^(?::\s*|const\s+|mut\s+|ref\s+|&mut\s+|&\s*|\*\s*)+/, '')

@@ -307,6 +307,27 @@ describe('reference extraction', () => {
     );
   });
 
+  it('records the qualifier of a namespaced construction as the receiver', async () => {
+    const { references } = await parseFile('a.ts', 'const x = new lib.Widget();\n', '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Widget', kind: 'new', receiver: 'lib' })
+    );
+    // The qualifier itself stays a plain reference, never a construction.
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'lib', kind: 'reference' })
+    );
+  });
+
+  it('records the qualifier of a namespaced JSX member as the receiver', async () => {
+    const { references } = await parseFile('a.jsx', 'const x = <lib.Widget />;\n', '.jsx');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Widget', kind: 'jsx', receiver: 'lib' })
+    );
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'lib', kind: 'reference' })
+    );
+  });
+
   it('keeps JSX attribute expressions and skips the attribute name', async () => {
     const { references } = await parseFile(
       'a.jsx',
