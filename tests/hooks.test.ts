@@ -147,6 +147,30 @@ describe('hooks', () => {
     expect(tool.code).toBe(0);
     expect(tool.stdout).toContain('captured tool use: Read');
   });
+
+  // The explicit-flag guard is load-bearing for the OpenCode argv path: when a
+  // flag is present the CLI must NOT let a conflicting stdin payload win.
+  it('explicit --tool wins over a conflicting stdin tool_name', async () => {
+    const tool = await runCliHook(
+      ['hook', 'post-tool-use', '--repo', FIXTURE, '--db', dbPath, '--tool', 'Edit'],
+      JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Read', session_id: 's1' })
+    );
+    expect(tool.code).toBe(0);
+    expect(tool.stdout).toContain('captured tool use: Edit');
+    expect(tool.stdout).not.toContain('captured tool use: Read');
+  });
+
+  it('explicit --task wins over a conflicting stdin prompt', async () => {
+    // "counter loop" matches the fixture graph; the stdin prompt matches
+    // nothing. Non-empty topFiles therefore proves the flag was used.
+    const prompt = await runCliHook(
+      ['hook', 'user-prompt-submit', '--repo', FIXTURE, '--db', dbPath, '--task', 'counter loop'],
+      JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'zzz_no_such_term', session_id: 's1' })
+    );
+    expect(prompt.code).toBe(0);
+    const payload = JSON.parse(prompt.stdout) as { topFiles: string[] };
+    expect(payload.topFiles.length).toBeGreaterThan(0);
+  });
 });
 
 describe('sessionStart auto-chain (HOOK-04, D-26c/D-29)', () => {
