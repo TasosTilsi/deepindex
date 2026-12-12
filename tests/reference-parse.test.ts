@@ -789,3 +789,100 @@ describe('binding positions', () => {
     );
   });
 });
+
+describe('parameter and local binding collection', () => {
+  async function bindingNames(path: string, source: string, ext: string): Promise<string[]> {
+    const { bindings } = await parseFile(path, source, ext);
+    return bindings.map((binding) => binding.name);
+  }
+
+  it('collects Go grouped parameters, var specs and range variables', async () => {
+    const names = await bindingNames(
+      'a.go',
+      [
+        'package main',
+        '',
+        'func caller(a, helper int, xs []int) {',
+        '\tvar p, q int',
+        '\tvar r, s = 1, 2',
+        '\tfor _, item := range xs {',
+        '\t\t_ = p + q + r + s + item',
+        '\t}',
+        '}',
+        '',
+      ].join('\n'),
+      '.go'
+    );
+    expect(names).toEqual(
+      expect.arrayContaining(['a', 'helper', 'xs', 'p', 'q', 'r', 's', 'item'])
+    );
+    expect(names).not.toContain('_');
+  });
+
+  it('collects Rust for/if-let/match bindings without constants or variants', async () => {
+    const names = await bindingNames(
+      'a.rs',
+      [
+        'fn caller(xs: Vec<i32>, opt: Option<i32>) {',
+        '    for helper in xs { helper; }',
+        '    if let Some(item) = opt { item; }',
+        '    match opt { Some(found) => found, None => 0 };',
+        '}',
+      ].join('\n'),
+      '.rs'
+    );
+    expect(names).toEqual(
+      expect.arrayContaining(['xs', 'opt', 'helper', 'item', 'found'])
+    );
+    expect(names).not.toContain('Some');
+    expect(names).not.toContain('None');
+  });
+
+  it('collects C and C++ local declarations', async () => {
+    const cNames = await bindingNames(
+      'a.c',
+      'int caller() { int helper = 1; int a, b; helper = a; return b; }\n',
+      '.c'
+    );
+    expect(cNames).toEqual(expect.arrayContaining(['helper', 'a', 'b']));
+
+    const cppNames = await bindingNames(
+      'a.cpp',
+      'int caller() { auto helper = 1; return helper; }\n',
+      '.cpp'
+    );
+    expect(cppNames).toEqual(expect.arrayContaining(['helper']));
+  });
+
+  it('collects Kotlin, Scala and Ruby parameters and locals', async () => {
+    const kotlin = await bindingNames(
+      'a.kt',
+      'fun caller(param: Int) { val helper = 1; val (a, b) = pair; helper; }\n',
+      '.kt'
+    );
+    expect(kotlin).toEqual(expect.arrayContaining(['param', 'helper', 'a', 'b']));
+
+    const scala = await bindingNames(
+      'a.scala',
+      'def caller(param: Int) = { val helper = 1; helper }\n',
+      '.scala'
+    );
+    expect(scala).toEqual(expect.arrayContaining(['param', 'helper']));
+
+    const ruby = await bindingNames(
+      'a.rb',
+      'def caller(param, other = 1, *rest, **kw, &blk)\n  param\nend\n',
+      '.rb'
+    );
+    expect(ruby).toEqual(expect.arrayContaining(['param', 'other', 'rest', 'kw', 'blk']));
+  });
+
+  it('does not bind a C# type-only parameter', async () => {
+    const { bindings } = await parseFile(
+      'a.cs',
+      'abstract class A { abstract int F(MyType); }\n',
+      '.cs'
+    );
+    expect(bindings.map((binding) => binding.name)).not.toContain('MyType');
+  });
+});

@@ -151,4 +151,35 @@ describe('upgrading a store written by an older deepindex', () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('cascades local bindings when their symbol or file is deleted', () => {
+    const db = initDb(':memory:');
+    try {
+      db.prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts', 'h', 1, 1)").run();
+      const fileId = (db.prepare('SELECT id FROM files').get() as { id: number }).id;
+      const insertSymbol = db.prepare(
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported)
+         VALUES (?, ?, 'function', 0, 1, 1)`
+      );
+      const insertBinding = db.prepare(
+        'INSERT INTO local_bindings (symbol_id, name, start_line, end_line) VALUES (?, ?, 0, 0)'
+      );
+      const bindingCount = (): number =>
+        (db.prepare('SELECT COUNT(*) AS c FROM local_bindings').get() as { c: number }).c;
+
+      const symbolId = Number(insertSymbol.run(fileId, 'first').lastInsertRowid);
+      insertBinding.run(symbolId, 'x');
+      expect(bindingCount()).toBe(1);
+      db.prepare('DELETE FROM symbols WHERE id = ?').run(symbolId);
+      expect(bindingCount()).toBe(0);
+
+      const secondId = Number(insertSymbol.run(fileId, 'second').lastInsertRowid);
+      insertBinding.run(secondId, 'y');
+      expect(bindingCount()).toBe(1);
+      db.prepare('DELETE FROM files WHERE id = ?').run(fileId);
+      expect(bindingCount()).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
 });

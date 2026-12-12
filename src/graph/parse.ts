@@ -1444,6 +1444,14 @@ const BINDING_NAME_NODE_TYPES: ReadonlySet<string> = new Set([
   'shorthand_property_identifier_pattern',
 ]);
 
+/** Parameter lists whose direct identifier children are the bound names. */
+const DIRECT_PARAMETER_LISTS: ReadonlySet<string> = new Set([
+  'parameters',
+  'method_parameters', // Ruby
+  'block_parameters', // Ruby `|x|`
+  'lambda_parameters',
+]);
+
 /** Parameter-like nodes whose `name`/`pattern`/`declarator` field holds the binding. */
 const PARAMETER_BINDING_NODE_TYPES: ReadonlySet<string> = new Set([
   'required_parameter',
@@ -1460,6 +1468,19 @@ const PARAMETER_BINDING_NODE_TYPES: ReadonlySet<string> = new Set([
   'catch_formal_parameter',
   'inferred_parameter',
   'lambda_parameter',
+  // Ruby keyword/splat/block parameters.
+  'splat_parameter',
+  'hash_splat_parameter',
+  'block_parameter',
+  'keyword_parameter',
+]);
+
+/** Rust nodes whose `pattern` field binds names (for/if-let/match/let). */
+const RUST_PATTERN_NODE_TYPES: ReadonlySet<string> = new Set([
+  'for_expression',
+  'let_condition',
+  'match_arm',
+  'let_declaration',
 ]);
 
 /** Whether `node` is the bound name (or the bound name inside a pattern) of `target`. */
@@ -1473,8 +1494,38 @@ function isWithinBindingTarget(target: SyntaxNode, node: SyntaxNode): boolean {
   return node.type === 'identifier' || node.type === 'simple_identifier';
 }
 
+/** Whether `node` is one of the consecutive leading identifiers of a grouped name list. */
+function isLeadingIdentifierOf(node: SyntaxNode, parent: SyntaxNode): boolean {
+  if (node.type !== 'identifier') return false;
+  for (const child of parent.namedChildren) {
+    if (sameNode(child, node)) return true;
+    // The first non-identifier child is the type/initializer; names end there.
+    if (child.type !== 'identifier') return false;
+  }
+  return false;
+}
+
 /** The bound name of a parameter node, across the vendored grammars. */
 function isParameterBinding(node: SyntaxNode, parent: SyntaxNode): boolean {
+  // Go groups names before one type: `a, b int` has a `name` field for only `a`.
+  if (
+    parent.type === 'parameter_declaration' &&
+    parent.childForFieldName('declarator') === null
+  ) {
+    return isLeadingIdentifierOf(node, parent);
+  }
+  // C# type-only parameters (`abstract int F(MyType);`) expose the type as `name`.
+  // They bind nothing; a real parameter always carries a `type` field.
+  if (parent.type === 'parameter') {
+    const nameField = parent.childForFieldName('name');
+    if (
+      nameField &&
+      parent.childForFieldName('type') === null &&
+      parent.childForFieldName('pattern') === null
+    ) {
+      return false;
+    }
+  }
   const target =
     parent.childForFieldName('name') ??
     parent.childForFieldName('pattern') ??
@@ -1485,6 +1536,16 @@ function isParameterBinding(node: SyntaxNode, parent: SyntaxNode): boolean {
     (node.type === 'identifier' || node.type === 'simple_identifier') &&
     parent.namedChildren.some((child) => sameNode(child, node))
   );
+}
+
+/** The nearest Rust pattern owner decides whether `node` is a binding. */
+function rustPatternBinding(node: SyntaxNode): boolean | undefined {
+  for (let cur: SyntaxNode | null = node.parent; cur; cur = cur.parent) {
+    if (!RUST_PATTERN_NODE_TYPES.has(cur.type)) continue;
+    const pattern = cur.childForFieldName('pattern');
+    return pattern ? isWithinBindingTarget(pattern, node) : false;
+  }
+  return undefined;
 }
 
 /**
@@ -1499,22 +1560,42 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   const pattern = patternBinding(node);
   if (pattern !== undefined) return pattern;
 
+  const rustPattern = rustPatternBinding(node);
+  if (rustPattern !== undefined) {
+    // In a Rust pattern an uppercase identifier is a constant/unit variant, not a binding.
+    return rustPattern && !/^[A-Z]/.test(node.text);
+  }
+
   const parent = node.parent;
   if (!parent) return false;
 
-  // Python's bare `parameters` lists identifier children directly.
-  if (parent.type === 'parameters' && node.type === 'identifier') return true;
+  // Python/Ruby bare parameter lists hold identifier children directly.
+  if (DIRECT_PARAMETER_LISTS.has(parent.type)) return true;
   if (PARAMETER_BINDING_NODE_TYPES.has(parent.type)) return isParameterBinding(node, parent);
-  if (parent.type === 'lambda_parameters') return node.type === 'identifier';
 
   if (parent.type === 'variable_declarator') {
     return sameNode(parent.childForFieldName('name'), node);
   }
   if (parent.type === 'var_spec') {
-    return sameNode(parent.childForFieldName('name'), node);
+    // Go groups names before one type/initializer: `var a, b int`.
+    return isLeadingIdentifierOf(node, parent);
   }
-  // Rust `let helper = ...` and `if let Some(x) = ...` bind through a pattern.
-  if (parent.type === 'let_declaration') {
+  // C/C++ locals: `int helper = 1;` and `int a, b;`.
+  if (parent.type === 'init_declarator') {
+    const target = parent.childForFieldName('declarator');
+    return target ? isWithinBindingTarget(target, node) : false;
+  }
+  if (parent.type === 'declaration') {
+    return (
+      node.type === 'identifier' && parent.namedChildren.some((child) => sameNode(child, node))
+    );
+  }
+  // Kotlin `val`/`var` declarations, including destructured `val (a, b)`.
+  if (parent.type === 'variable_declaration') {
+    return parent.namedChildren.some((child) => sameNode(child, node));
+  }
+  // Scala `val`/`var` patterns.
+  if (parent.type === 'val_definition' || parent.type === 'var_definition') {
     const target = parent.childForFieldName('pattern');
     return target ? isWithinBindingTarget(target, node) : false;
   }
@@ -1522,9 +1603,17 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   if (parent.type === 'assignment') {
     return node.type === 'identifier' && sameNode(parent.childForFieldName('left'), node);
   }
-  // Go `x := ...` binds the left-hand identifiers.
-  if (parent.type === 'expression_list' && parent.parent?.type === 'short_var_declaration') {
-    return sameNode(parent.parent.childForFieldName('left'), parent);
+  // Go `x := ...` / `_, helper := range ...` bind the left-hand identifiers.
+  if (parent.type === 'expression_list') {
+    const container = parent.parent;
+    if (!container) return false;
+    if (
+      container.type === 'short_var_declaration' ||
+      container.type === 'range_clause'
+    ) {
+      return sameNode(container.childForFieldName('left'), parent);
+    }
+    return false;
   }
   if (parent.type === 'catch_clause') {
     return sameNode(parent.childForFieldName('parameter'), node);

@@ -677,9 +677,14 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
       //    enclosing symbol is a local usage, never a call to a same-named
       //    function. This runs before every name-matching rule (including the
       //    implicit-`this` member rule) so a shadowed name cannot bind anywhere.
-      //    Receiver-qualified occurrences follow the receiver rule instead: a
-      //    local named like the member does not make `s.foo()` a local call.
+      //    Value bindings do not shadow TYPE names in TS/Java/C#/Rust, so `type`
+      //    occurrences keep resolving. Receiver-qualified occurrences follow the
+      //    receiver rule instead: a local named like the member does not make
+      //    `s.foo()` a local call. Scope is intentionally per owning symbol, so
+      //    lexical capture from an outer symbol is not modelled (and a block
+      //    binding is treated as shadowing the whole owner).
       if (
+        ref.kind !== 'type' &&
         !ref.receiver &&
         !ref.receiver_type &&
         ref.from_symbol_id !== null &&

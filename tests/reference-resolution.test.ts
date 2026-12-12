@@ -951,6 +951,167 @@ describe('deterministic reference resolution', () => {
       confidence: 'exact',
     });
   });
+
+  it('leaves a call shadowed by a Go grouped parameter unresolved', async () => {
+    const repo = await makeRepo({
+      'main.go': [
+        'package main',
+        '',
+        'func helper() {}',
+        '',
+        'func caller(a, helper int) { helper() }',
+        '',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('main.go', 'caller');
+    const callRef = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(repo.fileId('main.go'));
+    expect(callRef).toMatchObject({ target: null, confidence: 'unresolved' });
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('leaves a call shadowed by a Go range variable unresolved', async () => {
+    const repo = await makeRepo({
+      'main.go': [
+        'package main',
+        '',
+        'func helper() {}',
+        '',
+        'func caller(xs []int) {',
+        '\tfor _, helper := range xs {',
+        '\t\thelper()',
+        '\t}',
+        '}',
+        '',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('main.go', 'caller');
+    const callRef = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(repo.fileId('main.go'));
+    expect(callRef).toMatchObject({ target: null, confidence: 'unresolved' });
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('leaves calls shadowed by Rust for/if-let/match bindings unresolved', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'pub fn item() {}',
+        'pub fn found() {}',
+        'pub fn other() {}',
+        'pub fn caller(xs: Vec<i32>, opt: Option<i32>) {',
+        '    for item in xs { item(); }',
+        '    if let Some(found) = opt { found(); }',
+        '    match opt { Some(other) => other(), None => 0 };',
+        '}',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('a.rs', 'caller');
+    const rows = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE name IN ('item', 'found', 'other') AND kind = 'call'`
+      )
+      .all() as Array<{ target: number | null; confidence: string }>;
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row).toMatchObject({ target: null, confidence: 'unresolved' });
+    }
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('leaves calls shadowed by C/C++ locals unresolved', async () => {
+    const repo = await makeRepo({
+      'a.c': [
+        'int helper(void) { return 1; }',
+        'int caller(void) { int helper = 2; return helper(); }',
+        'int caller2(void) { int a, helper; a = 0; return helper(); }',
+      ].join('\n'),
+      'b.cpp': [
+        'int helper() { return 1; }',
+        'int caller() { auto helper = 2; return helper(); }',
+      ].join('\n'),
+    });
+
+    const rows = repo.db
+      .prepare(
+        `SELECT f.path AS path, r.target_symbol_id AS target, r.confidence
+           FROM symbol_refs r JOIN files f ON f.id = r.file_id
+          WHERE r.name = 'helper' AND r.kind = 'call'`
+      )
+      .all() as Array<{ path: string; target: number | null; confidence: string }>;
+    expect(rows).toHaveLength(3);
+    for (const row of rows) {
+      expect(row).toMatchObject({ target: null, confidence: 'unresolved' });
+    }
+  });
+
+  it('does not let a value binding shadow a type reference', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export class Widget {}',
+        'export function caller(Widget) { const w: Widget = new Widget(); return w; }',
+      ].join('\n'),
+    });
+
+    const widget = repo.symbolId('a.ts', 'Widget');
+    const rows = repo.db
+      .prepare(
+        `SELECT kind, target_symbol_id AS target, confidence
+           FROM symbol_refs WHERE name = 'Widget' ORDER BY id`
+      )
+      .all() as Array<{ kind: string; target: number | null; confidence: string }>;
+
+    expect(rows.find((row) => row.kind === 'type')).toMatchObject({
+      target: widget,
+      confidence: 'exact',
+    });
+    // The value-space construction is the parameter, so it must not bind the class.
+    expect(rows.find((row) => row.kind === 'new')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
+  it('removes stale local bindings when a re-parse drops the binding', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller(shadow) { return helper(); }',
+      ].join('\n'),
+    });
+    const bindingsForCaller = (): Array<{ name: string }> =>
+      repo.db
+        .prepare(
+          `SELECT lb.name FROM local_bindings lb
+             JOIN symbols s ON s.id = lb.symbol_id
+            WHERE s.file_id = ? AND s.name = 'caller'`
+        )
+        .all(repo.fileId('a.ts')) as Array<{ name: string }>;
+
+    expect(bindingsForCaller()).toContainEqual({ name: 'shadow' });
+
+    repo.write(
+      'a.ts',
+      ['export function helper() { return 1; }', 'export function caller() { return helper(); }'].join(
+        '\n'
+      )
+    );
+    await buildGraph(repo.db, repo.dir);
+
+    expect(bindingsForCaller()).toEqual([]);
+    expect(repo.ref('a.ts', 'helper')).toMatchObject({ confidence: 'exact' });
+  });
 });
 
 describe('Go and Elixir declaration symbols', () => {
