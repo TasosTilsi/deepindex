@@ -101,6 +101,34 @@ describe('cross-surface consistency', () => {
     }
   });
 
+  it('renders 1-based lines in CLI text while machine surfaces keep 0-based startLine', () => {
+    const originalCwd = process.cwd();
+    try {
+      process.chdir(nonGitDir);
+
+      // Fixture source is one line, so its tree-sitter row is 0.
+      const text = runFind(db, { query: 'helper' });
+      expect(text.exitCode).toBe(0);
+      expect(text.output).toContain('src/a.ts:1');
+      expect(text.output).not.toContain('src/a.ts:0');
+
+      const json = runFind(db, { query: 'helper', json: true });
+      const [cliHit] = JSON.parse(json.output) as SymbolDef[];
+      expect(cliHit).toMatchObject({ path: 'src/a.ts', startLine: 0 });
+
+      const [mcpHit] = findSymbol(db, { query: 'helper' }).definitions;
+      expect(mcpHit).toMatchObject({ path: 'src/a.ts', startLine: 0 });
+
+      const [dashboardHit] = apiSymbolSearch(db, 'helper').symbols;
+      expect(dashboardHit).toMatchObject({ path: 'src/a.ts', startLine: 0 });
+
+      const context = apiSymbol(db, helperId) as SymbolContext;
+      expect(context.symbol.startLine).toBe(0);
+    } finally {
+      process.chdir(originalCwd);
+    }
+  });
+
   it('explain agrees on the target id, definitions and core counts, deterministically', () => {
     const originalCwd = process.cwd();
     try {

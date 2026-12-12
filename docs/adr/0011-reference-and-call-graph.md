@@ -38,9 +38,11 @@ graph that already exists.
   with truncation flagged by the parser.
 - **Deterministic resolution.** Same-file definitions and uniquely-imported definitions are
   `exact`; a unique exported global or a receiver whose declared type resolves to the method is
-  `heuristic`; everything else stays `unresolved` rather than guessed. All refs are re-resolved
-  on every build. A name-set change triggers one reference-only sweep over unchanged files so
-  non-call usage completeness survives incremental builds.
+  `heuristic`; everything else stays `unresolved` rather than guessed. A receiver-typed access
+  runs only the receiver rule: when the declared type or the member it names cannot be uniquely
+  identified, the ref stays `unresolved` and is never bound to a same-named free function. All
+  refs are re-resolved on every build. A name-set change triggers one reference-only sweep over
+  unchanged files so non-call usage completeness survives incremental builds.
 - **Call-like edges.** Resolved `call`/`new`/`jsx`/`extends`/`implements` occurrences also
   populate `edges` kinds `calls`/`extends`/`implements`. Existing BFS consumers keep their
   import-only default via an optional `kinds` argument.
@@ -75,7 +77,10 @@ confidence across all evidence it returned.
   shallow; a dirty tree, an index behind HEAD, a moved symbol, or a non-git directory degrades
   to file-level history with `confidence: 'file-level'`. Never an error.
 - Results are paged and token-budgeted (`explain` default 4,000 tokens, hard cap 20,000).
-  `usedTokens` is the real serialized cost; `dropped` records per-section cuts.
+  `usedTokens` is the real serialized cost; `dropped` records per-section cuts. Unpaged impact
+  and definition arrays are capped at **200** entries in deterministic order, with truthful
+  totals (`directCallersTotal`, `transitiveCallers.total`/`omitted`, `affectedFilesTotal`,
+  `affectedTestsTotal`, `definitionsTotal`).
 
 ## Alternatives considered
 

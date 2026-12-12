@@ -189,6 +189,30 @@ describe('impact (task 3.1)', () => {
 
     expect(impact(db, 'dup')).toBeNull();
   });
+
+  it('caps direct, transitive and affected-file lists at 200 with truthful totals', () => {
+    const targetFile = addFile(db, 'src/target.ts');
+    const target = addSymbol(db, targetFile, 'target');
+    for (let i = 0; i < 250; i++) {
+      const suffix = String(i).padStart(3, '0');
+      const file = addFile(db, `src/callers/c${suffix}.ts`);
+      const caller = addSymbol(db, file, `caller${suffix}`);
+      addRef(db, file, target, { name: 'target', fromSymbolId: caller, line: 1 });
+    }
+
+    const report = impact(db, 'target', { includeTests: false });
+
+    expect(report).not.toBeNull();
+    expect(report!.directCallers).toHaveLength(200);
+    expect(report!.directCallersTotal).toBe(250);
+    // The same direct callers are the depth-1 frontier of the transitive walk.
+    expect(report!.transitiveCallers.byDepth.flatMap((group) => group.symbols)).toHaveLength(200);
+    expect(report!.transitiveCallers.byDepth.map((group) => group.depth)).toEqual([1]);
+    expect(report!.transitiveCallers.total).toBe(250);
+    expect(report!.transitiveCallers.omitted).toBe(50);
+    expect(report!.affectedFiles).toHaveLength(200);
+    expect(report!.affectedFilesTotal).toBe(250);
+  });
 });
 
 describe('testsFor (task 3.1)', () => {

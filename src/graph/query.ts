@@ -559,7 +559,8 @@ function queryCallees(
 /**
  * Resolve one target and return its definitions, usages, callers and callees.
  *
- * Definitions are every symbol with the target's exact name in any file. Usages are the
+ * Definitions are every symbol with the target's exact name in any file, capped at 200
+ * (ordered by path then id) with the true count in `definitionsTotal`. Usages are the
  * resolved occurrences targeting it, plus (optionally) same-name unresolved occurrences.
  * Callers/callees walk the resolved call/construction/inheritance occurrences in each
  * direction. Each section is paged independently and reports a truthful total.
@@ -577,10 +578,12 @@ export function symbolContext(
 
   const symbol = resolution.symbol;
   const offset = normalizeOffset(opts.offset);
+  const definitions = selectSymbols(db, 's.name = ?', [symbol.name]);
 
   return {
     symbol,
-    definitions: selectSymbols(db, 's.name = ?', [symbol.name]),
+    definitions: definitions.slice(0, MAX_LIMIT),
+    definitionsTotal: definitions.length,
     usages: queryUsages(db, symbol, {
       limit: normalizeLimit(opts.usageLimit),
       offset,

@@ -173,7 +173,9 @@ export interface SymbolDef {
   name: string;
   kind: string;
   path: string;
+  /** 0-based tree-sitter start row. */
   startLine: number;
+  /** 0-based tree-sitter end row (inclusive). */
   endLine: number;
   exported: boolean;
   docstring?: string;
@@ -182,6 +184,7 @@ export interface SymbolDef {
 /** One resolved (or unresolved) usage occurrence of a symbol. */
 export interface UsageHit {
   path: string;
+  /** 1-based line number. */
   line: number;
   col: number;
   kind: ReferenceKind;
@@ -203,7 +206,10 @@ export interface CallHit {
 /** Definitions, usages, callers and callees for one symbol target. */
 export interface SymbolContext {
   symbol: SymbolDef;
+  /** At most 200 same-name definitions, ordered by path then id. */
   definitions: SymbolDef[];
+  /** Total same-name definitions before the 200 cap. */
+  definitionsTotal?: number;
   usages: Page<UsageHit>;
   callers: Page<CallHit>;
   callees: Page<CallHit>;
@@ -218,10 +224,26 @@ export type TargetResolution =
 /** Blast-radius report for a symbol. */
 export interface ImpactReport {
   symbol: SymbolDef;
+  /** At most 200 direct callers, one per caller symbol, in path/line order. */
   directCallers: CallHit[];
-  transitiveCallers: { total: number; byDepth: { depth: number; symbols: SymbolDef[] }[] };
+  /** Total direct callers before the 200 cap. */
+  directCallersTotal?: number;
+  transitiveCallers: {
+    /** True distinct caller count reached within the depth cap. */
+    total: number;
+    /** At most 200 symbols across all depths; empty depth buckets are dropped. */
+    byDepth: { depth: number; symbols: SymbolDef[] }[];
+    /** Symbols dropped from `byDepth` by the 200 cap. */
+    omitted?: number;
+  };
+  /** At most 200 affected files, ordered by path. */
   affectedFiles: { path: string; reason: 'caller' | 'importer' }[];
+  /** Total affected files before the 200 cap. */
+  affectedFilesTotal?: number;
+  /** At most 200 affected tests, ordered by path. */
   affectedTests: { path: string; reason: string }[];
+  /** Total affected tests before the 200 cap. */
+  affectedTestsTotal?: number;
   exportedSurface: boolean;
   crossModule: boolean;
   breakingChange: 'likely' | 'possible' | 'unlikely';

@@ -408,9 +408,11 @@ function findReceiverMethod(
  * Order per ref: receiver-typed member call, same-file definition, imported-file
  * definition, unique global definition. Names are matched case-sensitively — identifiers
  * are case-sensitive; only the future query-target grammar is case-insensitive. A
- * receiver-typed ref never takes a same-file free definition as `exact`; if the member
- * cannot be named uniquely it falls through to the imported/global heuristics. Ambiguity
- * is left `unresolved`.
+ * receiver-typed ref runs only the receiver rule: when the receiver's declared type or
+ * the member it names is not uniquely identifiable, the ref stays `unresolved` and never
+ * falls through to same-file/imported/global name matching, so it cannot bind to an
+ * unrelated same-named free function. Non-receiver refs keep the name-matching order.
+ * Ambiguity is left `unresolved`.
  */
 export function resolveReferences(db: Database.Database): ResolutionCounts {
   const symbols = db
@@ -485,7 +487,9 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
       const imported = importsByFile.get(ref.file_id);
 
       // 1. Receiver-typed member call. This runs before the same-file rule: a free
-      //    `run()` beside `s.run()` must not capture a member access as exact.
+      //    `run()` beside `s.run()` must not capture a member access as exact. When
+      //    the receiver rule cannot uniquely name the member, the ref is left
+      //    unresolved rather than guessed against an unrelated free function.
       if (ref.receiver_type) {
         const types = (byName.get(ref.receiver_type) ?? []).filter(
           (symbol) =>
@@ -501,7 +505,8 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
             continue;
           }
         }
-        // No unique member: keep out of the same-file exact path and try imports/global.
+        resolve(ref.id, null, 'unresolved');
+        continue;
       } else {
         // 2. Same-file definition.
         const sameFile = (byName.get(ref.name) ?? []).filter(

@@ -581,6 +581,23 @@ describe('symbolContext pagination', () => {
     expect(clamped.usages.total).toBe(210);
     expect(clamped.usages.omitted).toBe(10);
   });
+
+  it('caps same-name definitions at 200 and reports the true total', () => {
+    const targetFile = addFile(db, 'src/defs/a.ts');
+    const target = addSymbol(db, targetFile, 'Dup');
+    for (let i = 0; i < 249; i++) {
+      const suffix = String(i).padStart(3, '0');
+      const file = addFile(db, `src/defs/f${suffix}.ts`);
+      addSymbol(db, file, 'Dup');
+    }
+
+    const context = expectContext(symbolContext(db, target));
+
+    expect(context.definitions).toHaveLength(200);
+    expect(context.definitionsTotal).toBe(250);
+    // Deterministic order: path then id.
+    expect(context.definitions[0]!.path).toBe('src/defs/a.ts');
+  });
 });
 
 describe('symbolContext kinds and ordering', () => {

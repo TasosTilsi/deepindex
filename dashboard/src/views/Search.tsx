@@ -237,7 +237,7 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
                 <span className="tag tag-symbol">{s.kind}</span> {s.name}
               </div>
               <div className="result-actions">
-                <span className="mono-label">{s.path}:{s.startLine}–{s.endLine}</span>
+                <span className="mono-label">{s.path}:{s.startLine + 1}–{s.endLine + 1}</span>
                 {s.exported && <span className="chip">exported</span>}
               </div>
             </div>

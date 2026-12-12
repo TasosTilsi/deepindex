@@ -217,7 +217,7 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
                 <span className="material-symbols-outlined" style={{ fontSize: 14 }}>data_object</span>
                 <span className="name-text">{c.name}</span>
               </span>
-              <span className="related-rel">{c.path}:{c.startLine}</span>
+              <span className="related-rel">{c.path}:{c.startLine + 1}</span>
             </div>
           ))}
         </section>
@@ -234,7 +234,7 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
     <PanelFrame
       chip={symbol.kind}
       title={symbol.name}
-      meta={`${symbol.path}:${symbol.startLine}–${symbol.endLine} · id ${symbol.id}`}
+      meta={`${symbol.path}:${symbol.startLine + 1}–${symbol.endLine + 1} · id ${symbol.id}`}
       onClose={onClose}
       actions={<button className="btn" onClick={onClose}>Close</button>}
     >
@@ -320,7 +320,7 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
               <span className="material-symbols-outlined" style={{ fontSize: 14 }}>data_object</span>
               <span className="name-text">{d.name}</span>
             </span>
-            <span className="related-rel">{d.path}:{d.startLine}</span>
+            <span className="related-rel">{d.path}:{d.startLine + 1}</span>
           </div>
         ))}
       </section>

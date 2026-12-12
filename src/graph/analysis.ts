@@ -145,7 +145,10 @@ interface DirectCallerRow extends SymbolRow {
   confidence: string;
 }
 
-function directCallers(db: Database.Database, symbol: SymbolDef): CallHit[] {
+function directCallers(
+  db: Database.Database,
+  symbol: SymbolDef
+): { callers: CallHit[]; total: number } {
   const placeholders = CALLER_REFERENCE_KINDS.map(() => '?').join(', ');
   const rows = db
     .prepare(
@@ -175,7 +178,9 @@ function directCallers(db: Database.Database, symbol: SymbolDef): CallHit[] {
       via: callVia(row.refKind),
     });
   }
-  return callers;
+  // Deterministic order is already established; callers are capped only at the
+  // report boundary so affected-file totals can still count every caller.
+  return { callers, total: callers.length };
 }
 
 const DEFAULT_IMPACT_DEPTH = 3;
@@ -257,7 +262,10 @@ function transitiveCallers(
 ): {
   total: number;
   byDepth: { depth: number; symbols: SymbolDef[] }[];
+  omitted: number;
   confidence: ResolutionConfidence;
+  /** Every discovered caller symbol, uncapped, in deterministic depth order. */
+  allSymbols: SymbolDef[];
 } {
   const placeholders = CALLER_REFERENCE_KINDS.map(() => '?').join(', ');
   const refRows = db
@@ -327,11 +335,30 @@ function transitiveCallers(
     frontier = [...next.keys()];
   }
 
-  const total = byDepth.reduce((count, group) => count + group.symbols.length, 0);
+  // The walk is bounded by depth, but a wide fan-out must still not produce an
+  // unbounded report. Keep the first 200 symbols in depth order (deterministic
+  // within each bucket) and drop any bucket left empty by the cap.
+  const flattened = byDepth.flatMap((group) => group.symbols);
+  const kept = flattened.slice(0, MAX_LIMIT);
+  const cappedByDepth: { depth: number; symbols: SymbolDef[] }[] = [];
+  let consumed = 0;
+  for (const group of byDepth) {
+    if (consumed >= kept.length) break;
+    const take = Math.min(group.symbols.length, kept.length - consumed);
+    if (take > 0) {
+      cappedByDepth.push({ depth: group.depth, symbols: group.symbols.slice(0, take) });
+    }
+    consumed += take;
+  }
+
+  // Distinct callers discovered within the traversed depth, before the cap.
+  const total = seen.size - 1;
   return {
     total,
-    byDepth,
+    byDepth: cappedByDepth,
+    omitted: total - kept.length,
     confidence: weakest === 'exact' ? 'exact' : 'heuristic',
+    allSymbols: flattened,
   };
 }
 
@@ -380,23 +407,22 @@ export function impact(
   if (resolution.kind !== 'symbol') return null;
   const symbol = resolution.symbol;
 
-  const callers = directCallers(db, symbol);
+  const { callers, total: directCallersTotal } = directCallers(db, symbol);
   const transitive = transitiveCallers(db, symbol, normalizeDepth(opts.depth));
 
   const affected = new Map<string, 'caller' | 'importer'>();
   for (const caller of callers) affected.set(caller.symbol.path, 'caller');
-  for (const group of transitive.byDepth) {
-    for (const caller of group.symbols) affected.set(caller.path, 'caller');
-  }
+  for (const caller of transitive.allSymbols) affected.set(caller.path, 'caller');
   const reverseImports = loadReverseImports(db);
   for (const path of importerPaths(db, reverseImports, symbol.path)) {
     if (!affected.has(path)) affected.set(path, 'importer');
   }
-  // A popular symbol must not produce an unbounded report.
-  const affectedFiles = [...affected.entries()]
+  // A popular symbol must not produce an unbounded report; totals stay truthful.
+  const sortedAffectedFiles = [...affected.entries()]
     .map(([path, reason]) => ({ path, reason }))
-    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
-    .slice(0, MAX_LIMIT);
+    .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const affectedFilesTotal = sortedAffectedFiles.length;
+  const affectedFiles = sortedAffectedFiles.slice(0, MAX_LIMIT);
 
   const symbolModule = moduleKey(symbol.path);
   const callerSymbols: SymbolDef[] = [
@@ -421,17 +447,24 @@ export function impact(
       ? 'heuristic'
       : 'exact';
 
-  const affectedTests =
+  const affectedTestsPage =
     opts.includeTests === false
-      ? []
-      : testsFor(db, symbol.id, { limit: MAX_LIMIT }).items;
+      ? { total: 0, items: [] as { path: string; reason: string }[] }
+      : testsFor(db, symbol.id, { limit: MAX_LIMIT });
 
   return {
     symbol,
-    directCallers: callers,
-    transitiveCallers: transitive,
+    directCallers: callers.slice(0, MAX_LIMIT),
+    directCallersTotal,
+    transitiveCallers: {
+      total: transitive.total,
+      byDepth: transitive.byDepth,
+      omitted: transitive.omitted,
+    },
     affectedFiles,
-    affectedTests,
+    affectedFilesTotal,
+    affectedTests: affectedTestsPage.items,
+    affectedTestsTotal: affectedTestsPage.total,
     exportedSurface,
     crossModule,
     breakingChange,

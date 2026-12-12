@@ -341,7 +341,7 @@ describe('mcp symbol intelligence tools', () => {
     expect(callersOnly.callers).toMatchObject({ total: 3, omitted: 1 });
     expect(callersOnly.callers!.items).toHaveLength(2);
 
-    const both = callGraph(db, { symbol: 'use', depth: 2 });
+    const both = callGraph(db, { symbol: 'use' });
     expect('error' in both).toBe(false);
     if ('error' in both) return;
     expect(both.callers).toMatchObject({ total: 0, omitted: 0 });

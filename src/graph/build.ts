@@ -140,6 +140,9 @@ export async function buildGraph(
     );
   }
   const changedFiles: string[] = [];
+  // Files whose reference extraction hit the parser's per-file cap. Reported once at
+  // the end of the build rather than per file.
+  const truncatedReferenceFiles = new Set<string>();
   const needsParse: Array<{ relPath: string; fileId: number; content: string; absPath: string; ext: string }> = [];
 
   // First pass: insert/upsert all file rows so imports can resolve to them.
@@ -207,7 +210,13 @@ export async function buildGraph(
     // stale sql_queries/query_tables rows would accumulate across rebuilds.
     deleteQueriesForFile.run(fileId);
 
-    const { symbols, imports, references } = await parseFile(absPath, content, ext, { nameFilter });
+    const { symbols, imports, references, referencesTruncated } = await parseFile(
+      absPath,
+      content,
+      ext,
+      { nameFilter }
+    );
+    if (referencesTruncated) truncatedReferenceFiles.add(relPath);
     // Capture inserted symbol ids so @req annotations, reference attribution and
     // fingerprints can link back to them.
     const insertedSymbols: {
@@ -329,11 +338,17 @@ export async function buildGraph(
   const referencesExtracted = hasReferencesMarker(db);
 
   if (namesChanged || !referencesExtracted) {
-    await sweepReferences(db, files, absRoot, namesAfter);
+    const sweepTruncated = await sweepReferences(db, files, absRoot, namesAfter);
+    for (const relPath of sweepTruncated) truncatedReferenceFiles.add(relPath);
     console.error(
       `deepindex: ${
         namesChanged ? 'symbol names changed' : 'reference rows were missing'
       } — re-extracted references for ${files.length} file(s)`
+    );
+  }
+  if (truncatedReferenceFiles.size > 0) {
+    console.error(
+      `deepindex: reference extraction truncated in ${truncatedReferenceFiles.size} file(s) (20,000 cap)`
     );
   }
   // Do not mark a transient empty walk: nothing was extracted, so a later populated build must
@@ -449,7 +464,8 @@ async function sweepReferences(
   files: ReadonlyArray<{ absPath: string; ext: string }>,
   absRoot: string,
   nameFilter: ReadonlySet<string>
-): Promise<void> {
+): Promise<string[]> {
+  const truncated: string[] = [];
   const getFileByPath = db.prepare('SELECT id FROM files WHERE path = ?');
   const getSymbolsForFile = db.prepare(
     'SELECT id, name, start_line FROM symbols WHERE file_id = ? ORDER BY id'
@@ -469,9 +485,13 @@ async function sweepReferences(
       continue;
     }
 
-    const { symbols, references } = await parseFile(file.absPath, content, file.ext, {
-      nameFilter,
-    });
+    const { symbols, references, referencesTruncated } = await parseFile(
+      file.absPath,
+      content,
+      file.ext,
+      { nameFilter }
+    );
+    if (referencesTruncated) truncated.push(relative(absRoot, file.absPath));
 
     const byDeclaration = new Map<string, number>();
     for (const row of getSymbolsForFile.all(fileRow.id) as Array<{
@@ -499,6 +519,7 @@ async function sweepReferences(
     deleteRefsForFile(db, fileRow.id);
     insertReferences(db, fileRow.id, references, spans);
   }
+  return truncated;
 }
 
 function symbolKey(name: string, startLine: number): string {

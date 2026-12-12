@@ -92,6 +92,14 @@ library also pages `testsFor`, `coChange`, and `fileHistory`). `find` returns a 
 `impact`, `history`, and `architecture` return report objects; `analyze cycles` returns an
 array. `--limit`/`--offset` clamp to the same bounded ranges as the library API.
 
+Unpaged report arrays are bounded too. `impact.directCallers`, the flattened
+`impact.transitiveCallers.byDepth`, `impact.affectedFiles`, `impact.affectedTests`, and
+`symbolContext.definitions` hold at most **200** entries each, in deterministic order.
+The true counts are always reported: `directCallersTotal`, `transitiveCallers.total`
+(distinct callers reached within the depth cap) with `transitiveCallers.omitted` (symbols
+dropped from `byDepth` by the cap), `affectedFilesTotal`, `affectedTestsTotal`, and
+`definitionsTotal`.
+
 ### Confidence: no false certainty
 
 Each resolved link is labelled:
@@ -99,7 +107,9 @@ Each resolved link is labelled:
 - **`exact`** — same-file definition, or a definition reached through a resolved import.
 - **`heuristic`** — a unique global name, or a receiver-based method match. Plausible, not
   proven.
-- **`unresolved`** — no safe target. Stored, but never returned as a caller.
+- **`unresolved`** — no safe target. Stored, but never returned as a caller. A
+  receiver-typed access whose declared type or member is not uniquely identifiable stays
+  `unresolved`; it is never bound to a same-named free function.
 
 Callers/callees walk only resolved call/construction/inheritance occurrences. Languages with no
 per-language call-node list use the shared `COMMON_CALL_NODES` fallback; unsupported constructs
@@ -115,7 +125,8 @@ returned.
 is **20,000**; values below the default are honoured (`0` reduces every optional section to its
 skeleton). Sections are always emitted in a fixed order; paged sections (usages, callers,
 callees) report `total`/`omitted`, while array sections (definitions, impact callers/files/
-tests) report their length. `budget.usedTokens` is the real approximate cost of the serialized response
+tests) are capped at 200 entries and report their capped length alongside the `*Total`
+counts described above. `budget.usedTokens` is the real approximate cost of the serialized response
 (excluding the `budget` field), `budget.dropped` records how many items each section lost, and
 `budget.truncated` is true when any section was cut **or** when the mandatory skeleton alone is
 over budget. Snippets are off by default and capped to three lines per hit. History is on by
@@ -453,8 +464,11 @@ an **incremental git-sync on read** (the same sync `search`/`retrieve` perform);
 updates DeepIndex's own index metadata — commits, entities, and backlinks in the local SQLite
 store — never repository contents. Results are bounded: `find_usages` and `call_graph` are
 paged (`Page<T>` with `total`/`omitted`); `symbol_history` returns a `SymbolHistory` report in
-symbol mode and a `Page<SymbolCommit>` in `path` mode; `find_symbol` and `impact` return
-bounded arrays/objects. All logging goes to stderr (stdout is the protocol).
+symbol mode and a `Page<SymbolCommit>` in `path` mode; `find_symbol` is capped at 200 rows;
+`impact` caps each array at 200 entries and reports the true totals (`directCallersTotal`,
+`transitiveCallers.total`/`omitted`, `affectedFilesTotal`, `affectedTestsTotal`). The
+`call_graph` tool takes no `depth` — it returns direct caller/callee pages only. All logging
+goes to stderr (stdout is the protocol).
 
 ## Harness Integration
 

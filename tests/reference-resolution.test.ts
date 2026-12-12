@@ -333,6 +333,27 @@ describe('deterministic reference resolution', () => {
     expect(ref.confidence).toBe('heuristic');
   });
 
+  it('leaves an ambiguous receiver-typed member unresolved rather than binding a free function', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export class Service {}\n',
+      'free.ts': 'export function run() { return 0; }\n',
+      'use.ts': [
+        "import { Service } from './lib.js';",
+        "import { run } from './free.js';",
+        'export function f(s: Service) { return s.run(); }',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('use.ts', 'f');
+    const ref = repo.ref('use.ts', 'run');
+
+    // `Service` has no `run`, so the receiver rule cannot uniquely name the member.
+    // The imported free `run` must not capture the member access.
+    expect(ref.target).toBeNull();
+    expect(ref.confidence).toBe('unresolved');
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
   it('does not grant an exact binding across incompatible kinds', async () => {
     const repo = await makeRepo({
       'a.ts': 'export interface helper { value: number; }\n',

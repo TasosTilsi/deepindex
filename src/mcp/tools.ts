@@ -91,7 +91,6 @@ export const findUsagesSchema = {
 export const callGraphSchema = {
   symbol: symbolTargetSchema,
   direction: z.enum(['callers', 'callees', 'both']).default('both').optional(),
-  depth: z.number().int().min(0).max(10).default(3).optional(),
   limit: z.number().int().min(1).max(200).default(20).optional(),
 };
 
@@ -326,13 +325,12 @@ export function findUsages(
 }
 
 /** call_graph — direct caller and/or callee pages for one resolved symbol.
- *  `depth` is accepted for interface symmetry; these are direct pages. */
+ *  These are direct pages; no depth parameter is advertised or accepted. */
 export function callGraph(
   db: Database.Database,
   args: {
     symbol: string | number;
     direction?: 'callers' | 'callees' | 'both';
-    depth?: number;
     limit?: number;
   }
 ):
