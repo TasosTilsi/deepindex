@@ -101,6 +101,7 @@ function directCallers(
          JOIN files f ON f.id = s.file_id
         WHERE r.target_symbol_id = ?
           AND r.from_symbol_id IS NOT NULL
+          AND r.from_symbol_id != r.target_symbol_id
           AND r.kind IN (${placeholders})
         ORDER BY f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC`
     )
@@ -202,6 +203,7 @@ function transitiveCallers(
          FROM symbol_refs
         WHERE from_symbol_id IS NOT NULL
           AND target_symbol_id IS NOT NULL
+          AND from_symbol_id != target_symbol_id
           AND kind IN (${placeholders})
         ORDER BY target_symbol_id ASC, from_symbol_id ASC, id ASC`
     )
@@ -545,7 +547,8 @@ export function deadCode(
         .prepare(
           `SELECT DISTINCT target_symbol_id AS id
              FROM symbol_refs
-            WHERE target_symbol_id IS NOT NULL`
+            WHERE target_symbol_id IS NOT NULL
+              AND (from_symbol_id IS NULL OR from_symbol_id != target_symbol_id)`
         )
         .all() as { id: number }[]
     ).map((row) => row.id)

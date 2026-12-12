@@ -425,7 +425,8 @@ function queryCallers(
   opts: { limit: number; offset: number }
 ): Page<CallHit> {
   const kindPlaceholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
-  const where = `r.target_symbol_id = ? AND r.kind IN (${kindPlaceholders})`;
+  const where = `r.target_symbol_id = ? AND r.kind IN (${kindPlaceholders})
+                 AND r.from_symbol_id != r.target_symbol_id`;
   const params: Array<string | number> = [symbol.id, ...CALL_REFERENCE_KINDS];
 
   const total = (

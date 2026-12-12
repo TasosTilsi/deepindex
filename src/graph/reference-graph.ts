@@ -517,8 +517,9 @@ function pickCandidate(
 
 /**
  * The method a receiver-typed access names, or null when the evidence is not unique.
- * Nested-method grammars require the member's span to sit inside the type's span, so a
- * free function sharing the name cannot be picked. Go declares methods outside the
+ * Nested-method grammars require the member to be a DIRECT member of the type — a
+ * local declared inside another method's body shares the type's span but is not a
+ * member, so it must never satisfy `s.method()`. Go declares methods outside the
  * struct, so the type's file is the narrowest stored scope there.
  */
 function findReceiverMethod(
@@ -527,7 +528,8 @@ function findReceiverMethod(
   byFile: Map<number, ResolvedSymbolRow[]>,
   languageByFile: Map<number, string | null>
 ): ResolvedSymbolRow | null {
-  const candidates = (byFile.get(type.file_id) ?? []).filter(
+  const list = byFile.get(type.file_id) ?? [];
+  const candidates = list.filter(
     (symbol) =>
       symbol.id !== type.id &&
       symbol.name === ref.name &&
@@ -541,7 +543,7 @@ function findReceiverMethod(
     return pool.length === 1 ? pool[0]! : null;
   }
 
-  const nested = candidates.filter((symbol) => isWithinSpan(symbol, type));
+  const nested = candidates.filter((symbol) => isDirectMember(symbol, type, list));
   return nested.length === 1 ? nested[0]! : null;
 }
 

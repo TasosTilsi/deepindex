@@ -247,6 +247,19 @@ describe('impact (task 3.1)', () => {
     expect(report!.affectedFiles).toHaveLength(200);
     expect(report!.affectedFilesTotal).toBe(250);
   });
+
+  it('excludes a self-reference from direct and transitive callers', () => {
+    const file = addFile(db, 'src/lib/recur.ts');
+    const recur = addSymbol(db, file, 'recur');
+    addRef(db, file, recur, { name: 'recur', fromSymbolId: recur });
+
+    const report = impact(db, 'recur', { includeTests: false });
+
+    expect(report).not.toBeNull();
+    expect(report!.directCallers).toEqual([]);
+    expect(report!.directCallersTotal).toBe(0);
+    expect(report!.transitiveCallers.total).toBe(0);
+  });
 });
 
 describe('testsFor (task 3.1)', () => {
@@ -472,6 +485,20 @@ describe('deadCode (task 3.2)', () => {
 
     expect(page.total).toBe(0);
     expect(page.items).toEqual([]);
+  });
+
+  it('reports a recursive exported function with no other callers as dead', () => {
+    const file = addFile(db, 'src/lib/recur.ts');
+    const recur = addSymbol(db, file, 'recur');
+    const consumerFile = addFile(db, 'src/app/consumer.ts');
+    addSymbol(db, consumerFile, 'consumer');
+    addImport(db, consumerFile, file);
+    // The only reference is the function calling itself; that is not external use.
+    addRef(db, file, recur, { name: 'recur', fromSymbolId: recur });
+
+    const page = deadCode(db);
+
+    expect(page.items.map((item) => item.symbols[0]!.name)).toEqual(['recur']);
   });
 
   it('pages per dead symbol, not per group', () => {

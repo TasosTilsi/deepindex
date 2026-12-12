@@ -6,7 +6,7 @@ import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { buildReferenceEdges, resolveReferences } from '../src/graph/reference-graph.js';
 import { getDependencies, getDependents } from '../src/graph/symbol-graph.js';
-import { findSymbols, resolveSymbolTarget, symbolContext } from '../src/graph/query.js';
+import { callers, findSymbols, resolveSymbolTarget, symbolContext } from '../src/graph/query.js';
 import type Database from 'better-sqlite3';
 
 interface Repo {
@@ -537,6 +537,35 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
   });
 
+  it('does not resolve a receiver call to a local declared inside another method', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export class A {',
+        '  other() {',
+        '    const localRun = () => 1;',
+        '    return localRun();',
+        '  }',
+        '  call(a: A) {',
+        '    return a.localRun();',
+        '  }',
+        '}',
+      ].join('\n'),
+    });
+
+    // `localRun` is a local of `other`, not a member of `A`; a direct-member-only
+    // lookup must leave `a.localRun()` unresolved rather than bind it by span.
+    const receiverRef = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence
+           FROM symbol_refs
+          WHERE file_id = ? AND name = 'localRun' AND receiver IS NOT NULL`
+      )
+      .get(repo.fileId('a.ts')) as { target: number | null; confidence: string };
+
+    expect(receiverRef.target).toBeNull();
+    expect(receiverRef.confidence).toBe('unresolved');
+  });
+
   it('does not grant an exact binding across incompatible kinds', async () => {
     const repo = await makeRepo({
       'a.ts': 'export interface helper { value: number; }\n',
@@ -663,6 +692,18 @@ describe('deterministic reference resolution', () => {
       .get(recur, recur) as { c: number };
     expect(self.c).toBe(0);
     expect(repo.referenceEdgeCount()).toBe(0);
+  });
+
+  it('excludes a recursive function’s self-reference from its callers', async () => {
+    const repo = await makeRepo({
+      'a.ts': 'export function recur() { return recur(); }\n',
+    });
+    const recur = repo.symbolId('a.ts', 'recur');
+    expect(repo.ref('a.ts', 'recur').target).toBe(recur);
+
+    const page = callers(repo.db, 'recur');
+    expect(page.total).toBe(0);
+    expect(page.items).toEqual([]);
   });
 
   it('binds a free call to the imported function, not a same-named class method', async () => {
