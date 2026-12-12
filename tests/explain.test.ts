@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type Database from 'better-sqlite3';
 import type { ExplainResult } from '../src/types.js';
 import {
@@ -16,6 +16,8 @@ import {
 } from './helpers/ref-db.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 import { explain } from '../src/explain.js';
+import { buildGraph } from '../src/graph/build.js';
+import { initDb } from '../src/graph/db.js';
 
 /** Insert one SQL query for a file and return its id. */
 function addQuery(db: Database.Database, fileId: number, sql: string): number {
@@ -308,6 +310,42 @@ describe('explain', () => {
     expect(result.usages.omitted).toBe(result.usages.total);
     expect(result.callers.items).toHaveLength(0);
     expect(result.budget.dropped).toBeDefined();
+  });
+
+  it('keeps transitiveCallers.omitted consistent after budget trimming', async () => {
+    const files: Record<string, string> = {
+      'src/target.ts': 'export function target() { return 1; }\n',
+    };
+    const callers = Array.from(
+      { length: 30 },
+      (_, i) => `export function caller${i}() { return target(); }`
+    );
+    files['src/callers.ts'] = `import { target } from './target.js';\n${callers.join('\n')}\n`;
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-explain-budget-'));
+    const db = initDb(join(dir, 'test.db'));
+    try {
+      for (const [rel, source] of Object.entries(files)) {
+        mkdirSync(dirname(join(dir, rel)), { recursive: true });
+        writeFileSync(join(dir, rel), source);
+      }
+      await buildGraph(db, dir);
+
+      for (const budgetTokens of [0, 4_000]) {
+        const outcome = explain(db, dir, 'target', { history: false, budgetTokens });
+        expect(outcome).not.toBeNull();
+        if (outcome === null || 'error' in outcome) throw new Error('unexpected outcome');
+        const returned = outcome.impact.transitiveCallers.byDepth.reduce(
+          (sum, group) => sum + group.symbols.length,
+          0
+        );
+        expect(outcome.impact.transitiveCallers.omitted).toBe(
+          outcome.impact.transitiveCallers.total - returned
+        );
+      }
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('uses distinct transitive callers for the fan-in thresholds', () => {

@@ -292,6 +292,9 @@ function transitiveSection(
     cost,
     apply(count) {
       transitive.byDepth = rebuild(count);
+      // The frozen total still describes the whole reachable set; after a budget
+      // cut omitted must describe everything not returned by this response.
+      transitive.omitted = transitive.total - count;
     },
   };
 }
