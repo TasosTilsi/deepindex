@@ -459,7 +459,9 @@ describe('mcp symbol history sync-on-read', () => {
     process.chdir(repo);
     try {
       const result = symbolHistoryTool(syncDb, { path: 'src/math.ts' });
-      expect('error' in result).toBe(false);
+      if (!('history' in result)) {
+        throw new Error(`unexpected symbol_history result: ${JSON.stringify(result)}`);
+      }
       const page = result.history as Page<SymbolCommit>;
       expect(page.items.some((commit) => commit.message.includes('add sub helper'))).toBe(true);
     } finally {
