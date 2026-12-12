@@ -1548,30 +1548,44 @@ function isLocalBindingName(node: SyntaxNode): boolean {
 /**
  * Innermost symbol whose span contains the binding, with the declaration's own
  * symbol excluded (a local `const helper` must be attributed to its enclosing
- * function, not to the `helper` const row itself). Ties on one line are broken
- * by the latest declaration name, so a method wins over its one-line class.
+ * function, not to the `helper` const row itself). The tie-break mirrors
+ * `reference-graph.ts#enclosingSymbolId`: prefer a declaration whose name sits at
+ * or before the binding on that row (so two declarations sharing a line do not
+ * capture each other's parameters); fall back to the tightest span.
  */
 function enclosingSymbolIndex(node: SyntaxNode, symbols: readonly ParsedSymbol[]): number {
   const row = node.startPosition.row;
   const col = node.startPosition.column;
-  let best = -1;
-  let bestSpan = Infinity;
-  let bestNameLine = -1;
-  let bestNameCol = -1;
-
+  const candidates: number[] = [];
   for (let i = 0; i < symbols.length; i++) {
     const symbol = symbols[i]!;
     if (row < symbol.startLine || row > symbol.endLine) continue;
     if (symbol.nameLine === row + 1 && symbol.nameStartCol === col) continue;
-    const span = symbol.endLine - symbol.startLine;
-    const laterName =
-      symbol.nameLine > bestNameLine ||
-      (symbol.nameLine === bestNameLine && symbol.nameStartCol > bestNameCol);
-    if (span < bestSpan || (span === bestSpan && laterName)) {
-      best = i;
-      bestSpan = span;
-      bestNameLine = symbol.nameLine;
-      bestNameCol = symbol.nameStartCol;
+    candidates.push(i);
+  }
+
+  const isInnermost = (index: number, best: number): boolean => {
+    if (best < 0) return true;
+    const candidate = symbols[index]!;
+    const current = symbols[best]!;
+    const span = candidate.endLine - candidate.startLine;
+    const bestSpan = current.endLine - current.startLine;
+    if (span !== bestSpan) return span < bestSpan;
+    if (candidate.nameLine !== current.nameLine) return candidate.nameLine > current.nameLine;
+    return candidate.nameStartCol > current.nameStartCol;
+  };
+
+  let best = -1;
+  for (const index of candidates) {
+    const symbol = symbols[index]!;
+    const precedes =
+      symbol.nameLine < row + 1 ||
+      (symbol.nameLine === row + 1 && symbol.nameStartCol <= col);
+    if (precedes && isInnermost(index, best)) best = index;
+  }
+  if (best < 0) {
+    for (const index of candidates) {
+      if (isInnermost(index, best)) best = index;
     }
   }
   return best;

@@ -921,6 +921,36 @@ describe('deterministic reference resolution', () => {
     });
     expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
   });
+
+  it('attributes a binding to the declaration that owns it when two share a line', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function shadowFn() { return 1; }',
+        'export function first(shadowFn) { return shadowFn(); } export function second() { return shadowFn(); }',
+      ].join('\n'),
+    });
+
+    const shadowFn = repo.symbolId('a.ts', 'shadowFn');
+    const first = repo.symbolId('a.ts', 'first');
+    const second = repo.symbolId('a.ts', 'second');
+    const refs = repo.db
+      .prepare(
+        `SELECT from_symbol_id AS "from", target_symbol_id AS target, confidence
+           FROM symbol_refs WHERE name = 'shadowFn' ORDER BY id`
+      )
+      .all() as Array<{ from: number; target: number | null; confidence: string }>;
+
+    // `shadowFn()` inside `first` is its parameter; the one inside `second` (no
+    // parameter) is the module-level function.
+    expect(refs.find((row) => row.from === first)).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    expect(refs.find((row) => row.from === second)).toMatchObject({
+      target: shadowFn,
+      confidence: 'exact',
+    });
+  });
 });
 
 describe('Go and Elixir declaration symbols', () => {
