@@ -70,6 +70,25 @@ describe('a repository that plants the install targets', () => {
     }
   });
 
+  it('stops the symlink walk at the repository root, not at its parent', () => {
+    const base = tempRepo();
+    const realParent = join(base, 'real');
+    const link = join(base, 'link');
+    try {
+      // The repository root (`link/repo`) is reached through a legitimately symlinked parent. The
+      // walk must end at the root it was given; walking further would refuse this safe install.
+      mkdirSync(join(realParent, 'repo'), { recursive: true });
+      symlinkSync(realParent, link);
+
+      const result = installHarness(join(link, 'repo'), 'claude-code');
+      expect(result.ok).toBe(true);
+      expect(existsSync(join(realParent, 'repo', '.claude', 'settings.json'))).toBe(true);
+      expect(existsSync(join(realParent, 'repo', '.mcp.json'))).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('refuses an unparseable settings file and keeps whatever was in it', () => {
     const repo = tempRepo();
     try {
