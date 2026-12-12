@@ -114,6 +114,13 @@ describe('hooks', () => {
       child.stdout.on('data', (d) => (stdout += d.toString()));
       child.stderr.on('data', (d) => (stderr += d.toString()));
       child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+      // A spawn failure (missing tsx, EACCES) emits 'error' and no 'close'; settle so the
+      // test fails fast with the message instead of hanging until the suite timeout. The
+      // stdin write can then fail with EPIPE, which must not become an unhandled error.
+      child.on('error', (err) =>
+        resolveRun({ code: -1, stdout, stderr: `${stderr}\n${err.message}` })
+      );
+      child.stdin.on('error', () => {});
       child.stdin.end(stdin);
     });
   }

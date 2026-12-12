@@ -219,21 +219,25 @@ describe('mcp', () => {
     await server.connect(serverTransport);
     await client.connect(clientTransport);
 
-    const missing = await client.callTool({
-      name: 'find_usages',
-      arguments: { symbol: 'definitely-not-a-symbol' },
-    });
-    expect(missing.isError).toBe(true);
-    expect(missing.content?.[0]).toMatchObject({ type: 'text' });
+    try {
+      const missing = await client.callTool({
+        name: 'find_usages',
+        arguments: { symbol: 'definitely-not-a-symbol' },
+      });
+      expect(missing.isError).toBe(true);
+      // The SDK's compatibility union types `content` as `{}`; the payload is the text block.
+      const first = (missing.content as unknown as Array<{ type: string }> | undefined)?.[0];
+      expect(first).toMatchObject({ type: 'text' });
 
-    const ok = await client.callTool({
-      name: 'find_symbol',
-      arguments: { query: 'error' },
-    });
-    expect(ok.isError).toBeFalsy();
-
-    await client.close();
-    await server.close();
+      const ok = await client.callTool({
+        name: 'find_symbol',
+        arguments: { query: 'error' },
+      });
+      expect(ok.isError).toBeFalsy();
+    } finally {
+      await client.close();
+      await server.close();
+    }
   });
 
   // DI-06: MCP tool handlers must git-sync before querying. Long-lived MCP

@@ -117,16 +117,20 @@ export function guardClaudeSettings(repoRoot: string): {
  * user's shell profile. A link one level up (`ln -s /outside .claude`) is just as dangerous: the
  * settings file does not exist yet, so a check of the final component alone would see nothing.
  *
- * Walks every component from `target` up to and including `stopAt` (the trusted repository root)
- * and returns the message to show for the first symlink found, or null when the path is safe (or
- * absent). `stopAt` is optional for direct callers, but production callers pass the root so the
- * walk does not inspect parents the user legitimately controls.
+ * Walks every component from `target` up to but not including `stopAt` (the trusted repository
+ * root) and returns the message to show for the first symlink found, or null when the path is
+ * safe (or absent). `stopAt` is optional for direct callers, but production callers pass the root
+ * so the walk does not inspect parents the user legitimately controls — including the root
+ * itself, which the user supplied and may legitimately have reached through a symlink.
  */
 export function refuseSymlinkedTarget(target: string, stopAt?: string): string | null {
   const absolute = resolve(target);
   const stop = stopAt === undefined ? undefined : resolve(stopAt);
   let current = absolute;
   while (true) {
+    // The root is user-supplied: stop before inspecting it, so invoking install through a
+    // symlinked root path is not mistaken for a planted target.
+    if (stop !== undefined && current === stop) break;
     try {
       if (lstatSync(current).isSymbolicLink()) {
         return `${current} is a symbolic link — refusing to write through it. Remove it or point it at a real file inside the repository.`;
@@ -136,7 +140,6 @@ export function refuseSymlinkedTarget(target: string, stopAt?: string): string |
         return `${current} could not be inspected — refusing to write through it.`;
       }
     }
-    if (stop !== undefined && current === stop) break;
     const parent = dirname(current);
     if (parent === current) break;
     current = parent;
@@ -156,6 +159,10 @@ export function backupFiles(
   dryRun: boolean
 ): string | null {
   if (targets.length === 0) return null;
+  // The destination is as untrusted as the source: a repository planting
+  // `.deepindex-backup -> /outside` would make the snapshot (and the mkdir) land outside the
+  // repository. Refuse the whole backup rather than writing any of it.
+  if (refuseSymlinkedTarget(join(repoRoot, BACKUP_ROOT), repoRoot)) return null;
   const stamp = new Date().toISOString().replace(/[:.]/g, '-');
   const dir = join(repoRoot, BACKUP_ROOT, stamp);
   if (dryRun) return dir;

@@ -135,7 +135,9 @@ tests) are capped at 200 entries and report their capped length alongside the `*
 counts described above. `budget.usedTokens` is the real approximate cost of the serialized response
 (excluding the `budget` field), `budget.dropped` records how many items each section lost, and
 `budget.truncated` is true when any section was cut **or** when the mandatory skeleton alone is
-over budget. Snippets are off by default and capped to three lines per hit. History is on by
+over budget. `impact.transitiveCallers.omitted` is recomputed after budget trimming, so it
+includes the symbols dropped by the token budget, not only those cut by the 200-entry cap.
+Snippets are off by default and capped to three lines per hit. History is on by
 default (10 commits); `--no-history` skips git entirely.
 
 ### History semantics
@@ -473,8 +475,9 @@ The MCP server exposes **13 read-only tools**.
 None of them modifies the working tree, git history, or remotes. Every query tool may first run
 an **incremental git-sync on read** (the same sync `search`/`retrieve` perform); that only
 updates DeepIndex's own index metadata — commits, entities, and backlinks in the local SQLite
-store — never repository contents. Results are bounded: `find_usages` and `call_graph` are
-paged (`Page<T>` with `total`/`omitted`); `symbol_history` returns a `SymbolHistory` report in
+store — never repository contents. Results are bounded: `find_usages` returns
+`{ symbol, usages: Page }` and `call_graph` returns `{ callers?, callees? }` (each a `Page`
+with `total`/`omitted`); `symbol_history` returns a `SymbolHistory` report in
 symbol mode and a `Page<SymbolCommit>` in `path` mode; `find_symbol` is capped at 200 rows;
 `impact` caps each array at 200 entries and reports the true totals (`directCallersTotal`,
 `transitiveCallers.total`/`omitted`, `affectedFilesTotal`, `affectedTestsTotal`). The

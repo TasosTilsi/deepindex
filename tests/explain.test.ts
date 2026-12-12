@@ -334,6 +334,8 @@ describe('explain', () => {
         const outcome = explain(db, dir, 'target', { history: false, budgetTokens });
         expect(outcome).not.toBeNull();
         if (outcome === null || 'error' in outcome) throw new Error('unexpected outcome');
+        // Non-vacuous: the omitted invariant below would hold trivially at total 0.
+        expect(outcome.impact.transitiveCallers.total).toBe(30);
         const returned = outcome.impact.transitiveCallers.byDepth.reduce(
           (sum, group) => sum + group.symbols.length,
           0

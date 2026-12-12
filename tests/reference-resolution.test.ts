@@ -325,6 +325,55 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('types.ts', 'render')).toMatchObject({ target: render, confidence: 'heuristic' });
   });
 
+  // Accepted limitation (v0.4.0): a receiver-qualified call whose receiver is a
+  // namespace/package name has no derivable type, so it stays unresolved rather than being
+  // name-matched to a same-named free function. These pin that behaviour until the parser
+  // records import aliases; `this`/`self` and annotated receivers still resolve, and
+  // compound types stay unresolved by design.
+  it('leaves a TS namespace-qualified call unresolved', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export function helper() { return 1; }\n',
+      'use.ts':
+        "import * as lib from './lib.js';\n" +
+        'export function caller() { return lib.helper(); }\n',
+    });
+
+    expect(repo.ref('use.ts', 'helper')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    const caller = repo.symbolId('use.ts', 'caller');
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('leaves a Python module-qualified call unresolved', async () => {
+    const repo = await makeRepo({
+      'lib.py': 'def helper():\n    return 1\n',
+      'use.py': 'import lib\n\n\ndef caller():\n    return lib.helper()\n',
+    });
+
+    expect(repo.ref('use.py', 'helper')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    const caller = repo.symbolId('use.py', 'caller');
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('leaves a Rust module-qualified call unresolved', async () => {
+    const repo = await makeRepo({
+      'lib.rs': 'pub fn helper() -> i32 { 1 }\n',
+      'use.rs': 'mod lib;\n\nfn caller() -> i32 { lib::helper() }\n',
+    });
+
+    expect(repo.ref('use.rs', 'helper')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    const caller = repo.symbolId('use.rs', 'caller');
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
   it('emits extends and implements edges', async () => {
     const repo = await makeRepo({
       'a.ts': [

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, mkdirSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, mkdirSync, symlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
@@ -304,6 +304,25 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
       expect(r.stderr).toMatch(/unknown harness/);
     } finally {
       rmSync(target, { recursive: true, force: true });
+    }
+  });
+
+  it('mcp install exits 1 and reports the refusal instead of claiming success', async () => {
+    const target = mkdtempSync(join(tmpdir(), 'deepindex-cli-mcp-install-'));
+    const outside = mkdtempSync(join(tmpdir(), 'deepindex-cli-mcp-outside-'));
+    try {
+      // `.claude` is planted as a link out of the repository, so the settings write is refused.
+      // The command used to print "installed" and exit 0 anyway.
+      symlinkSync(outside, join(target, '.claude'));
+
+      const r = await run(['mcp', 'install'], { cwd: target });
+      expect(r.code).toBe(1);
+      expect(r.stderr).toMatch(/symbolic link|refus/i);
+      expect(r.stdout).not.toMatch(/installed/);
+      expect(existsSync(join(outside, 'settings.json'))).toBe(false);
+    } finally {
+      rmSync(target, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 

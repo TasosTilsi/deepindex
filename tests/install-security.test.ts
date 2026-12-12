@@ -89,6 +89,26 @@ describe('a repository that plants the install targets', () => {
     }
   });
 
+  it('allows a repository root that is itself a symbolic link', () => {
+    const base = tempRepo();
+    const realRoot = join(base, 'real-root');
+    const link = join(base, 'link');
+    try {
+      // The root is user-supplied: invoking install through a symlinked path (a dotfiles
+      // checkout, a mounted workspace) must not be mistaken for a planted target. The writes
+      // land in the real root; the final/intermediate refusals below still apply.
+      mkdirSync(realRoot, { recursive: true });
+      symlinkSync(realRoot, link);
+
+      const result = installHarness(link, 'claude-code');
+      expect(result.ok).toBe(true);
+      expect(existsSync(join(realRoot, '.claude', 'settings.json'))).toBe(true);
+      expect(existsSync(join(realRoot, '.mcp.json'))).toBe(true);
+    } finally {
+      rmSync(base, { recursive: true, force: true });
+    }
+  });
+
   it('refuses an unparseable settings file and keeps whatever was in it', () => {
     const repo = tempRepo();
     try {

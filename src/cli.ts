@@ -1131,6 +1131,10 @@ program
     .action(async (subcommand: string, opts: { db: string }) => {
       if (subcommand === 'install') {
         const r = installClaudeSettings(process.cwd());
+        if (r.refused) {
+          console.error(`deepindex mcp install: ${r.refused}`);
+          process.exit(1);
+        }
         console.log(`installed MCP + hooks into ${r.path} (mcp: ${r.mcpAdded}, hooks: ${r.hooksAdded})`);
         return;
       }
