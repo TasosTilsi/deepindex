@@ -86,11 +86,17 @@ deepindex analyze architecture --json
 deepindex analyze similar parseConfig
 ```
 
-Paging is not uniform across the verbs. `usages`, `callers`, `callees`, and the paged analysis
-kinds (`dead-code`, `hotspots`, `similar`) return `Page<T>` (`total`/`items`/`omitted`; the
-library also pages `testsFor`, `coChange`, and `fileHistory`). `find` returns a symbol array;
-`impact`, `history`, and `architecture` return report objects; `analyze cycles` returns an
-array. `--limit`/`--offset` clamp to the same bounded ranges as the library API.
+`callers`, `callees`, and the paged analysis kinds (`dead-code`, `hotspots`,
+`similar`) return `Page<T>` (`total`/`items`/`omitted`; the library also pages
+`testsFor`, `coChange`, and `fileHistory`). `usages --json` returns a
+`SymbolContext` composite: `symbol`, `definitions`, `definitionsTotal`, `usages`
+(a `Page`), `callers`, and `callees`; the text output prints only the usages page.
+`find` returns a symbol array; `impact`, `history`, and `architecture` return
+report objects; `analyze cycles` returns an array. `--limit`/`--offset` clamp to
+the same bounded ranges as the library API.
+
+`find --json` reports `startLine`/`endLine` as 0-based tree-sitter rows; usage and
+reference `line` fields are 1-based. The dashboard renders 1-based lines for both.
 
 Unpaged report arrays are bounded too. `impact.directCallers`, the flattened
 `impact.transitiveCallers.byDepth`, `impact.affectedFiles`, `impact.affectedTests`, and
