@@ -6,6 +6,8 @@ export interface HookPayload {
   sessionId?: string;
   event?: string;
   summary?: string;
+  prompt?: string;
+  toolName?: string;
 }
 
 /** Parse a hook stdin payload defensively. Anything that is not a JSON object
@@ -25,6 +27,8 @@ export function parseHookPayload(raw: string): HookPayload {
   if (typeof obj.session_id === 'string' && obj.session_id) payload.sessionId = obj.session_id;
   if (typeof obj.hook_event_name === 'string' && obj.hook_event_name) payload.event = obj.hook_event_name;
   if (typeof obj.summary === 'string') payload.summary = obj.summary;
+  if (typeof obj.prompt === 'string') payload.prompt = obj.prompt;
+  if (typeof obj.tool_name === 'string') payload.toolName = obj.tool_name;
   return payload;
 }
 

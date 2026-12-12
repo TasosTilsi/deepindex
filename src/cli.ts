@@ -1172,12 +1172,21 @@ program
         case 'session-start':
           result = await sessionStart(repo, opts.db);
           break;
-        case 'user-prompt-submit':
-          result = await userPromptSubmit(opts.task ?? '', repo, opts.db);
+        case 'user-prompt-submit': {
+          // The installed command passes no prompt argv; Claude Code delivers
+          // it on stdin. Explicit flags win (the OpenCode plugin uses argv).
+          const payload = opts.task === undefined ? parseHookPayload(await readHookStdin()) : {};
+          result = await userPromptSubmit(opts.task ?? payload.prompt ?? '', repo, opts.db);
           break;
-        case 'post-tool-use':
-          result = postToolUse(opts.tool ?? '', opts.session ?? 'unknown');
+        }
+        case 'post-tool-use': {
+          const payload = opts.tool === undefined ? parseHookPayload(await readHookStdin()) : {};
+          result = postToolUse(
+            opts.tool ?? payload.toolName ?? '',
+            opts.session ?? payload.sessionId ?? 'unknown'
+          );
           break;
+        }
         case 'session-end': {
           // Claude Code passes the session context on stdin; the installed
           // command has no session id of its own. Explicit flags win (the
