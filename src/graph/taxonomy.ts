@@ -17,6 +17,13 @@ export const NESTED_TYPE_KINDS: ReadonlySet<string> = new Set([
   'impl',
 ]);
 
+/**
+ * Symbol kinds that exist only as internal member containers: they back member lookup
+ * but are never a user-facing definition. Rust's `impl` block is the case today — the
+ * struct/enum it implements remains the type a reader names.
+ */
+export const INTERNAL_SYMBOL_KINDS: ReadonlySet<string> = new Set(['impl']);
+
 /** Reference kinds that form call-graph edges (callers/callees/impact). */
 export const CALL_REFERENCE_KINDS: readonly ReferenceKind[] = [
   'call',

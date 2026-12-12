@@ -153,7 +153,11 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     wasmFile: 'tree-sitter-go.wasm',
     extensions: ['.go'],
     nodeMap: {
-      'type_declaration': 'class',
+      // A `type_declaration` is only a wrapper (`type (...)`); the named spec inside it is
+      // the declaration. Mapping the wrapper produced no symbol at all, because it has no
+      // name field of its own.
+      'type_spec': 'type',
+      'type_alias': 'type',
       'function_declaration': 'method',
       // Methods with a receiver (`func (t T) M()`) are `method_declaration`.
       'method_declaration': 'method',
@@ -335,10 +339,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
   elixir: {
     wasmFile: 'tree-sitter-elixir.wasm',
     extensions: ['.ex', '.exs'],
-    nodeMap: {
-      'def': 'method',
-      'defmodule': 'class',
-    },
+    // `defmodule`/`def`/`defp`/`defmacro` are all `call` nodes (the keyword is the call's
+    // target), so symbol extraction handles them in parse.ts rather than by node type.
+    nodeMap: {},
     nameFields: ['name'],
   },
   objc: {

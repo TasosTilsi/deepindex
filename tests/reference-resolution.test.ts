@@ -6,6 +6,7 @@ import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { buildReferenceEdges, resolveReferences } from '../src/graph/reference-graph.js';
 import { getDependencies, getDependents } from '../src/graph/symbol-graph.js';
+import { findSymbols, resolveSymbolTarget, symbolContext } from '../src/graph/query.js';
 import type Database from 'better-sqlite3';
 
 interface Repo {
@@ -860,6 +861,84 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('use.jsx', 'Widget')).toMatchObject({
       target: null,
       confidence: 'unresolved',
+    });
+  });
+});
+
+describe('Go and Elixir declaration symbols', () => {
+  it('indexes a Go type and resolves a receiver call through it', async () => {
+    const repo = await makeRepo({
+      'main.go': [
+        'package main',
+        '',
+        'type Service struct{}',
+        '',
+        'func (s *Service) Run() {}',
+        '',
+        'func caller(s Service) { s.Run() }',
+        '',
+      ].join('\n'),
+    });
+
+    const run = repo.symbolId('main.go', 'Run');
+    const found = findSymbols(repo.db, 'Service');
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ kind: 'type' });
+    expect(resolveSymbolTarget(repo.db, 'Service')).toMatchObject({ kind: 'symbol' });
+    expect(repo.ref('main.go', 'Run')).toMatchObject({ target: run, confidence: 'heuristic' });
+  });
+
+  it('indexes Elixir modules and functions without def-keyword references', async () => {
+    const repo = await makeRepo({
+      'lib/demo.ex': 'defmodule Demo do\n  def run do\n    1\n  end\nend\n',
+    });
+
+    const demo = repo.symbolId('lib/demo.ex', 'Demo');
+    const run = repo.symbolId('lib/demo.ex', 'run');
+    expect(findSymbols(repo.db, 'Demo')).toEqual([
+      expect.objectContaining({ id: demo, kind: 'class' }),
+    ]);
+    expect(findSymbols(repo.db, 'run')).toEqual([
+      expect.objectContaining({ id: run, kind: 'method' }),
+    ]);
+    expect(resolveSymbolTarget(repo.db, 'Demo')).toMatchObject({ kind: 'symbol' });
+
+    const defRefs = repo.db
+      .prepare(
+        "SELECT COUNT(*) AS c FROM symbol_refs WHERE name IN ('defmodule','def','defp','defmacro')"
+      )
+      .get() as { c: number };
+    expect(defRefs.c).toBe(0);
+  });
+
+  it('hides the internal Rust impl container from user-facing queries', async () => {
+    const repo = await makeRepo({
+      'src/lib.rs': 'pub struct Service;\nimpl Service {\n  fn run(&self) {}\n}\n',
+    });
+
+    // The internal container is kept for member lookup (Task 6); it must not read as
+    // a second user-facing `Service` definition.
+    const implCount = (
+      repo.db.prepare("SELECT COUNT(*) AS c FROM symbols WHERE kind = 'impl'").get() as { c: number }
+    ).c;
+    expect(implCount).toBe(1);
+
+    const found = findSymbols(repo.db, 'Service');
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ kind: 'class' });
+    expect(resolveSymbolTarget(repo.db, 'Service')).toMatchObject({
+      kind: 'symbol',
+      symbol: { kind: 'class' },
+    });
+
+    const context = symbolContext(repo.db, 'Service');
+    expect(context && 'definitions' in context ? context.definitions : []).toHaveLength(1);
+
+    // The impl container still backs `Class.method` lookup for its members.
+    const run = repo.symbolId('src/lib.rs', 'run');
+    expect(resolveSymbolTarget(repo.db, 'Service.run')).toMatchObject({
+      kind: 'symbol',
+      symbol: { id: run },
     });
   });
 });

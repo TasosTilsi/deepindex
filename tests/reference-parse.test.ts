@@ -126,6 +126,102 @@ describe('method symbols', () => {
   });
 });
 
+describe('Go type declarations', () => {
+  it('emits a type symbol named by the type_spec and type_alias', async () => {
+    const src = 'package main\n\ntype Service struct{}\n\ntype Alias = Service\n';
+    const { symbols } = await parseFile('a.go', src, '.go');
+
+    const services = symbols.filter((s) => s.name === 'Service');
+    expect(services).toHaveLength(1);
+    expect(services[0]).toMatchObject({ kind: 'type', exported: true, nameLine: 3 });
+
+    const alias = symbols.find((s) => s.name === 'Alias');
+    expect(alias).toMatchObject({ kind: 'type', exported: true });
+    // No symbol is ever produced from the `type_declaration` wrapper itself.
+    expect(symbols.every((s) => s.name.length > 0)).toBe(true);
+  });
+
+  it('keeps the aliased type as a type reference and the spec name out of the refs', async () => {
+    const src = 'package main\n\ntype Alias = Service\n';
+    const { references } = await parseFile('a.go', src, '.go');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Service', kind: 'type', startLine: 3 })
+    );
+    expect(references.some((r) => r.name === 'Alias')).toBe(false);
+  });
+});
+
+describe('Elixir definitions', () => {
+  const src = [
+    'defmodule Demo do',
+    '  def run do',
+    '    1',
+    '  end',
+    '  defp hidden do',
+    '    2',
+    '  end',
+    '  defmacro mac(x), do: x',
+    'end',
+    '',
+  ].join('\n');
+
+  it('emits symbols for defmodule, def, defp and defmacro calls', async () => {
+    const { symbols } = await parseFile('a.ex', src, '.ex');
+
+    expect(symbols).toContainEqual(
+      expect.objectContaining({ name: 'Demo', kind: 'class', exported: true, nameLine: 1 })
+    );
+    expect(symbols).toContainEqual(
+      expect.objectContaining({ name: 'run', kind: 'method', exported: true, nameLine: 2 })
+    );
+    expect(symbols).toContainEqual(
+      expect.objectContaining({ name: 'hidden', kind: 'method', exported: false, nameLine: 5 })
+    );
+    expect(symbols).toContainEqual(
+      expect.objectContaining({ name: 'mac', kind: 'method', nameLine: 8 })
+    );
+  });
+
+  it('does not emit the definition keywords as references', async () => {
+    const { references } = await parseFile('a.ex', src, '.ex');
+    for (const keyword of ['defmodule', 'def', 'defp', 'defmacro']) {
+      expect(
+        references.some((r) => r.name === keyword),
+        `${keyword} must not be a reference`
+      ).toBe(false);
+    }
+  });
+});
+
+describe('Rust impl containers', () => {
+  it('names the internal impl container after the implemented type', async () => {
+    const src = 'struct Service;\nimpl Service {\n  fn run(&self) {}\n}\n';
+    const { symbols } = await parseFile('a.rs', src, '.rs');
+
+    const types = symbols.filter((s) => s.name === 'Service' && s.kind === 'class');
+    const impls = symbols.filter((s) => s.kind === 'impl');
+    expect(types).toHaveLength(1);
+    expect(impls).toHaveLength(1);
+    expect(impls[0]!.name).toBe('Service');
+    // The struct remains the user-facing definition; the impl is an extra internal row.
+    expect(symbols.filter((s) => s.name === 'Service')).toHaveLength(2);
+  });
+
+  it('names a trait impl after the implemented type, not the trait', async () => {
+    const { symbols } = await parseFile(
+      'a.rs',
+      'impl Display for Service { fn fmt(&self) {} }\n',
+      '.rs'
+    );
+    expect(symbols.find((s) => s.kind === 'impl')?.name).toBe('Service');
+  });
+
+  it('names a generic impl container after the base type', async () => {
+    const { symbols } = await parseFile('a.rs', 'impl<T> Service<T> { fn run(&self) {} }\n', '.rs');
+    expect(symbols.find((s) => s.kind === 'impl')?.name).toBe('Service');
+  });
+});
+
 describe('language reference config', () => {
   it('lists atomic reference node types, never composite wrappers', () => {
     const wrappers = new Set(['generic_name', 'qualified_name']);

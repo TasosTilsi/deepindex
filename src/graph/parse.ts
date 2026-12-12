@@ -158,7 +158,14 @@ export async function parseFile(
     const references: ParsedReference[] = [];
     let referencesTruncated = false;
     if (config) {
-      referencesTruncated = collectReferences(tree.rootNode, references, symbols, config, opts);
+      referencesTruncated = collectReferences(
+        tree.rootNode,
+        references,
+        symbols,
+        config,
+        langKey,
+        opts
+      );
     }
 
     return { symbols, imports, references, referencesTruncated };
@@ -179,6 +186,49 @@ class GrammarUnavailableError extends Error {
     super(`Grammar not available for ${langKey}: ${wasmPath}`);
     this.name = 'GrammarUnavailableError';
   }
+}
+
+/** Elixir defines a module or function with a `call` whose target is the keyword. */
+const ELIXIR_DEFINITION_KEYWORDS: ReadonlySet<string> = new Set([
+  'defmodule',
+  'def',
+  'defp',
+  'defmacro',
+]);
+
+/**
+ * Elixir's `defmodule`/`def`/`defp`/`defmacro` are `call` nodes, not declaration node
+ * types, so the generic nodeMap cannot express them. The called keyword decides the
+ * kind; the first argument carries the name (a bare identifier, an `alias`, or the
+ * callee of a parameterised `def run(x)`).
+ */
+function elixirDefinitionSymbol(node: SyntaxNode): ParsedSymbol | null {
+  const target = node.childForFieldName('target');
+  if (!target || !ELIXIR_DEFINITION_KEYWORDS.has(target.text)) return null;
+  // The argument list is an `arguments` node but not a named field in this grammar.
+  const args = node.namedChildren.find((child) => child.type === 'arguments');
+  const first = args?.namedChildren[0];
+  if (!first) return null;
+  const nameNode =
+    first.type === 'call'
+      ? first.childForFieldName('target') ??
+        first.namedChildren.find((child) => child.type === 'identifier')
+      : first;
+  if (!nameNode) return null;
+
+  return {
+    name: nameNode.text,
+    kind: target.text === 'defmodule' ? 'class' : 'method',
+    startLine: node.startPosition.row,
+    endLine: node.endPosition.row,
+    nameLine: nameNode.startPosition.row + 1,
+    nameStartCol: nameNode.startPosition.column,
+    nameEndCol: nameNode.endPosition.column,
+    // `defp` is the module-private form; every other definition is importable.
+    exported: target.text !== 'defp',
+    complexity: calculateComplexity(node),
+    docstring: extractDocstring(node),
+  };
 }
 
 function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string): void {
@@ -234,6 +284,13 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
       }
     }
     return;
+  }
+
+  if (langKey === 'elixir' && kind === 'call') {
+    const sym = elixirDefinitionSymbol(node);
+    if (sym) out.push(sym);
+    // Deliberately no return: a `defmodule` body nests further `def` calls, and this
+    // function descends at its END.
   }
 
   const normalized = config.nodeMap[kind];
@@ -395,6 +452,21 @@ function nodeToSymbol(
   if (!config) return null;
   let name: string | null = null;
   let nameNode: SyntaxNode | null = null;
+
+  // Rust's `impl` block names the implemented type through its `type` field; the `trait`
+  // field names the trait in `impl Trait for Type`. The container is keyed by the type a
+  // receiver and the struct share, so generics are reduced to their base identifier.
+  if (langKey === 'rust' && node.type === 'impl_item') {
+    const typeNode = node.childForFieldName('type');
+    if (typeNode) {
+      const base =
+        typeNode.type === 'generic_type'
+          ? typeNode.childForFieldName('type') ?? typeNode
+          : typeNode;
+      name = base.text;
+      nameNode = base;
+    }
+  }
 
   for (const field of config.nameFields) {
     const n = node.childForFieldName(field);
@@ -1242,6 +1314,21 @@ function isBindingName(node: SyntaxNode): boolean {
 }
 
 /**
+ * Elixir's `defmodule`/`def`/`defp`/`defmacro` keywords are the `target` of a `call`
+ * node. They declare a symbol rather than name a callable, so they are never references.
+ */
+function isDeclarationKeywordTarget(node: SyntaxNode, langKey: string): boolean {
+  if (langKey !== 'elixir') return false;
+  const parent = node.parent;
+  return (
+    parent !== null &&
+    parent.type === 'call' &&
+    sameNode(parent.childForFieldName('target'), node) &&
+    ELIXIR_DEFINITION_KEYWORDS.has(node.text)
+  );
+}
+
+/**
  * Walk the tree once, emitting identifier occurrences. Returns whether the occurrence cap
  * was hit (`referencesTruncated`).
  */
@@ -1250,6 +1337,7 @@ function collectReferences(
   out: ParsedReference[],
   symbols: ParsedSymbol[],
   config: LanguageConfig,
+  langKey: string,
   opts: ParseOptions
 ): boolean {
   const referenceTypes = new Set(config.referenceNodes ?? ['identifier']);
@@ -1272,7 +1360,11 @@ function collectReferences(
 
     if (referenceTypes.has(node.type)) {
       const position = `${node.startPosition.row + 1}:${node.startPosition.column}`;
-      if (!declarationNames.has(position) && !isBindingName(node)) {
+      if (
+        !declarationNames.has(position) &&
+        !isBindingName(node) &&
+        !isDeclarationKeywordTarget(node, langKey)
+      ) {
         const classified = classifyReference(node, callTypes, referenceTypes);
         const keepRegardless = NON_FILTERABLE_KINDS.has(classified.kind);
         const filtered =

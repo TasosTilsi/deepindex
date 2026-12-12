@@ -17,7 +17,19 @@ import {
   mapSymbol,
   type SymbolRow,
 } from './symbol-rows.js';
-import { CALL_REFERENCE_KINDS, NESTED_TYPE_KINDS } from './taxonomy.js';
+import {
+  CALL_REFERENCE_KINDS,
+  INTERNAL_SYMBOL_KINDS,
+  NESTED_TYPE_KINDS,
+} from './taxonomy.js';
+
+/**
+ * User-facing symbol queries hide internal containers (Rust `impl`). Member lookup still
+ * sees them through `NESTED_TYPE_KINDS`, so `Service.run` keeps working.
+ */
+const NON_USER_FACING_KIND_SQL = `s.kind NOT IN (${[...INTERNAL_SYMBOL_KINDS]
+  .map((kind) => `'${kind.replace(/'/g, "''")}'`)
+  .join(', ')})`;
 
 export interface FindSymbolsOptions {
   /** Maximum rows to return. Defaults to 20, clamped to 200. */
@@ -54,6 +66,7 @@ export function findSymbols(
 
   const conditions = [
     "(LOWER(s.name) = LOWER(?) OR LOWER(s.name) LIKE ? ESCAPE '\\')",
+    NON_USER_FACING_KIND_SQL,
   ];
   // Bind order mirrors placeholder appearance:
   //   WHERE exact, WHERE substring, [kind], [exported], [pathPrefix],
@@ -155,9 +168,11 @@ function getSymbolById(db: Database.Database, id: number): SymbolDef | null {
 
 /** Bare-name grammar: exact case first, then case-insensitive; never pick between matches. */
 function resolveBareName(db: Database.Database, name: string): TargetResolution {
-  let rows = selectSymbols(db, 's.name = ?', [name]);
+  let rows = selectSymbols(db, `s.name = ? AND ${NON_USER_FACING_KIND_SQL}`, [name]);
   if (rows.length === 0) {
-    rows = selectSymbols(db, 'LOWER(s.name) = LOWER(?)', [name]);
+    rows = selectSymbols(db, `LOWER(s.name) = LOWER(?) AND ${NON_USER_FACING_KIND_SQL}`, [
+      name,
+    ]);
   }
   if (rows.length === 0) return { kind: 'not-found' };
   if (rows.length === 1) return { kind: 'symbol', symbol: rows[0]! };
@@ -170,7 +185,10 @@ function resolvePathQualified(
   path: string,
   name: string
 ): TargetResolution {
-  const rows = selectSymbols(db, 'f.path = ? AND s.name = ?', [path, name]);
+  const rows = selectSymbols(db, `f.path = ? AND s.name = ? AND ${NON_USER_FACING_KIND_SQL}`, [
+    path,
+    name,
+  ]);
   if (rows.length === 0) return { kind: 'not-found' };
   if (rows.length === 1) return { kind: 'symbol', symbol: rows[0]! };
   return { kind: 'ambiguous', candidates: rows };
@@ -500,7 +518,9 @@ export function symbolContext(
 
   const symbol = resolution.symbol;
   const offset = normalizeOffset(opts.offset);
-  const definitions = selectSymbols(db, 's.name = ?', [symbol.name]);
+  const definitions = selectSymbols(db, `s.name = ? AND ${NON_USER_FACING_KIND_SQL}`, [
+    symbol.name,
+  ]);
 
   return {
     symbol,
