@@ -589,6 +589,12 @@ describe('destructuring defaults and computed keys', () => {
     expect(references.some((r) => r.name === 'v')).toBe(false);
   });
 
+  it('keeps a non-computed pattern key out of refs', async () => {
+    const { references } = await parseFile('a.ts', 'const { a: target } = obj;\n', '.ts');
+    expect(references.some((r) => r.name === 'a')).toBe(false);
+    expect(references.some((r) => r.name === 'target')).toBe(false);
+  });
+
   it('descends into defaults and computed keys in parameters and nested patterns', async () => {
     const src = 'function f({ a: y = helper(), [key]: { b = other() } }) {}\n';
     const { references } = await parseFile('a.ts', src, '.ts');
@@ -680,6 +686,18 @@ describe('binding positions', () => {
     const { references } = await parseFile('a.py', src, '.py');
     expect(references.some((r) => r.name === 'a' && r.startLine === 1)).toBe(false);
     expect(references.some((r) => r.name === 'b')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'a', startLine: 2 }));
+  });
+
+  it('keeps Python attribute and subscript targets as references', async () => {
+    const src = 'for obj.attr, data[i] in pairs:\n    use(obj)\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    for (const name of ['obj', 'attr', 'data', 'i', 'pairs']) {
+      expect(
+        references.some((r) => r.name === name && r.startLine === 1),
+        `${name} is a reference`
+      ).toBe(true);
+    }
   });
 
   it('excludes Python comprehension targets but keeps the body usage', async () => {
@@ -708,6 +726,15 @@ describe('binding positions', () => {
     const { references } = await parseFile('a.py', src, '.py');
     expect(references.some((r) => r.name === 'a' && r.startLine === 1)).toBe(false);
     expect(references.some((r) => r.name === 'b')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'a', startLine: 2 }));
+  });
+
+  it('keeps a Python attribute with-as target as references', async () => {
+    const src = 'with open(path) as obj.attr:\n    pass\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    for (const name of ['obj', 'attr', 'path']) {
+      expect(references.some((r) => r.name === name), `${name} is a reference`).toBe(true);
+    }
   });
 
   it('excludes Python lambda targets but keeps the body and defaults', async () => {
@@ -732,10 +759,23 @@ describe('binding positions', () => {
     );
   });
 
+  it('excludes every name of a grouped Go field declaration', async () => {
+    const src = 'package main\n\ntype S struct {\n  A, B, C string\n}\n';
+    const { references } = await parseFile('a.go', src, '.go');
+    for (const name of ['A', 'B', 'C']) {
+      expect(references.some((r) => r.name === name), `${name} is a field name`).toBe(false);
+    }
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'string', kind: 'type', startLine: 4 })
+    );
+  });
+
   it('excludes Go interface method names', async () => {
     const src = 'package main\n\ntype I interface {\n  Do(x int) error\n}\n';
     const { references } = await parseFile('a.go', src, '.go');
     expect(references.some((r) => r.name === 'Do')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'int', kind: 'type' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'error', kind: 'type' }));
   });
 
   it('excludes Rust field and variant names but keeps field accesses', async () => {

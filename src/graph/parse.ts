@@ -1227,7 +1227,7 @@ function findReceiverType(node: SyntaxNode, receiver: string): string | undefine
   return undefined;
 }
 
-/** Python target containers whose identifiers all bind (`for a, b in ...`). */
+/** Python target containers whose identifiers can bind (`for a, b in ...`). */
 const PYTHON_TARGET_PATTERNS: ReadonlySet<string> = new Set([
   'pattern_list',
   'tuple',
@@ -1235,6 +1235,21 @@ const PYTHON_TARGET_PATTERNS: ReadonlySet<string> = new Set([
   'list',
   'list_pattern',
 ]);
+
+/**
+ * Python target containers bind only bare names. An attribute (`obj.attr`) or subscript
+ * (`data[i]`) target writes through an existing object, so its base and index stay
+ * references even when the target is a tuple element or an `as` alias.
+ */
+function pythonTargetBinds(root: SyntaxNode, node: SyntaxNode): boolean {
+  let cur: SyntaxNode | null = node;
+  // Node wrappers are not identity-stable across `parent` access, so compare spans.
+  while (cur && !sameNode(cur, root)) {
+    if (cur.type === 'attribute' || cur.type === 'subscript') return false;
+    cur = cur.parent;
+  }
+  return cur !== null;
+}
 
 /**
  * Classify an occurrence inside a destructuring pattern: `true` for a bound name,
@@ -1336,18 +1351,20 @@ function isBindingName(node: SyntaxNode): boolean {
       const left = cur.childForFieldName('left');
       if (!left) continue;
       if (sameNode(left, node)) return true;
-      // Python unpacks tuple/list targets; every identifier in them binds.
-      if (PYTHON_TARGET_PATTERNS.has(left.type) && isAncestorOrSelf(left, node)) return true;
+      // Python unpacks tuple/list targets; bare names in them bind, while an
+      // attribute/subscript target's identifiers stay references.
+      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
       continue;
     }
-    if (cur.type === 'as_pattern_target') return true;
+    if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
   }
 
   // Go/Rust declarations: struct/interface member and enum-variant names are names,
-  // not usages. An embedded Go type (its field has no `name`) and a `self.field`
-  // access stay references.
+  // not usages. Go groups names without a `name` field (`A, B string` has one
+  // `field_identifier` per name); Rust's `name` field is also a direct field_identifier
+  // child. Any other direct child (an embedded Go type, a Rust type) stays a reference.
   if (parent.type === 'field_declaration') {
-    return sameNode(parent.childForFieldName('name'), node);
+    return parent.namedChildren.some((c) => c.type === 'field_identifier' && sameNode(c, node));
   }
   if (parent.type === 'method_elem' || parent.type === 'enum_variant') {
     return sameNode(parent.childForFieldName('name'), node);

@@ -996,4 +996,24 @@ describe('destructuring defaults and binding positions', () => {
       .get() as { c: number };
     expect(refs.c).toBe(0);
   });
+
+  it('does not emit refs for grouped Go field names', async () => {
+    const repo = await makeRepo({
+      'main.go': [
+        'package main',
+        '',
+        'func B() {}',
+        '',
+        'type S struct {',
+        '  A, B string',
+        '}',
+        '',
+      ].join('\n'),
+    });
+
+    const refs = repo.db
+      .prepare("SELECT COUNT(*) AS c FROM symbol_refs WHERE name IN ('A', 'B')")
+      .get() as { c: number };
+    expect(refs.c).toBe(0);
+  });
 });
