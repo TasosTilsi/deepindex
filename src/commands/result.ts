@@ -87,9 +87,11 @@ export function parsePageOptions(
   return { limit: limit ?? DEFAULT_LIMIT, offset: offset ?? 0 };
 }
 
-/** Render `path:name` candidates for an ambiguous-target error, deterministically. */
+/** Render `path:name (line N)` candidates for an ambiguous-target error, deterministically. */
 export function formatCandidates(candidates: readonly SymbolDef[]): string {
-  return candidates.map((candidate) => `${candidate.path}:${candidate.name}`).join(', ');
+  return candidates
+    .map((candidate) => `${candidate.path}:${candidate.name} (line ${candidate.startLine + 1})`)
+    .join(', ');
 }
 
 export type ResolvedTarget =
