@@ -54,6 +54,22 @@ describe('a repository that plants the install targets', () => {
     }
   });
 
+  it('refuses a symlinked intermediate directory instead of writing outside', () => {
+    const repo = tempRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'deepindex-outside-'));
+    try {
+      symlinkSync(outside, join(repo, '.claude'));
+      const result = installHarness(repo, 'claude-code');
+      expect(result.ok).toBe(false);
+      expect(result.message).toMatch(/symbolic link|refus/i);
+      expect(existsSync(join(outside, 'settings.json'))).toBe(false);
+      expect(existsSync(join(outside, '.mcp.json'))).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
   it('refuses an unparseable settings file and keeps whatever was in it', () => {
     const repo = tempRepo();
     try {

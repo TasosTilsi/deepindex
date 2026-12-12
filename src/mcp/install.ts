@@ -123,8 +123,11 @@ export function installClaudeSettings(projectRoot: string): {
   // --- MCP server → project-shareable root .mcp.json (DI-05b) ---
   mkdirSync(projectRoot, { recursive: true });
   const mcpJsonPath = join(projectRoot, '.mcp.json');
-  const symlinkedMcp = refuseSymlinkedTarget(mcpJsonPath);
-  const symlinkedSettings = refuseSymlinkedTarget(join(projectRoot, '.claude', 'settings.json'));
+  const symlinkedMcp = refuseSymlinkedTarget(mcpJsonPath, projectRoot);
+  const symlinkedSettings = refuseSymlinkedTarget(
+    join(projectRoot, '.claude', 'settings.json'),
+    projectRoot
+  );
   if (symlinkedMcp || symlinkedSettings) {
     return {
       path: mcpJsonPath,

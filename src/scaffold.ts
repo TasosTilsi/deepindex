@@ -12,7 +12,7 @@
  * is exercised by the suite, and it works the same on any machine with Node.
  */
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { npxCommand } from './version.js';
 
 /** Where pre-existing files are copied before install may rewrite them. */
@@ -110,19 +110,36 @@ export function guardClaudeSettings(repoRoot: string): {
 }
 
 /**
- * Refuses a target that is a symbolic link.
+ * Refuses a target that is, or passes through, a symbolic link.
  *
  * The repository being installed into is untrusted input: `ln -s ~/.bashrc .claude/settings.json`
  * makes every write follow the link out of the repository, and the install would overwrite the
- * user's shell profile. Returns the message to show, or null when the path is safe (or absent).
+ * user's shell profile. A link one level up (`ln -s /outside .claude`) is just as dangerous: the
+ * settings file does not exist yet, so a check of the final component alone would see nothing.
+ *
+ * Walks every component from `target` up to and including `stopAt` (the trusted repository root)
+ * and returns the message to show for the first symlink found, or null when the path is safe (or
+ * absent). `stopAt` is optional for direct callers, but production callers pass the root so the
+ * walk does not inspect parents the user legitimately controls.
  */
-export function refuseSymlinkedTarget(target: string): string | null {
-  try {
-    if (lstatSync(target).isSymbolicLink()) {
-      return `${target} is a symbolic link — refusing to write through it. Remove it or point it at a real file inside the repository.`;
+export function refuseSymlinkedTarget(target: string, stopAt?: string): string | null {
+  const absolute = resolve(target);
+  const stop = stopAt === undefined ? undefined : resolve(stopAt);
+  let current = absolute;
+  while (true) {
+    try {
+      if (lstatSync(current).isSymbolicLink()) {
+        return `${current} is a symbolic link — refusing to write through it. Remove it or point it at a real file inside the repository.`;
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        return `${current} could not be inspected — refusing to write through it.`;
+      }
     }
-  } catch {
-    // Does not exist: nothing to refuse.
+    if (stop !== undefined && current === stop) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
   }
   return null;
 }
@@ -143,6 +160,9 @@ export function backupFiles(
   const dir = join(repoRoot, BACKUP_ROOT, stamp);
   if (dryRun) return dir;
   for (const rel of targets) {
+    // A target reached through a planted symlink would copy the file the link points at — an
+    // arbitrary read outside the repository — into the backup snapshot.
+    if (refuseSymlinkedTarget(join(repoRoot, rel), repoRoot)) continue;
     const dest = join(dir, rel);
     mkdirSync(dirname(dest), { recursive: true });
     copyFileSync(join(repoRoot, rel), dest);
@@ -154,7 +174,7 @@ export function backupFiles(
 export function ensureGitignore(repoRoot: string, dryRun: boolean): string[] {
   const wanted = ['.deepindex.db', '.deepindex.db-*', `${BACKUP_ROOT}/`];
   const path = join(repoRoot, '.gitignore');
-  if (refuseSymlinkedTarget(path)) return [];
+  if (refuseSymlinkedTarget(path, repoRoot)) return [];
   const text = existsSync(path) ? readFileSync(path, 'utf8') : '';
   const present = new Set(text.split('\n').map((line) => line.trim()));
   const missing = wanted.filter((line) => !present.has(line));
@@ -172,7 +192,7 @@ export function ensureGitignore(repoRoot: string, dryRun: boolean): string[] {
 /** Writes .deepindex.toml when absent. Returns true when it created the file. */
 export function ensureRepoConfig(repoRoot: string, dryRun: boolean): boolean {
   const path = join(repoRoot, '.deepindex.toml');
-  if (refuseSymlinkedTarget(path)) return false;
+  if (refuseSymlinkedTarget(path, repoRoot)) return false;
   if (existsSync(path)) return false;
   if (!dryRun) writeFileSync(path, DEFAULT_REPO_CONFIG);
   return true;
@@ -182,7 +202,7 @@ export function ensureRepoConfig(repoRoot: string, dryRun: boolean): boolean {
 export function ensurePackageScripts(repoRoot: string, dryRun: boolean): string[] {
   const path = join(repoRoot, 'package.json');
   if (!existsSync(path)) return [];
-  if (refuseSymlinkedTarget(path)) return [];
+  if (refuseSymlinkedTarget(path, repoRoot)) return [];
   let pkg: { scripts?: Record<string, string> };
   let text: string;
   try {
@@ -278,7 +298,7 @@ export function appendGuidance(
 ): string | null {
   const name = guidanceTarget(repoRoot, harness);
   const path = join(repoRoot, name);
-  if (refuseSymlinkedTarget(path)) return null;
+  if (refuseSymlinkedTarget(path, repoRoot)) return null;
   const text = existsSync(path) ? readFileSync(path, 'utf8') : '';
   if (text.includes(GUIDANCE_MARKER)) return null;
   if (!dryRun) {

@@ -227,7 +227,7 @@ export function installHarness(
 ): InstallResult {
   const targets = HARNESS_TARGETS[harness];
   for (const rel of targets) {
-    const refusal = refuseSymlinkedTarget(join(projectRoot, rel));
+    const refusal = refuseSymlinkedTarget(join(projectRoot, rel), projectRoot);
     if (refusal) return { harness, path: join(projectRoot, rel), ok: false, message: refusal };
   }
   // `deepindex install` backs these up itself before calling in (it covers the repository config
