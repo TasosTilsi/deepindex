@@ -942,3 +942,58 @@ describe('Go and Elixir declaration symbols', () => {
     });
   });
 });
+
+describe('destructuring defaults and binding positions', () => {
+  it('resolves a call in a destructuring default and emits the call edge', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller(obj) {',
+        '  const { x = helper() } = obj;',
+        '  return x;',
+        '}',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.ts', 'helper');
+    const caller = repo.symbolId('a.ts', 'caller');
+
+    expect(repo.ref('a.ts', 'helper')).toMatchObject({ target: helper, confidence: 'exact' });
+    expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
+  });
+
+  it('resolves a computed destructuring key as a reference', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        "export const KEY = 'x';",
+        'export function caller(obj) {',
+        '  const { [KEY]: value } = obj;',
+        '  return value;',
+        '}',
+      ].join('\n'),
+    });
+
+    const key = repo.symbolId('a.ts', 'KEY');
+    expect(repo.ref('a.ts', 'KEY')).toMatchObject({ target: key, confidence: 'exact' });
+  });
+
+  it('does not emit a ref for a Go struct field that shares a function name', async () => {
+    const repo = await makeRepo({
+      'main.go': [
+        'package main',
+        '',
+        'func Name() {}',
+        '',
+        'type S struct {',
+        '  Name string',
+        '}',
+        '',
+      ].join('\n'),
+    });
+
+    const refs = repo.db
+      .prepare("SELECT COUNT(*) AS c FROM symbol_refs WHERE name = 'Name'")
+      .get() as { c: number };
+    expect(refs.c).toBe(0);
+  });
+});

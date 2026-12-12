@@ -1227,25 +1227,68 @@ function findReceiverType(node: SyntaxNode, receiver: string): string | undefine
   return undefined;
 }
 
-/** Destructuring patterns: every identifier inside is a binding or a key, not a usage. */
-const BINDING_PATTERN_NODES: ReadonlySet<string> = new Set([
-  'object_pattern',
-  'array_pattern',
-  'pair_pattern',
-  'rest_pattern',
-  'assignment_pattern',
-  'list_splat_pattern',
-  'dictionary_splat_pattern',
+/** Python target containers whose identifiers all bind (`for a, b in ...`). */
+const PYTHON_TARGET_PATTERNS: ReadonlySet<string> = new Set([
+  'pattern_list',
+  'tuple',
+  'tuple_pattern',
+  'list',
+  'list_pattern',
 ]);
+
+/**
+ * Classify an occurrence inside a destructuring pattern: `true` for a bound name,
+ * `false` for ordinary code inside the pattern (a computed key or a default-value
+ * expression), `undefined` when no enclosing pattern decides.
+ *
+ * Only the identifier leaves are bindings. A `pair_pattern`'s non-computed key names
+ * a property and is skipped; a `computed_property_name` wraps an expression, so every
+ * identifier inside it is a usage. `assignment_pattern`/`object_assignment_pattern`
+ * split into a binding left side and an expression right side, which is how a call
+ * in `{ x = helper() }` is recovered instead of swallowing the whole subtree.
+ */
+function patternBinding(node: SyntaxNode): boolean | undefined {
+  for (
+    let child: SyntaxNode = node, parent: SyntaxNode | null = node.parent;
+    parent;
+    child = parent, parent = parent.parent
+  ) {
+    switch (parent.type) {
+      case 'computed_property_name':
+        return false;
+      case 'assignment_pattern':
+      case 'object_assignment_pattern': {
+        const left = parent.childForFieldName('left');
+        return left !== null && isAncestorOrSelf(left, node);
+      }
+      case 'pair_pattern': {
+        const key = parent.childForFieldName('key');
+        if (key && isAncestorOrSelf(key, node)) return key.type !== 'computed_property_name';
+        return true; // the value side is a nested binding pattern
+      }
+      case 'rest_pattern':
+      case 'list_splat_pattern':
+      case 'dictionary_splat_pattern':
+        return true;
+      case 'object_pattern':
+      case 'array_pattern':
+        // Direct identifier children are bound names; nested patterns decide their own
+        // children above.
+        return sameNode(child, node);
+      default:
+        break;
+    }
+  }
+  return undefined;
+}
 
 /** Parameter binding names, declarations, and destructuring patterns are not usages. */
 function isBindingName(node: SyntaxNode): boolean {
+  const pattern = patternBinding(node);
+  if (pattern !== undefined) return pattern;
+
   const parent = node.parent;
   if (!parent) return false;
-
-  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
-    if (BINDING_PATTERN_NODES.has(cur.type)) return true;
-  }
 
   // Type-parameter declarations: `function f<T>()`. Uses of `T` elsewhere stay references.
   if (parent.type === 'type_parameter') {
@@ -1270,6 +1313,44 @@ function isBindingName(node: SyntaxNode): boolean {
   }
   if (parent.type === 'required_parameter' || parent.type === 'optional_parameter') {
     return node.type === 'identifier' && parent.namedChildren.some((c) => sameNode(c, node));
+  }
+
+  // Control-flow binding targets. JS/TS inline the declaration into the loop node —
+  // `for (const x of items)` has no `variable_declarator`, and the grammar exposes the
+  // target as the left field. Python binds `for`/comprehension targets, `with ... as`
+  // aliases and lambda parameters the same way. Iterables, bodies and default values
+  // stay references (a default inside a destructuring target is already classified as
+  // ordinary code by `patternBinding`).
+  if (parent.type === 'catch_clause') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  if (parent.type === 'lambda_parameters') return node.type === 'identifier';
+  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+    if (cur.type === 'for_in_statement') {
+      // Only the direct target binds; a member/subscript assignment target's own
+      // identifiers and the loop body/iterable stay references.
+      if (sameNode(cur.childForFieldName('left'), node)) return true;
+      continue;
+    }
+    if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
+      const left = cur.childForFieldName('left');
+      if (!left) continue;
+      if (sameNode(left, node)) return true;
+      // Python unpacks tuple/list targets; every identifier in them binds.
+      if (PYTHON_TARGET_PATTERNS.has(left.type) && isAncestorOrSelf(left, node)) return true;
+      continue;
+    }
+    if (cur.type === 'as_pattern_target') return true;
+  }
+
+  // Go/Rust declarations: struct/interface member and enum-variant names are names,
+  // not usages. An embedded Go type (its field has no `name`) and a `self.field`
+  // access stay references.
+  if (parent.type === 'field_declaration') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'method_elem' || parent.type === 'enum_variant') {
+    return sameNode(parent.childForFieldName('name'), node);
   }
 
   // Local/global declarations. Patterns are handled above.

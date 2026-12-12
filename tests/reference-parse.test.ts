@@ -570,3 +570,182 @@ describe('reference extraction', () => {
     expect(references.some((r) => r.name === 'J' && r.kind === 'implements')).toBe(false);
   });
 });
+
+describe('destructuring defaults and computed keys', () => {
+  it('emits a reference for a call in a destructuring default', async () => {
+    const { references } = await parseFile('a.ts', 'const { x = helper() } = obj;\n', '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'call', startLine: 1 })
+    );
+    expect(references.some((r) => r.name === 'x')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'obj', kind: 'reference' }));
+  });
+
+  it('emits a reference for a computed destructuring key', async () => {
+    const { references } = await parseFile('a.ts', 'const { [key]: v } = obj;\n', '.ts');
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'key', kind: 'reference', startLine: 1 })
+    );
+    expect(references.some((r) => r.name === 'v')).toBe(false);
+  });
+
+  it('descends into defaults and computed keys in parameters and nested patterns', async () => {
+    const src = 'function f({ a: y = helper(), [key]: { b = other() } }) {}\n';
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(expect.objectContaining({ name: 'helper', kind: 'call' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'other', kind: 'call' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'key', kind: 'reference' }));
+    for (const binding of ['y', 'b']) {
+      expect(references.some((r) => r.name === binding), `${binding} is a binding`).toBe(false);
+    }
+  });
+
+  it('keeps defaults inside a for-of destructuring target', async () => {
+    const src = 'for (const { x = helper() } of items) {\n  use(x);\n}\n';
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(expect.objectContaining({ name: 'helper', kind: 'call' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'items', startLine: 1 }));
+    expect(references.some((r) => r.name === 'x' && r.startLine === 1)).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'x', startLine: 2 }));
+  });
+});
+
+describe('binding positions', () => {
+  it('excludes a for-of loop binding but keeps its uses', async () => {
+    const src = 'for (const item of items) {\n  use(item);\n}\n';
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references.some((r) => r.name === 'item' && r.startLine === 1)).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'item', startLine: 2 }));
+  });
+
+  it('excludes a for-in loop binding', async () => {
+    const { references } = await parseFile('a.ts', 'for (const key in obj) {}\n', '.ts');
+    expect(references.some((r) => r.name === 'key')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'obj' }));
+  });
+
+  it('excludes a catch parameter but keeps its uses', async () => {
+    const src = 'try {\n  run();\n} catch (error) {\n  log(error);\n}\n';
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references.some((r) => r.name === 'error' && r.startLine === 3)).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'error', startLine: 4 }));
+  });
+
+  it('descends into a destructured catch parameter', async () => {
+    const src = 'try {} catch ({ [key]: message = helper() }) {}\n';
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references).toContainEqual(expect.objectContaining({ name: 'key', kind: 'reference' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'helper', kind: 'call' }));
+    expect(references.some((r) => r.name === 'message')).toBe(false);
+  });
+
+  it('keeps a member-expression for-of target as references', async () => {
+    const { references } = await parseFile('a.ts', 'for (obj.prop of items) {}\n', '.ts');
+    expect(references).toContainEqual(expect.objectContaining({ name: 'obj' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'prop' }));
+  });
+
+  it('keeps a Python attribute for target as references', async () => {
+    const src = 'for obj.attr in items:\n    pass\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references).toContainEqual(expect.objectContaining({ name: 'obj' }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'attr' }));
+  });
+
+  it('keeps excluding a declaration inside a loop body', async () => {
+    const src = 'for (const x of items) {\n  const y = helper();\n  use(y);\n}\n';
+    const { references } = await parseFile('a.ts', src, '.ts');
+    expect(references.some((r) => r.name === 'y' && r.startLine === 2)).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'y', startLine: 3 }));
+  });
+
+  it('excludes Python for targets', async () => {
+    const src = 'for item in items:\n    use(item)\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references.some((r) => r.name === 'item' && r.startLine === 1)).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'item', startLine: 2 }));
+    expect(references).toContainEqual(expect.objectContaining({ name: 'items', startLine: 1 }));
+  });
+
+  it('excludes Python tuple for targets', async () => {
+    const src = 'for a, b in pairs:\n    use(a)\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references.some((r) => r.name === 'a' && r.startLine === 1)).toBe(false);
+    expect(references.some((r) => r.name === 'b')).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'a', startLine: 2 }));
+  });
+
+  it('excludes Python list for targets', async () => {
+    const src = 'for [a, b] in pairs:\n    use(a)\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references.some((r) => r.name === 'a' && r.startLine === 1)).toBe(false);
+    expect(references.some((r) => r.name === 'b')).toBe(false);
+  });
+
+  it('excludes Python comprehension targets but keeps the body usage', async () => {
+    const src = 'def f(items):\n    return [x + 1 for x in items]\n';
+    const line = src.split('\n')[1]!;
+    const bodyCol = line.indexOf('x');
+    const targetCol = line.lastIndexOf('for x') + 'for '.length;
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references.some((r) => r.name === 'x' && r.startLine === 2 && r.startCol === targetCol)).toBe(
+      false
+    );
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'x', startLine: 2, startCol: bodyCol })
+    );
+  });
+
+  it('excludes Python with-as targets but keeps uses', async () => {
+    const src = 'with open(path) as handle:\n    use(handle)\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references.some((r) => r.name === 'handle' && r.startLine === 1)).toBe(false);
+    expect(references).toContainEqual(expect.objectContaining({ name: 'handle', startLine: 2 }));
+  });
+
+  it('excludes Python with-as tuple targets', async () => {
+    const src = 'with open(path) as (a, b):\n    use(a)\n';
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references.some((r) => r.name === 'a' && r.startLine === 1)).toBe(false);
+    expect(references.some((r) => r.name === 'b')).toBe(false);
+  });
+
+  it('excludes Python lambda targets but keeps the body and defaults', async () => {
+    const src = 'f = lambda x: x + 1\n';
+    const paramCol = src.indexOf('lambda x') + 'lambda '.length;
+    const { references } = await parseFile('a.py', src, '.py');
+    expect(references.some((r) => r.name === 'x' && r.startCol === paramCol)).toBe(false);
+    expect(references.some((r) => r.name === 'x' && r.startCol !== paramCol)).toBe(true);
+
+    const withDefault = await parseFile('b.py', 'f = lambda x=helper(): x\n', '.py');
+    expect(withDefault.references).toContainEqual(
+      expect.objectContaining({ name: 'helper', kind: 'call' })
+    );
+  });
+
+  it('excludes Go struct field names but keeps embedded type references', async () => {
+    const src = 'package main\n\ntype S struct {\n  Name string\n  Embedded\n}\n';
+    const { references } = await parseFile('a.go', src, '.go');
+    expect(references.some((r) => r.name === 'Name')).toBe(false);
+    expect(references).toContainEqual(
+      expect.objectContaining({ name: 'Embedded', kind: 'type', startLine: 5 })
+    );
+  });
+
+  it('excludes Go interface method names', async () => {
+    const src = 'package main\n\ntype I interface {\n  Do(x int) error\n}\n';
+    const { references } = await parseFile('a.go', src, '.go');
+    expect(references.some((r) => r.name === 'Do')).toBe(false);
+  });
+
+  it('excludes Rust field and variant names but keeps field accesses', async () => {
+    const decls = await parseFile('a.rs', 'struct S { field: i32 }\nenum E { A, B }\n', '.rs');
+    expect(decls.references.some((r) => r.name === 'field')).toBe(false);
+    expect(decls.references.some((r) => r.name === 'A' || r.name === 'B')).toBe(false);
+
+    const access = await parseFile('b.rs', 'impl S { fn f(&self) { self.field; } }\n', '.rs');
+    expect(access.references).toContainEqual(
+      expect.objectContaining({ name: 'field', kind: 'reference' })
+    );
+  });
+});
