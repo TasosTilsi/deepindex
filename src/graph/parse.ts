@@ -1076,10 +1076,38 @@ function typeFromLocals(body: SyntaxNode, beforeIndex: number, receiver: string)
   return best?.type;
 }
 
+/** Declarations whose name identifies the type enclosing a `this`/`self` member access. */
+const ENCLOSING_TYPE_NODES: ReadonlySet<string> = new Set([
+  'class_declaration',
+  'abstract_class_declaration',
+  'class',
+  'class_definition',
+  'class_specifier',
+  'struct_specifier',
+  'struct_declaration',
+  'interface_declaration',
+  'record_declaration',
+  'enum_declaration',
+  'impl_item',
+  'trait_item',
+]);
+
+/** The name of the nearest enclosing type declaration, for `this`/`self` receivers. */
+function enclosingTypeName(node: SyntaxNode): string | undefined {
+  for (let cur = node.parent; cur; cur = cur.parent) {
+    if (!ENCLOSING_TYPE_NODES.has(cur.type)) continue;
+    const nameNode = cur.childForFieldName('name') ?? cur.childForFieldName('type');
+    const normalized = nameNode ? normalizeTypeName(nameNode.text) : undefined;
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
 /**
  * Best-effort receiver type: the nearest enclosing declaration's parameter or preceding
- * local annotation for `receiver`. TS/JS, Python, Java and Go shapes are handled; anything
- * else returns undefined rather than guessing.
+ * local annotation for `receiver`. A `this`/`self` receiver with no annotation resolves to
+ * the enclosing type declaration's name. TS/JS, Python, Java, Go, Rust and C++ shapes are
+ * handled; any other receiver with no type evidence returns undefined rather than guessing.
  */
 function findReceiverType(node: SyntaxNode, receiver: string): string | undefined {
   let child: SyntaxNode = node;
@@ -1112,6 +1140,8 @@ function findReceiverType(node: SyntaxNode, receiver: string): string | undefine
       if (type) return type;
     }
   }
+  // `this`/`self` name the enclosing class even though no declaration annotates them.
+  if (receiver === 'this' || receiver === 'self') return enclosingTypeName(node);
   return undefined;
 }
 

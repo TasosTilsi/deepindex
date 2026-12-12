@@ -540,9 +540,9 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
         continue;
       } else if (ref.receiver) {
         // A member access whose receiver type could not be derived (a compound
-        // annotation such as `A | B`, or no annotation at all) is not a free call.
-        // Name matching could bind it to an unrelated same-named symbol, so it stays
-        // unresolved rather than guessed.
+        // annotation such as `A | B`, or a non-`this`/`self` receiver with no
+        // annotation) is not a free call. Name matching could bind it to an unrelated
+        // same-named symbol, so it stays unresolved rather than guessed.
         resolve(ref.id, null, 'unresolved');
         continue;
       } else {

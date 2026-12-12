@@ -256,6 +256,61 @@ describe('deterministic reference resolution', () => {
     });
   });
 
+  it('resolves this.method() to the enclosing class', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export class A {',
+        '  render() { return 1; }',
+        '  other() { return this.render(); }',
+        '}',
+      ].join('\n'),
+    });
+
+    const method = repo.symbolId('a.ts', 'render');
+    const other = repo.symbolId('a.ts', 'other');
+    const ref = repo.ref('a.ts', 'render');
+
+    expect(ref.target).toBe(method);
+    expect(ref.confidence).toBe('heuristic');
+    expect(repo.callEdges(other)).toContainEqual({ to: method, kind: 'calls' });
+  });
+
+  it('resolves self.method() to the enclosing class', async () => {
+    const repo = await makeRepo({
+      'a.py': [
+        'class A:',
+        '    def render(self):',
+        '        return 1',
+        '    def other(self):',
+        '        return self.render()',
+      ].join('\n'),
+    });
+
+    const method = repo.symbolId('a.py', 'render');
+    const other = repo.symbolId('a.py', 'other');
+    const ref = repo.ref('a.py', 'render');
+
+    expect(ref.target).toBe(method);
+    expect(ref.confidence).toBe('heuristic');
+    expect(repo.callEdges(other)).toContainEqual({ to: method, kind: 'calls' });
+  });
+
+  it('leaves an untyped non-this receiver unresolved', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export class A { render() { return 1; } }',
+        'export function f(o: any) { return o.render(); }',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('a.ts', 'f');
+    const ref = repo.ref('a.ts', 'render');
+
+    expect(ref.target).toBeNull();
+    expect(ref.confidence).toBe('unresolved');
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
   it('still resolves a qualified simple receiver type', async () => {
     const repo = await makeRepo({
       'types.ts': [
