@@ -136,11 +136,11 @@ It never throws and never claims `exact` for a span that no longer matches. `aut
 
 - **Module key** — `crossModule` and `architecture.modules` group by the first **two** path
   segments (`.` for root files). This supersedes the earlier "first path segment" wording.
-- **Breaking change** — `likely`: exported/public symbol with a transitive caller in another
-  module or a conventional entry/route file. `possible`: exported/public with same-module
-  callers, callers whose confidence is `heuristic`, **or an exported symbol with no callers at
-  all** (it is exported surface, though no observed call breaks). `unlikely`: unexported, or all
-  callers in the same file.
+- **Breaking change** — computed from the symbol's export status and caller modules, without
+  consulting confidence: `likely` = exported/public with at least one caller in a different
+  module; `possible` = exported/public with only same-module callers, **or with no callers at
+  all** (exported surface, though no observed call breaks); `unlikely` = unexported. Resolution
+  confidence is reported separately (`impact.confidence`), not folded into this label.
 - **Hotspots** — `score = fanIn × complexity × (1 + churn)`, ordered by score desc, then path/id.
 - **Dead code** — exported symbols with no resolved incoming reference, whose file *is*
   imported by another file. Entry files (`main`, `index`, `cli`, `app`, `server`), route/handler
@@ -451,8 +451,9 @@ The MCP server exposes **13 read-only tools**.
 None of them modifies the working tree, git history, or remotes. Every query tool may first run
 an **incremental git-sync on read** (the same sync `search`/`retrieve` perform); that only
 updates DeepIndex's own index metadata — commits, entities, and backlinks in the local SQLite
-store — never repository contents. Results are bounded; `find_usages`, `call_graph`, and
-`symbol_history` use `Page<T>` (`total`/`omitted`), while `find_symbol` and `impact` return
+store — never repository contents. Results are bounded: `find_usages` and `call_graph` are
+paged (`Page<T>` with `total`/`omitted`); `symbol_history` returns a `SymbolHistory` report in
+symbol mode and a `Page<SymbolCommit>` in `path` mode; `find_symbol` and `impact` return
 bounded arrays/objects. All logging goes to stderr (stdout is the protocol).
 
 ## Harness Integration

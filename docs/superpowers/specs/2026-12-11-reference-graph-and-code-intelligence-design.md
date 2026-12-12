@@ -317,10 +317,12 @@ export function similarSymbols(db, symbol, opts?): { symbol: SymbolDef; similari
 **Classification semantics** (fixed, documented, deterministic):
 
 - `breakingChange: 'likely'` — exported/public symbol with any transitive caller in a different
-  module (first two path segments; `.` for root files) or in a conventional entry/route file.
-- `breakingChange: 'possible'` — exported/public with same-module callers, or callers whose
-  resolution confidence is `heuristic`.
-- `breakingChange: 'unlikely'` — unexported, or all callers in the same file.
+  module (first two path segments; `.` for root files).
+- `breakingChange: 'possible'` — exported/public with only same-module callers, or with no
+  callers at all.
+- `breakingChange: 'unlikely'` — unexported.
+- Confidence does not affect this label; `impact.confidence` reports the weakest link
+  separately.
 - `risk.level: 'high'` — `breakingChange: 'likely'`, or fan-in ≥ 20, or the symbol is in the top
   10% of hotspot scores. `'medium'` — `'possible'`, or fan-in ≥ 5. `'low'` otherwise. Each level
   carries human-readable `reasons`.
