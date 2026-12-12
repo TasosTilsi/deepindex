@@ -215,6 +215,61 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller)).toContainEqual({ to: method, kind: 'calls' });
   });
 
+  it('leaves union, intersection, generic and array receivers unresolved', async () => {
+    const repo = await makeRepo({
+      'types.ts': [
+        'export class A { render() { return 1; } }',
+        'export class B { render() { return 2; } }',
+        'export function useUnion(x: A | B) { return x.render(); }',
+        'export function useIntersection(x: A & B) { return x.render(); }',
+        'export function useGeneric(x: Array<A>) { return x.render(); }',
+        'export function useArray(x: A[]) { return x.render(); }',
+      ].join('\n'),
+    });
+
+    const rows = repo.db
+      .prepare("SELECT target_symbol_id AS target, confidence FROM symbol_refs WHERE name = 'render' ORDER BY id")
+      .all() as Array<{ target: number | null; confidence: string }>;
+
+    expect(rows).toHaveLength(4);
+    for (const row of rows) {
+      expect(row.target).toBeNull();
+      expect(row.confidence).toBe('unresolved');
+    }
+    for (const name of ['useUnion', 'useIntersection', 'useGeneric', 'useArray']) {
+      const caller = repo.symbolId('types.ts', name);
+      expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+    }
+  });
+
+  it('leaves a member call with an unknown receiver type unresolved', async () => {
+    const repo = await makeRepo({
+      'types.ts': [
+        'export function render() { return 0; }',
+        'export function caller(target) { return target.render(); }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('types.ts', 'render')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
+  it('still resolves a qualified simple receiver type', async () => {
+    const repo = await makeRepo({
+      'types.ts': [
+        'export class A { render() { return 1; } }',
+        'export function useQualified(x: ns.A) { return x.render(); }',
+      ].join('\n'),
+    });
+
+    // The receiver rule binds the member access to `A.render`; the qualified type
+    // name still normalizes to the `A` type symbol it belongs to.
+    const render = repo.symbolId('types.ts', 'render');
+    expect(repo.ref('types.ts', 'render')).toMatchObject({ target: render, confidence: 'heuristic' });
+  });
+
   it('emits extends and implements edges', async () => {
     const repo = await makeRepo({
       'a.ts': [

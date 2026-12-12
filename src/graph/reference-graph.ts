@@ -274,6 +274,7 @@ interface RefRow {
   file_id: number;
   name: string;
   kind: string;
+  receiver: string | null;
   receiver_type: string | null;
 }
 
@@ -431,7 +432,7 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     .all() as ResolvedSymbolRow[];
   const refs = db
     .prepare(
-      `SELECT id, file_id, name, kind, receiver_type
+      `SELECT id, file_id, name, kind, receiver, receiver_type
          FROM symbol_refs
         ORDER BY id`
     )
@@ -535,6 +536,13 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
             continue;
           }
         }
+        resolve(ref.id, null, 'unresolved');
+        continue;
+      } else if (ref.receiver) {
+        // A member access whose receiver type could not be derived (a compound
+        // annotation such as `A | B`, or no annotation at all) is not a free call.
+        // Name matching could bind it to an unrelated same-named symbol, so it stays
+        // unresolved rather than guessed.
         resolve(ref.id, null, 'unresolved');
         continue;
       } else {

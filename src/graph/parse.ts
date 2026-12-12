@@ -953,10 +953,20 @@ function classifyReference(
   return { kind: 'reference' };
 }
 
-/** The last identifier of a type expression (`pkg.Service` -> `Service`). */
+/** The final segment of a simple, optionally qualified type name (`pkg.Service` -> `Service`).
+ *  Compound types (unions, intersections, generics, arrays, functions) are not uniquely
+ *  identifiable and return undefined, so receiver resolution leaves them unresolved.
+ *  Pointer/reference/nullability wrappers used by Go, Rust, C++ and Kotlin are peeled. */
 function normalizeTypeName(text: string): string | undefined {
-  const identifiers = text.match(/[A-Za-z_$][\w$]*/g);
-  return identifiers && identifiers.length > 0 ? identifiers[identifiers.length - 1] : undefined;
+  let trimmed = text.trim();
+  if (/[|<>[\]{},()]|=>/.test(trimmed)) return undefined;
+  trimmed = trimmed
+    // A TypeScript/Swift annotation node carries its leading colon (`: Service`).
+    .replace(/^(?::\s*|const\s+|mut\s+|ref\s+|&mut\s+|&\s*|\*\s*)+/, '')
+    .replace(/(?:\s*[&*?!])+$/, '')
+    .trim();
+  if (!/^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/.test(trimmed)) return undefined;
+  return trimmed.slice(trimmed.lastIndexOf('.') + 1);
 }
 
 function bindingType(binding: SyntaxNode, receiver: string): string | undefined {
