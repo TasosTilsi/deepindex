@@ -207,6 +207,35 @@ describe('mcp', () => {
     await server.close();
   });
 
+  // Tool payloads that carry an explicit `error` object are failures, and the
+  // protocol result must say so (`isError: true`) instead of looking like a
+  // successful call. Successful payload shapes stay unchanged.
+  it('sets isError on tool payloads that carry an error object', async () => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const server = createMcpServer(db);
+    const client = new Client({ name: 'error-test', version: '0.0.1' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    await client.connect(clientTransport);
+
+    const missing = await client.callTool({
+      name: 'find_usages',
+      arguments: { symbol: 'definitely-not-a-symbol' },
+    });
+    expect(missing.isError).toBe(true);
+    expect(missing.content?.[0]).toMatchObject({ type: 'text' });
+
+    const ok = await client.callTool({
+      name: 'find_symbol',
+      arguments: { query: 'error' },
+    });
+    expect(ok.isError).toBeFalsy();
+
+    await client.close();
+    await server.close();
+  });
+
   // DI-06: MCP tool handlers must git-sync before querying. Long-lived MCP
   // sessions otherwise serve a stale knowledge graph — decisions/bugfixes
   // from commits made AFTER `mcp serve` started are invisible. The CLI

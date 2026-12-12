@@ -38,6 +38,25 @@ export interface McpServeOptions {
 
 const DEFAULT_DB = '.deepindex.db';
 
+type ToolResult = {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: boolean;
+};
+
+/**
+ * Shared envelope for every tool handler. A payload that carries an `error`
+ * property is a failed lookup, so the protocol result must set `isError` —
+ * otherwise clients treat `{ error: ... }` text as a successful call.
+ */
+function toolResult(value: unknown): ToolResult {
+  const isError =
+    typeof value === 'object' && value !== null && 'error' in value;
+  return {
+    content: [{ type: 'text', text: JSON.stringify(value) }],
+    ...(isError ? { isError: true } : {}),
+  };
+}
+
 /** Create the MCP server with 13 read-only tools registered. */
 export function createMcpServer(db: Database.Database): McpServer {
   const server = new McpServer(
@@ -64,7 +83,7 @@ export function createMcpServer(db: Database.Database): McpServer {
   server.registerTool(
     'search_knowledge',
     { title: 'Search knowledge', description: 'Full-text search across entity names and content (FTS5). Read-only; may sync index metadata first.', inputSchema: searchKnowledgeSchema },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(searchKnowledge(db, args)) }] })
+    (args) => toolResult(searchKnowledge(db, args))
   );
 
   // Additive 7th read-only tool (SRSR-02): hybrid RRF ranking over FTS5 +
@@ -80,39 +99,37 @@ export function createMcpServer(db: Database.Database): McpServer {
         'Read-only; may sync index metadata first.',
       inputSchema: semanticSearchSchema,
     },
-    async (args) => ({
-      content: [{ type: 'text', text: JSON.stringify(await semanticSearch(db, args)) }],
-    })
+    async (args) => toolResult(await semanticSearch(db, args))
   );
 
   server.registerTool(
     'get_entity',
     { title: 'Get entity', description: 'Fetch a single entity by UUID or exact name, with linked symbols + data-flow. Read-only; may sync index metadata first.', inputSchema: getEntitySchema },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(getEntity(db, args)) }] })
+    (args) => toolResult(getEntity(db, args))
   );
 
   server.registerTool(
     'get_backlinks',
     { title: 'Get backlinks', description: 'Traverse entity relationships (multi-hop with cycle guard). Read-only; may sync index metadata first.', inputSchema: getBacklinksSchema },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(getBacklinks(db, args)) }] })
+    (args) => toolResult(getBacklinks(db, args))
   );
 
   server.registerTool(
     'get_decisions',
     { title: 'Get decisions', description: 'List decision entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(getDecisions(db, args)) }] })
+    (args) => toolResult(getDecisions(db, args))
   );
 
   server.registerTool(
     'get_bugs',
     { title: 'Get bugs', description: 'List bug_fix entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(getBugs(db, args)) }] })
+    (args) => toolResult(getBugs(db, args))
   );
 
   server.registerTool(
     'get_patterns',
     { title: 'Get patterns', description: 'List pattern entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(getPatterns(db, args)) }] })
+    (args) => toolResult(getPatterns(db, args))
   );
 
   // v0.4.0 symbol intelligence: six additive read-only tools. Every handler
@@ -126,7 +143,7 @@ export function createMcpServer(db: Database.Database): McpServer {
         'Read-only; may sync index metadata first.',
       inputSchema: findSymbolSchema,
     },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(findSymbol(db, args)) }] })
+    (args) => toolResult(findSymbol(db, args))
   );
 
   server.registerTool(
@@ -139,7 +156,7 @@ export function createMcpServer(db: Database.Database): McpServer {
         'Read-only; may sync index metadata first.',
       inputSchema: findUsagesSchema,
     },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(findUsages(db, args)) }] })
+    (args) => toolResult(findUsages(db, args))
   );
 
   server.registerTool(
@@ -151,7 +168,7 @@ export function createMcpServer(db: Database.Database): McpServer {
         'an explicit error. Read-only; may sync index metadata first.',
       inputSchema: callGraphSchema,
     },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(callGraph(db, args)) }] })
+    (args) => toolResult(callGraph(db, args))
   );
 
   server.registerTool(
@@ -163,7 +180,7 @@ export function createMcpServer(db: Database.Database): McpServer {
         'and breaking-change classification. Read-only; may sync index metadata first.',
       inputSchema: impactSchema,
     },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(impactTool(db, args)) }] })
+    (args) => toolResult(impactTool(db, args))
   );
 
   server.registerTool(
@@ -175,7 +192,7 @@ export function createMcpServer(db: Database.Database): McpServer {
         'history and risk, fitted to a token budget. Read-only; may sync index metadata first.',
       inputSchema: explainSymbolSchema,
     },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(explainSymbol(db, args)) }] })
+    (args) => toolResult(explainSymbol(db, args))
   );
 
   server.registerTool(
@@ -187,7 +204,7 @@ export function createMcpServer(db: Database.Database): McpServer {
         'one of symbol/path. Read-only; may sync index metadata first.',
       inputSchema: symbolHistorySchema,
     },
-    (args) => ({ content: [{ type: 'text', text: JSON.stringify(symbolHistoryTool(db, args)) }] })
+    (args) => toolResult(symbolHistoryTool(db, args))
   );
 
   return server;
