@@ -101,4 +101,54 @@ describe('upgrading a store written by an older deepindex', () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('migrates a v8 store to v9, creates both binding tables, and re-parses', async () => {
+    const repo = repoWithExternalImport();
+    const dbPath = join(repo, '.deepindex.db');
+    try {
+      const written = initDb(dbPath);
+      await buildGraph(written, repo);
+      // Simulate a store written before v9: the binding tables are absent.
+      written.exec('DROP TABLE IF EXISTS local_bindings');
+      written.exec('DROP TABLE IF EXISTS import_bindings');
+      written.pragma('user_version = 8');
+      written.close();
+
+      const upgraded = initDb(dbPath);
+      expect(upgraded.pragma('user_version', { simple: true })).toBe(9);
+
+      const tables = (
+        upgraded
+          .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+          .all() as Array<{ name: string }>
+      ).map((row) => row.name);
+      expect(tables).toContain('local_bindings');
+      expect(tables).toContain('import_bindings');
+
+      const localCols = (upgraded.pragma('table_info(local_bindings)') as Array<{ name: string }>).map(
+        (column) => column.name
+      );
+      expect(localCols).toEqual(
+        expect.arrayContaining(['id', 'symbol_id', 'name', 'start_line', 'end_line'])
+      );
+      const importCols = (
+        upgraded.pragma('table_info(import_bindings)') as Array<{ name: string }>
+      ).map((column) => column.name);
+      expect(importCols).toEqual(
+        expect.arrayContaining(['id', 'file_id', 'local_name', 'target_file_id', 'imported_name'])
+      );
+
+      // The v9 bump marks the store stale, so the next build re-parapses and refills bindings.
+      const forced = await buildGraph(upgraded, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+      const bindings = upgraded.prepare('SELECT name FROM local_bindings').all() as Array<{
+        name: string;
+      }>;
+      expect(bindings).toContainEqual({ name: 'p' });
+
+      upgraded.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

@@ -863,6 +863,64 @@ describe('deterministic reference resolution', () => {
       confidence: 'unresolved',
     });
   });
+
+  it('leaves a parameter-shadowed call unresolved instead of binding the function', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function shadowFn() { return 1; }',
+        'export function caller(shadowFn) { return shadowFn(); }',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('a.ts', 'caller');
+    expect(repo.ref('a.ts', 'shadowFn')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+
+    // The parameter is recorded as a binding of the enclosing function.
+    const bindings = repo.db
+      .prepare('SELECT name FROM local_bindings WHERE symbol_id = ?')
+      .all(caller) as Array<{ name: string }>;
+    expect(bindings).toContainEqual({ name: 'shadowFn' });
+  });
+
+  it('leaves a call to a local const that shadows a function unresolved', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller() {',
+        '  const helper = () => 2;',
+        '  return helper();',
+        '}',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('a.ts', 'caller');
+    expect(repo.ref('a.ts', 'helper')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('still resolves a call when the parameter shadows no definition', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper(value) { return value; }',
+        'export function caller(input) { return helper(input); }',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.ts', 'helper');
+    const caller = repo.symbolId('a.ts', 'caller');
+    expect(repo.ref('a.ts', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+    expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
+  });
 });
 
 describe('Go and Elixir declaration symbols', () => {

@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = 9;
 
 const SCHEMA_V2 = `
 CREATE TABLE IF NOT EXISTS health_signals (
@@ -174,6 +174,35 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
   ON edges(from_symbol_id, to_symbol_id, kind);
 `;
 
+/**
+ * V9: scope-aware resolution. `local_bindings` records every parameter and local
+ * declaration name with the symbol whose body owns it, so the resolver can leave a
+ * bare call unresolved when the name is shadowed by a parameter/local instead of
+ * binding it to a same-named function. `import_bindings` records the local name an
+ * import binds (`import { a as b }`, `import * as ns`); the import resolver fills it
+ * without another schema bump. Both cascade with the rows they describe. Plain SQL
+ * only: initDb must never need the sqlite-vec extension.
+ */
+const SCHEMA_V9 = `
+CREATE TABLE IF NOT EXISTS local_bindings (
+  id         INTEGER PRIMARY KEY,
+  symbol_id  INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_bindings_symbol_name ON local_bindings(symbol_id, name);
+CREATE TABLE IF NOT EXISTS import_bindings (
+  id             INTEGER PRIMARY KEY,
+  file_id        INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  local_name     TEXT NOT NULL,
+  target_file_id INTEGER REFERENCES files(id) ON DELETE CASCADE,
+  imported_name  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_import_bindings_file ON import_bindings(file_id);
+CREATE INDEX IF NOT EXISTS idx_import_bindings_target ON import_bindings(target_file_id);
+`;
+
 const SCHEMA_V6 = `
 CREATE TABLE IF NOT EXISTS embeddings_meta (
   kind TEXT NOT NULL CHECK(kind IN ('entity','symbol','module','doc')),
@@ -327,11 +356,12 @@ export function initDb(dbPath: string): Database.Database {
   // The v8 DDL includes a full-table dedupe DELETE on `edges` and a unique-index build. Running it
   // on every open would take a write lock and scan the edge table on each CLI verb, hook, watcher
   // and dashboard request — and could race concurrent readers with SQLITE_BUSY, since no
-  // busy_timeout is configured. Only migrate when the store is older than the current version; a
-  // steady-state v8 store performs no v8 DDL/DML here. `checked_at` stays outside this gate: its
-  // table_info guard is a cheap no-op on a migrated store and picks the column up after an
-  // interrupted open.
-  if (v < SCHEMA_VERSION) db.exec(SCHEMA_V8);
+  // busy_timeout is configured. Only migrate when the store is older than the version that
+  // introduced the DDL; a steady-state store performs no v8/v9 DDL/DML here. `checked_at` stays
+  // outside this gate: its table_info guard is a cheap no-op on a migrated store and picks the
+  // column up after an interrupted open.
+  if (v < 8) db.exec(SCHEMA_V8);
+  if (v < 9) db.exec(SCHEMA_V9);
   // Idempotent column migration: `complexity` was added to the base CREATE
   // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
   // pre-existing .deepindex.db lacks the column. Add it if missing. This is the

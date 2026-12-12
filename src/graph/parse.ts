@@ -72,10 +72,27 @@ export interface ParseResult {
   imports: ParsedImport[];
   references: ParsedReference[];
   referencesTruncated: boolean;
+  /** Parameter/local binding names, owned by the symbol whose body declares them (v9). */
+  bindings: ParsedBinding[];
+}
+
+/**
+ * A parameter or local binding name. `symbolIndex` points into `ParseResult.symbols`
+ * (the same order `build.ts` inserts them), so the builder can translate it to the
+ * persisted symbol id without a second lookup.
+ */
+export interface ParsedBinding {
+  name: string;
+  /** 0-based tree-sitter row of the binding name. */
+  startLine: number;
+  /** 0-based tree-sitter row where the binding name ends. */
+  endLine: number;
+  /** Index into `ParseResult.symbols` of the innermost enclosing declaration. */
+  symbolIndex: number;
 }
 
 function emptyParseResult(): ParseResult {
-  return { symbols: [], imports: [], references: [], referencesTruncated: false };
+  return { symbols: [], imports: [], references: [], referencesTruncated: false, bindings: [] };
 }
 
 let _initPromise: Promise<void> | null = null;
@@ -168,7 +185,10 @@ export async function parseFile(
       );
     }
 
-    return { symbols, imports, references, referencesTruncated };
+    const bindings: ParsedBinding[] = [];
+    collectBindings(tree.rootNode, symbols, bindings);
+
+    return { symbols, imports, references, referencesTruncated, bindings };
   } catch (e) {
     // Missing grammar (e.g. a language whose .wasm isn't vendored) is not an
     // error — skip the file silently. Real parse errors are logged. `strict`
@@ -1409,6 +1429,181 @@ function isBindingName(node: SyntaxNode): boolean {
   }
   if (parent.type === 'enum_constant') return sameNode(parent.childForFieldName('name'), node);
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Parameter/local binding collection (schema v9). A binding name shadows a
+// same-named function for every reference inside its owning symbol, so the
+// resolver must know which names are bound where.
+
+/** Node types that can carry an identifier's text as a bound name. */
+const BINDING_NAME_NODE_TYPES: ReadonlySet<string> = new Set([
+  'identifier',
+  'simple_identifier',
+  // `{ a }` in a TS/JS binding pattern.
+  'shorthand_property_identifier_pattern',
+]);
+
+/** Parameter-like nodes whose `name`/`pattern`/`declarator` field holds the binding. */
+const PARAMETER_BINDING_NODE_TYPES: ReadonlySet<string> = new Set([
+  'required_parameter',
+  'optional_parameter',
+  'typed_parameter',
+  'typed_default_parameter',
+  'default_parameter',
+  'formal_parameter',
+  'parameter_declaration',
+  'parameter',
+  'variadic_parameter',
+  'variadic_parameter_declaration',
+  'spread_parameter',
+  'catch_formal_parameter',
+  'inferred_parameter',
+  'lambda_parameter',
+]);
+
+/** Whether `node` is the bound name (or the bound name inside a pattern) of `target`. */
+function isWithinBindingTarget(target: SyntaxNode, node: SyntaxNode): boolean {
+  if (!isAncestorOrSelf(target, node)) return false;
+  if (sameNode(target, node)) return true;
+  const pattern = patternBinding(node);
+  if (pattern !== undefined) return pattern;
+  // Declarator wrappers (C pointers/arrays) and type wrappers leave the bare
+  // identifier as the bound name.
+  return node.type === 'identifier' || node.type === 'simple_identifier';
+}
+
+/** The bound name of a parameter node, across the vendored grammars. */
+function isParameterBinding(node: SyntaxNode, parent: SyntaxNode): boolean {
+  const target =
+    parent.childForFieldName('name') ??
+    parent.childForFieldName('pattern') ??
+    parent.childForFieldName('declarator');
+  if (target) return isWithinBindingTarget(target, node);
+  // Python/Kotlin annotated parameters keep the name as a direct named child.
+  return (
+    (node.type === 'identifier' || node.type === 'simple_identifier') &&
+    parent.namedChildren.some((child) => sameNode(child, node))
+  );
+}
+
+/**
+ * Whether an identifier occurrence binds a name in the enclosing symbol's scope:
+ * parameters, local declarations, and control-flow targets (`for`, `catch`,
+ * `with ... as`). Declaration positions that are not local scopes (fields,
+ * object keys, type parameters, member names) are excluded.
+ */
+function isLocalBindingName(node: SyntaxNode): boolean {
+  if (!BINDING_NAME_NODE_TYPES.has(node.type)) return false;
+
+  const pattern = patternBinding(node);
+  if (pattern !== undefined) return pattern;
+
+  const parent = node.parent;
+  if (!parent) return false;
+
+  // Python's bare `parameters` lists identifier children directly.
+  if (parent.type === 'parameters' && node.type === 'identifier') return true;
+  if (PARAMETER_BINDING_NODE_TYPES.has(parent.type)) return isParameterBinding(node, parent);
+  if (parent.type === 'lambda_parameters') return node.type === 'identifier';
+
+  if (parent.type === 'variable_declarator') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'var_spec') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  // Rust `let helper = ...` and `if let Some(x) = ...` bind through a pattern.
+  if (parent.type === 'let_declaration') {
+    const target = parent.childForFieldName('pattern');
+    return target ? isWithinBindingTarget(target, node) : false;
+  }
+  // Python `helper = ...` (annotated or plain) declares a local.
+  if (parent.type === 'assignment') {
+    return node.type === 'identifier' && sameNode(parent.childForFieldName('left'), node);
+  }
+  // Go `x := ...` binds the left-hand identifiers.
+  if (parent.type === 'expression_list' && parent.parent?.type === 'short_var_declaration') {
+    return sameNode(parent.parent.childForFieldName('left'), parent);
+  }
+  if (parent.type === 'catch_clause') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+    if (cur.type === 'for_in_statement') {
+      return sameNode(cur.childForFieldName('left'), node);
+    }
+    if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
+      const left = cur.childForFieldName('left');
+      if (!left) continue;
+      if (sameNode(left, node)) return true;
+      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
+      continue;
+    }
+    if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
+  }
+  return false;
+}
+
+/**
+ * Innermost symbol whose span contains the binding, with the declaration's own
+ * symbol excluded (a local `const helper` must be attributed to its enclosing
+ * function, not to the `helper` const row itself). Ties on one line are broken
+ * by the latest declaration name, so a method wins over its one-line class.
+ */
+function enclosingSymbolIndex(node: SyntaxNode, symbols: readonly ParsedSymbol[]): number {
+  const row = node.startPosition.row;
+  const col = node.startPosition.column;
+  let best = -1;
+  let bestSpan = Infinity;
+  let bestNameLine = -1;
+  let bestNameCol = -1;
+
+  for (let i = 0; i < symbols.length; i++) {
+    const symbol = symbols[i]!;
+    if (row < symbol.startLine || row > symbol.endLine) continue;
+    if (symbol.nameLine === row + 1 && symbol.nameStartCol === col) continue;
+    const span = symbol.endLine - symbol.startLine;
+    const laterName =
+      symbol.nameLine > bestNameLine ||
+      (symbol.nameLine === bestNameLine && symbol.nameStartCol > bestNameCol);
+    if (span < bestSpan || (span === bestSpan && laterName)) {
+      best = i;
+      bestSpan = span;
+      bestNameLine = symbol.nameLine;
+      bestNameCol = symbol.nameStartCol;
+    }
+  }
+  return best;
+}
+
+/** Collect every parameter/local binding, owned by its innermost enclosing symbol. */
+function collectBindings(
+  root: SyntaxNode,
+  symbols: readonly ParsedSymbol[],
+  out: ParsedBinding[]
+): void {
+  const seen = new Set<string>();
+  const visit = (node: SyntaxNode): void => {
+    // `_` is a discard (Go), never a name a call can refer to.
+    if (node.text !== '_' && isLocalBindingName(node)) {
+      const symbolIndex = enclosingSymbolIndex(node, symbols);
+      if (symbolIndex >= 0) {
+        const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push({
+            name: node.text,
+            startLine: node.startPosition.row,
+            endLine: node.endPosition.row,
+            symbolIndex,
+          });
+        }
+      }
+    }
+    for (const child of node.namedChildren) visit(child);
+  };
+  visit(root);
 }
 
 /**

@@ -17,7 +17,9 @@ import { goImportIsInModule, goModulePath } from './go-resolve.js';
 import { REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
 import {
   buildReferenceEdges,
+  deleteLocalBindingsForFile,
   deleteRefsForFile,
+  insertLocalBindings,
   insertReferences,
   resolveReferences,
   writeFingerprints,
@@ -219,13 +221,16 @@ export async function buildGraph(
   for (const { relPath, fileId, content, absPath, ext } of needsParse) {
     // Occurrences with a NULL enclosing symbol do not cascade when symbols are deleted.
     deleteRefsForFile(db, fileId);
+    // Local bindings normally cascade with their symbols; the explicit prune also
+    // covers a partial/failed previous parse.
+    deleteLocalBindingsForFile(db, fileId);
     deleteSymbolsForFile.run(fileId);
     deleteImportsForFile.run(fileId);
     // CASCADE only fires when the file row is removed, not on re-parse, so
     // stale sql_queries/query_tables rows would accumulate across rebuilds.
     deleteQueriesForFile.run(fileId);
 
-    const { symbols, imports, references, referencesTruncated } = await parseFile(
+    const { symbols, imports, references, referencesTruncated, bindings } = await parseFile(
       absPath,
       content,
       ext
@@ -253,6 +258,15 @@ export async function buildGraph(
       });
       symbolCount++;
     }
+
+    // Persist shadowing information for the resolver (schema v9). `insertedSymbols`
+    // is parallel to the parsed symbol array, so each binding's parse-order index
+    // maps straight to the persisted row id.
+    insertLocalBindings(
+      db,
+      bindings,
+      insertedSymbols.map((symbol) => symbol.id)
+    );
 
     // Link `@req REQ-XX` annotations to the nearest following symbol
     // (the declaration the comment/JSDoc precedes). Annotations with no
@@ -509,7 +523,7 @@ async function sweepReferences(
       continue;
     }
 
-    const { symbols, references, referencesTruncated } = await parseFile(
+    const { symbols, references, referencesTruncated, bindings } = await parseFile(
       file.absPath,
       content,
       file.ext,
@@ -541,6 +555,13 @@ async function sweepReferences(
     }
 
     deleteRefsForFile(db, fileRow.id);
+    // Symbols are untouched by the sweep, so refresh the bindings explicitly: the
+    // parse-order index maps back to the stored symbol ids exactly like `spans`.
+    const ownerIds: Array<number | undefined> = symbols.map((symbol) =>
+      byDeclaration.get(symbolKey(symbol.name, symbol.startLine))
+    );
+    deleteLocalBindingsForFile(db, fileRow.id);
+    insertLocalBindings(db, bindings, ownerIds);
     insertReferences(db, fileRow.id, references, spans);
   }
   return truncated;

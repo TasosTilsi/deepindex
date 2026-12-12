@@ -4,11 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
 
-describe('schema v8', () => {
+describe('schema v8/v9', () => {
   afterEach(() => closeDb());
   it('creates reference tables, checked_at, and the unique edge index', () => {
     const db = initDb(':memory:');
-    expect((db.pragma('user_version', { simple: true }))).toBe(8);
+    expect((db.pragma('user_version', { simple: true }))).toBe(9);
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
       .map((r) => r.name);
     expect(tables).toContain('symbol_refs');
@@ -70,7 +70,7 @@ describe('schema v8', () => {
         .prepare("SELECT name FROM sqlite_master WHERE type='index'")
         .all() as { name: string }[];
       expect(indexes.some((i) => i.name === 'idx_edges_unique')).toBe(true);
-      expect(migrated.pragma('user_version', { simple: true })).toBe(8);
+      expect(migrated.pragma('user_version', { simple: true })).toBe(9);
     } finally {
       closeDb();
       rmSync(dir, { recursive: true, force: true });

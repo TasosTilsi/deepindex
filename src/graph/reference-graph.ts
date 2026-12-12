@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import type { ParsedReference } from './parse.js';
+import type { ParsedBinding, ParsedReference } from './parse.js';
 import { NESTED_TYPE_KINDS } from './taxonomy.js';
 
 /** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
@@ -37,6 +37,43 @@ export interface ReferenceSymbol extends FingerprintSymbol {
  *  enclosing symbol) would otherwise survive and duplicate on the next build. */
 export function deleteRefsForFile(db: Database.Database, fileId: number): void {
   db.prepare('DELETE FROM symbol_refs WHERE file_id = ?').run(fileId);
+}
+
+/** Remove every local binding owned by a symbol in the file. A symbol re-insert already
+ *  cascades them, but direct/partial callers need the explicit prune. */
+export function deleteLocalBindingsForFile(db: Database.Database, fileId: number): void {
+  db.prepare(
+    `DELETE FROM local_bindings
+      WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?)`
+  ).run(fileId);
+}
+
+/**
+ * Persist parsed parameter/local bindings (schema v9). `symbolIds` is parallel to the
+ * parse result's `symbols` array (parse-order index -> inserted row id); a binding whose
+ * owner was not inserted (e.g. a filter dropped it) is skipped.
+ */
+export function insertLocalBindings(
+  db: Database.Database,
+  bindings: readonly ParsedBinding[],
+  symbolIds: readonly (number | undefined)[]
+): number {
+  if (bindings.length === 0) return 0;
+  const insert = db.prepare(
+    'INSERT INTO local_bindings (symbol_id, name, start_line, end_line) VALUES (?, ?, ?, ?)'
+  );
+
+  let inserted = 0;
+  const writeAll = db.transaction(() => {
+    for (const binding of bindings) {
+      const symbolId = symbolIds[binding.symbolIndex];
+      if (symbolId === undefined) continue;
+      insert.run(symbolId, binding.name, binding.startLine, binding.endLine);
+      inserted++;
+    }
+  });
+  writeAll();
+  return inserted;
 }
 
 /**
@@ -551,6 +588,18 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     id: number;
     language: string | null;
   }>;
+  // Parameter/local names per owning symbol. A bare occurrence whose name is bound
+  // in the enclosing symbol's scope is that local, not a reference to a same-named
+  // function elsewhere.
+  const bindingRows = db
+    .prepare('SELECT symbol_id, name FROM local_bindings')
+    .all() as Array<{ symbol_id: number; name: string }>;
+  const shadowedBySymbol = new Map<number, Set<string>>();
+  for (const row of bindingRows) {
+    const names = shadowedBySymbol.get(row.symbol_id);
+    if (names) names.add(row.name);
+    else shadowedBySymbol.set(row.symbol_id, new Set([row.name]));
+  }
 
   // Name-based resolution only considers module-level symbols: a free call must never
   // bind to a class/type member. `byFile` keeps every symbol so receiver-typed lookups
@@ -624,7 +673,23 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     for (const ref of refs) {
       const imported = importsByFile.get(ref.file_id);
 
-      // 0. Implicit `this`: a bare call inside a type member names a direct member of
+      // 0. Shadowing. A bare occurrence whose name is a parameter/local of its
+      //    enclosing symbol is a local usage, never a call to a same-named
+      //    function. This runs before every name-matching rule (including the
+      //    implicit-`this` member rule) so a shadowed name cannot bind anywhere.
+      //    Receiver-qualified occurrences follow the receiver rule instead: a
+      //    local named like the member does not make `s.foo()` a local call.
+      if (
+        !ref.receiver &&
+        !ref.receiver_type &&
+        ref.from_symbol_id !== null &&
+        shadowedBySymbol.get(ref.from_symbol_id)?.has(ref.name) === true
+      ) {
+        resolve(ref.id, null, 'unresolved');
+        continue;
+      }
+
+      // 0b. Implicit `this`: a bare call inside a type member names a direct member of
       //    that type. The member is still excluded from the name indexes below, so a
       //    free call elsewhere cannot bind to it; only the enclosing type resolves it.
       if (
