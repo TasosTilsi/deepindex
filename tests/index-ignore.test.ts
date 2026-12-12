@@ -58,6 +58,27 @@ describe('index ignore set', () => {
     }
   });
 
+  it('skips agent tooling state directories by default', async () => {
+    // Pre-publish run: `deepindex index .` walked `.superpowers/sdd` and indexed 64 agent
+    // artifacts (.mjs/.md). Tooling state is not source and must never reach the graph.
+    const dir = makeRepo();
+    try {
+      const tooling = ['.superpowers', '.scratch', '.serena', '.opencode', '.windsurf'];
+      for (const d of tooling) {
+        seed(dir, `${d}/sdd`);
+        writeFileSync(join(dir, d, 'artifact.mjs'), 'export const noise = 1;\n');
+        writeFileSync(join(dir, d, 'notes.md'), '# agent artifact\n');
+      }
+      const paths = await indexedPaths(dir);
+      expect(paths).toContain('src/keep.ts');
+      for (const d of tooling) {
+        expect(paths.some((p) => p === d || p.startsWith(`${d}/`))).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('honours [index] ignore from .deepindex.toml', async () => {
     const control = makeRepo();
     const configured = makeRepo();
