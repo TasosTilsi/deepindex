@@ -614,4 +614,60 @@ describe('deterministic reference resolution', () => {
     expect(self.c).toBe(0);
     expect(repo.referenceEdgeCount()).toBe(0);
   });
+
+  it('binds a free call to the imported function, not a same-named class method', async () => {
+    const repo = await makeRepo({
+      'impl.ts': 'export class Widget { render() { return 1; } }\n',
+      'free.ts': 'export function render() { return 0; }\n',
+      'use-free.ts': [
+        "import { Widget } from './impl.js';",
+        "import { render } from './free.js';",
+        'export function caller() { return render(); }',
+      ].join('\n'),
+      'use-receiver.ts': [
+        "import { Widget } from './impl.js';",
+        'export function receiver(w: Widget) { return w.render(); }',
+      ].join('\n'),
+    });
+
+    const freeRender = repo.symbolId('free.ts', 'render');
+    const widgetRender = repo.symbolId('impl.ts', 'render');
+
+    expect(repo.ref('use-free.ts', 'render')).toMatchObject({
+      target: freeRender,
+      confidence: 'exact',
+    });
+    expect(repo.ref('use-receiver.ts', 'render')).toMatchObject({
+      target: widgetRender,
+      confidence: 'heuristic',
+    });
+  });
+
+  it('leaves a free call unresolved when only a class method shares the name', async () => {
+    const repo = await makeRepo({
+      'impl.ts': 'export class Widget { render() { return 1; } }\n',
+      'use.ts': [
+        "import { Widget } from './impl.js';",
+        'export function caller() { return render(); }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('use.ts', 'render')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
+  it('resolves a module-level function beside a class exactly', async () => {
+    const repo = await makeRepo({
+      'same.ts': [
+        'export class A { render() { return 1; } }',
+        'export function render() { return 0; }',
+        'export function caller() { return render(); }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('same.ts', 'render')).toMatchObject({ confidence: 'exact' });
+    expect(repo.ref('same.ts', 'render').target).not.toBeNull();
+  });
 });

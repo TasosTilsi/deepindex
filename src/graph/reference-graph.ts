@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { ParsedReference } from './parse.js';
+import { NESTED_TYPE_KINDS } from './taxonomy.js';
 
 /** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
 const BIT_MASKS: readonly bigint[] = Array.from(
@@ -293,6 +294,32 @@ interface ResolvedSymbolRow {
 /** Symbol kinds that declare a type whose methods can be receiver-resolved. */
 const TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'type', 'enum']);
 
+/** Members whose span sits inside a type-like symbol are not module-level declarations. */
+function nestedSymbolIds(symbols: readonly ResolvedSymbolRow[]): Set<number> {
+  const nested = new Set<number>();
+  const byFile = new Map<number, ResolvedSymbolRow[]>();
+  for (const symbol of symbols) {
+    const list = byFile.get(symbol.file_id);
+    if (list) list.push(symbol);
+    else byFile.set(symbol.file_id, [symbol]);
+  }
+  for (const list of byFile.values()) {
+    const containers = list.filter((symbol) => NESTED_TYPE_KINDS.has(symbol.kind));
+    for (const container of containers) {
+      for (const symbol of list) {
+        if (
+          symbol.id !== container.id &&
+          symbol.start_line >= container.start_line &&
+          symbol.end_line <= container.end_line
+        ) {
+          nested.add(symbol.id);
+        }
+      }
+    }
+  }
+  return nested;
+}
+
 /** Kinds that can be the member named by a receiver-typed access (`s.run`). */
 const RECEIVER_MEMBER_KINDS: ReadonlySet<string> = new Set([
   'method',
@@ -451,6 +478,10 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     language: string | null;
   }>;
 
+  // Name-based resolution only considers module-level symbols: a free call must never
+  // bind to a class/type member. `byFile` keeps every symbol so receiver-typed lookups
+  // (`findReceiverMethod`) can still find the member.
+  const nested = nestedSymbolIds(symbols);
   const byName = new Map<string, ResolvedSymbolRow[]>();
   const byNameAndFile = new Map<string, Map<number, ResolvedSymbolRow[]>>();
   const exportedByName = new Map<string, ResolvedSymbolRow[]>();
@@ -458,6 +489,12 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
   const languageByFile = new Map<number, string | null>();
   for (const file of fileRows) languageByFile.set(file.id, file.language);
   for (const symbol of symbols) {
+    const inFile = byFile.get(symbol.file_id);
+    if (inFile) inFile.push(symbol);
+    else byFile.set(symbol.file_id, [symbol]);
+
+    if (nested.has(symbol.id)) continue; // module-level indexes only
+
     const named = byName.get(symbol.name);
     if (named) named.push(symbol);
     else byName.set(symbol.name, [symbol]);
@@ -476,10 +513,6 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     const inNamedFile = namedFiles.get(symbol.file_id);
     if (inNamedFile) inNamedFile.push(symbol);
     else namedFiles.set(symbol.file_id, [symbol]);
-
-    const inFile = byFile.get(symbol.file_id);
-    if (inFile) inFile.push(symbol);
-    else byFile.set(symbol.file_id, [symbol]);
   }
 
   const importsByFile = new Map<number, Set<number>>();

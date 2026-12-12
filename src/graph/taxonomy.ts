@@ -4,6 +4,17 @@
 
 import type { ReferenceKind, ResolutionConfidence } from '../types.js';
 
+/** Kinds that can contain member symbols (methods, fields, nested declarations). */
+export const NESTED_TYPE_KINDS: ReadonlySet<string> = new Set([
+  'class',
+  'interface',
+  'type',
+  'enum',
+  'struct',
+  'trait',
+  'record',
+]);
+
 /** Reference kinds that form call-graph edges (callers/callees/impact). */
 export const CALL_REFERENCE_KINDS: readonly ReferenceKind[] = [
   'call',

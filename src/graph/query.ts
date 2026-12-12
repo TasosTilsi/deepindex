@@ -17,7 +17,7 @@ import {
   mapSymbol,
   type SymbolRow,
 } from './symbol-rows.js';
-import { CALL_REFERENCE_KINDS } from './taxonomy.js';
+import { CALL_REFERENCE_KINDS, NESTED_TYPE_KINDS } from './taxonomy.js';
 
 export interface FindSymbolsOptions {
   /** Maximum rows to return. Defaults to 20, clamped to 200. */
@@ -102,17 +102,6 @@ export function findSymbols(
 // callers and callees. Every function here is read-only and deterministic.
 // ---------------------------------------------------------------------------
 
-/** Kinds that can enclose a `Class.method` target. */
-const NESTED_TYPE_KINDS: readonly string[] = [
-  'class',
-  'interface',
-  'type',
-  'enum',
-  'struct',
-  'trait',
-  'record',
-];
-
 export interface SymbolContextOptions {
   /** Usages returned. Defaults to 20, clamped to 200. */
   usageLimit?: number;
@@ -193,15 +182,16 @@ function resolveNestedMethod(
   className: string,
   methodName: string
 ): TargetResolution {
-  const placeholders = NESTED_TYPE_KINDS.map(() => '?').join(', ');
+  const nestedKinds = [...NESTED_TYPE_KINDS];
+  const placeholders = nestedKinds.map(() => '?').join(', ');
   let types = selectSymbols(db, `s.name = ? AND s.kind IN (${placeholders})`, [
     className,
-    ...NESTED_TYPE_KINDS,
+    ...nestedKinds,
   ]);
   if (types.length === 0) {
     types = selectSymbols(db, `LOWER(s.name) = LOWER(?) AND s.kind IN (${placeholders})`, [
       className,
-      ...NESTED_TYPE_KINDS,
+      ...nestedKinds,
     ]);
   }
   if (types.length === 0) return { kind: 'not-found' };
