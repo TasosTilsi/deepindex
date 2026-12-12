@@ -127,6 +127,7 @@ describe('explain', () => {
     expect(Object.keys(r)).toEqual([
       'target',
       'definitions',
+      'definitionsTotal',
       'usages',
       'callers',
       'callees',
@@ -141,6 +142,7 @@ describe('explain', () => {
 
     expect(r.target).toMatchObject({ id: addId, name: 'add', path: 'src/math.ts' });
     expect(r.definitions.map((d) => d.path)).toEqual(['src/math.ts', 'src/other.ts']);
+    expect(r.definitionsTotal).toBe(2);
 
     expect(r.usages.total).toBe(1);
     expect(r.usages.items[0]).toMatchObject({

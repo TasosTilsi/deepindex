@@ -247,15 +247,18 @@ Deterministic, run after all files are parsed:
 
 ```ts
 export interface Page<T> { total: number; items: T[]; omitted: number; }
-export interface SymbolDef { id: number; name: string; kind: string; path: string; startLine: number;
-  endLine: number; exported: boolean; docstring?: string; }
+export interface SymbolDef { id: number; name: string; kind: string; path: string;
+  startLine: number;   // 0-based tree-sitter start row
+  endLine: number;     // 0-based tree-sitter end row (inclusive)
+  exported: boolean; docstring?: string; }
 export interface UsageHit { path: string; line: number; col: number; kind: ReferenceKind;
-  enclosing?: SymbolDef; receiver?: string; confidence: ResolutionConfidence; }
+  enclosing?: SymbolDef; receiver?: string; confidence: ResolutionConfidence; } // line: 1-based
 export interface CallHit { symbol: SymbolDef; line: number; confidence: ResolutionConfidence;
-  via: 'call' | 'extends' | 'implements'; }
+  via: 'call' | 'extends' | 'implements'; } // line: 1-based
 export interface SymbolContext {
   symbol: SymbolDef;
-  definitions: SymbolDef[];                     // same-name definitions, all files
+  definitions: SymbolDef[];                    // ≤200 same-name definitions (path, id order)
+  definitionsTotal?: number;                   // true count before the 200 cap
   usages:    Page<UsageHit>;
   callers:   Page<CallHit>;
   callees:   Page<CallHit>;
@@ -290,10 +293,17 @@ export function callPath(db, from, to, opts?: { maxDepth?; maxPaths? }): { nodes
 ```ts
 export interface ImpactReport {
   symbol: SymbolDef;
-  directCallers: CallHit[];
-  transitiveCallers: { total: number; byDepth: { depth: number; symbols: SymbolDef[] }[] };
-  affectedFiles: { path: string; reason: 'caller' | 'importer' }[];
-  affectedTests: { path: string; reason: string }[];
+  directCallers: CallHit[];                    // ≤200, one per caller symbol
+  directCallersTotal?: number;                 // true count before the 200 cap
+  transitiveCallers: {
+    total: number;                             // true distinct callers within depth
+    byDepth: { depth: number; symbols: SymbolDef[] }[]; // ≤200 flattened
+    omitted?: number;                         // symbols dropped from byDepth by the cap
+  };
+  affectedFiles: { path: string; reason: 'caller' | 'importer' }[]; // ≤200
+  affectedFilesTotal?: number;
+  affectedTests: { path: string; reason: string }[];               // ≤200
+  affectedTestsTotal?: number;
   exportedSurface: boolean;          // exported/public
   crossModule: boolean;              // callers in a different two-segment module
   breakingChange: 'likely' | 'possible' | 'unlikely';
@@ -383,6 +393,7 @@ export interface ExplainOptions { budgetTokens?: number; history?: boolean; dept
 export interface ExplainResult {
   target: SymbolDef;
   definitions: SymbolDef[];
+  definitionsTotal?: number;         // true count before the 200 cap
   usages: SymbolContext['usages'] & { omitted: number };
   callers: SymbolContext['callers'] & { omitted: number };
   callees: SymbolContext['callees'] & { omitted: number };
@@ -436,7 +447,7 @@ New verbs (each with `--json`, paging, and stable ordering):
 |------|-------|-------|
 | `find_symbol` | `query`, `limit`, `kind?` | Definitions + counts |
 | `find_usages` | `symbol`, `kind?`, `limit`, `offset` | Line-anchored, no snippets by default |
-| `call_graph` | `symbol`, `direction`, `depth`, `limit` | `callers`/`callees`/`both` |
+| `call_graph` | `symbol`, `direction`, `limit` | `callers`/`callees`/`both` (direct pages) |
 | `impact` | `symbol`, `depth`, `include_tests` | Blast radius + breaking-change signal |
 | `explain_symbol` | `symbol`, `budget`, `history`, `include_snippets` | Composite |
 | `symbol_history` | `symbol` or `path`, `limit` | Timeline + linked entities |

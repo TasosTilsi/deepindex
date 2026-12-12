@@ -25,10 +25,10 @@ function renderImpact(report: NonNullable<ReturnType<typeof impact>>): string {
     `symbol: ${report.symbol.path}:${report.symbol.name} (${report.symbol.kind})`,
     `breaking change: ${report.breakingChange}`,
     `confidence: ${report.confidence}`,
-    `direct callers: ${report.directCallers.length}`,
+    `direct callers: ${report.directCallersTotal ?? report.directCallers.length}`,
     `transitive callers: ${report.transitiveCallers.total}`,
-    `affected files: ${report.affectedFiles.length}`,
-    `affected tests: ${report.affectedTests.length}`,
+    `affected files: ${report.affectedFilesTotal ?? report.affectedFiles.length}`,
+    `affected tests: ${report.affectedTestsTotal ?? report.affectedTests.length}`,
   ];
   for (const caller of report.directCallers) {
     lines.push(`caller ${caller.symbol.path}:${caller.line}  ${caller.symbol.name}`);

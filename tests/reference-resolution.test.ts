@@ -162,6 +162,29 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller).filter((e) => e.kind === 'calls')).toHaveLength(0);
   });
 
+  it('extracts and resolves plain and type references on a fresh single-pass build', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export interface Widget { value: number; }',
+        'export function helper() { return 1; }',
+      ].join('\n'),
+      'b.ts': [
+        "import { Widget } from './a.js';",
+        'export function f(w: Widget) { return helper; }',
+      ].join('\n'),
+    });
+
+    const widget = repo.symbolId('a.ts', 'Widget');
+    const helper = repo.symbolId('a.ts', 'helper');
+    const typeRef = repo.ref('b.ts', 'Widget');
+    const plainRef = repo.ref('b.ts', 'helper');
+
+    expect(typeRef.target).toBe(widget);
+    expect(['exact', 'heuristic']).toContain(typeRef.confidence);
+    expect(plainRef.target).toBe(helper);
+    expect(['exact', 'heuristic']).toContain(plainRef.confidence);
+  });
+
   it('resolves a unique global name heuristically without an import', async () => {
     const repo = await makeRepo({
       'a.ts': 'export function uniqueName() { return 1; }\n',

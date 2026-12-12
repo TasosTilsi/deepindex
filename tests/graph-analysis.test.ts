@@ -190,6 +190,40 @@ describe('impact (task 3.1)', () => {
     expect(impact(db, 'dup')).toBeNull();
   });
 
+  it('classifies crossModule from uncapped transitive callers beyond the 200 cap', () => {
+    const targetFile = addFile(db, 'src/core/target.ts');
+    const target = addSymbol(db, targetFile, 'target');
+    const callerIds: number[] = [];
+    for (let i = 0; i < 250; i++) {
+      const file = addFile(db, `src/core/c${String(i).padStart(3, '0')}.ts`);
+      callerIds.push(addSymbol(db, file, `caller${String(i).padStart(3, '0')}`));
+      addRef(db, file, target, {
+        name: 'target',
+        fromSymbolId: callerIds[i]!,
+        line: 1,
+      });
+    }
+    // A cross-module caller two hops out. The depth-1 bucket alone fills the 200 cap,
+    // so this symbol is absent from byDepth but must still drive classification.
+    const remoteFile = addFile(db, 'src/app/remote.ts');
+    const remote = addSymbol(db, remoteFile, 'remote');
+    addRef(db, remoteFile, callerIds[0]!, {
+      name: 'caller000',
+      fromSymbolId: remote,
+      line: 1,
+    });
+
+    const report = impact(db, 'target', { includeTests: false });
+
+    expect(report!.directCallers).toHaveLength(200);
+    expect(report!.transitiveCallers.total).toBe(251);
+    expect(report!.transitiveCallers.omitted).toBe(51);
+    expect(report!.transitiveCallers.byDepth.flatMap((group) => group.symbols)).toHaveLength(200);
+    expect(report!.transitiveCallers.byDepth.map((group) => group.depth)).toEqual([1]);
+    expect(report!.crossModule).toBe(true);
+    expect(report!.breakingChange).toBe('likely');
+  });
+
   it('caps direct, transitive and affected-file lists at 200 with truthful totals', () => {
     const targetFile = addFile(db, 'src/target.ts');
     const target = addSymbol(db, targetFile, 'target');

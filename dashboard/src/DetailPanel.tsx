@@ -243,7 +243,7 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
         <div className="chips">
           <span className="chip">{symbol.kind}</span>
           {symbol.exported && <span className="chip">exported</span>}
-          <span className="chip">{context.definitions.length} definitions</span>
+          <span className="chip">{context.definitionsTotal ?? context.definitions.length} definitions</span>
           <span className="chip">{usage.total} usages</span>
         </div>
         {symbol.docstring && (
@@ -257,10 +257,16 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
           <div className="chips">
             <span className="chip">breaking: {impactReport.breakingChange}</span>
             <span className="chip">{impactReport.crossModule ? 'cross-module' : 'single-module'}</span>
-            <span className="chip">{impactReport.directCallers.length} direct callers</span>
+            <span className="chip">
+              {impactReport.directCallersTotal ?? impactReport.directCallers.length} direct callers
+            </span>
             <span className="chip">{impactReport.transitiveCallers.total} transitive</span>
-            <span className="chip">{impactReport.affectedFiles.length} files</span>
-            <span className="chip">{impactReport.affectedTests.length} tests</span>
+            <span className="chip">
+              {impactReport.affectedFilesTotal ?? impactReport.affectedFiles.length} files
+            </span>
+            <span className="chip">
+              {impactReport.affectedTestsTotal ?? impactReport.affectedTests.length} tests
+            </span>
           </div>
           {impactReport.affectedTests.length > 0 && (
             <div style={{ marginTop: 10 }}>

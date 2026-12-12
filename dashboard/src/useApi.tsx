@@ -55,6 +55,7 @@ export interface Page<T> {
 export interface SymbolContext {
   symbol: SymbolDef;
   definitions: SymbolDef[];
+  definitionsTotal?: number;
   usages: Page<UsageHit>;
   callers: Page<CallHit>;
   callees: Page<CallHit>;
@@ -67,12 +68,16 @@ export type SymbolContextResponse =
 export interface ImpactReport {
   symbol: SymbolDef;
   directCallers: CallHit[];
+  directCallersTotal?: number;
   transitiveCallers: {
     total: number;
     byDepth: { depth: number; symbols: SymbolDef[] }[];
+    omitted?: number;
   };
   affectedFiles: { path: string; reason: 'caller' | 'importer' }[];
+  affectedFilesTotal?: number;
   affectedTests: { path: string; reason: string }[];
+  affectedTestsTotal?: number;
   exportedSurface: boolean;
   crossModule: boolean;
   breakingChange: 'likely' | 'possible' | 'unlikely';

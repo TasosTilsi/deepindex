@@ -474,6 +474,7 @@ export function explain(
   const result: ExplainResult = {
     target: symbol,
     definitions: context.definitions,
+    definitionsTotal: context.definitionsTotal,
     usages,
     callers: context.callers,
     callees: context.callees,

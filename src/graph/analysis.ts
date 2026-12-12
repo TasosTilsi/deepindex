@@ -424,10 +424,12 @@ export function impact(
   const affectedFilesTotal = sortedAffectedFiles.length;
   const affectedFiles = sortedAffectedFiles.slice(0, MAX_LIMIT);
 
+  // Classification must see every caller, not just the first 200 returned: a cross-module
+  // caller beyond the cap still makes a breaking change `likely`.
   const symbolModule = moduleKey(symbol.path);
   const callerSymbols: SymbolDef[] = [
     ...callers.map((caller) => caller.symbol),
-    ...transitive.byDepth.flatMap((group) => group.symbols),
+    ...transitive.allSymbols,
   ];
   const crossModule = callerSymbols.some(
     (caller) => moduleKey(caller.path) !== symbolModule

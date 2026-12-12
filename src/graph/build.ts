@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { parseFile } from './parse.js';
+import { parseFile, type ParsedReference } from './parse.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
 import { ignoredDirs } from './ignore.js';
 import { readDirSafe } from './walk.js';
@@ -44,6 +44,16 @@ export interface BuildOptions {
  *  absence means a store can carry file rows with no occurrences (an upgrade, or an interrupted
  *  build), which the name-set comparison alone cannot detect. */
 const REFERENCES_EXTRACTED_KEY = 'references_extracted_at';
+
+/** Reference kinds retained regardless of the final symbol-name set. Must match the
+ *  parser's `NON_FILTERABLE_KINDS`: calls and heritage are always useful to resolve. */
+const NON_FILTERABLE_KINDS: ReadonlySet<string> = new Set([
+  'call',
+  'new',
+  'jsx',
+  'extends',
+  'implements',
+]);
 
 // Supported extensions = every tree-sitter language (single source:
 // EXT_TO_LANG from languages.ts) + '.sql' (handled by extractSql, not a
@@ -144,6 +154,13 @@ export async function buildGraph(
   // the end of the build rather than per file.
   const truncatedReferenceFiles = new Set<string>();
   const needsParse: Array<{ relPath: string; fileId: number; content: string; absPath: string; ext: string }> = [];
+  // References are extracted unfiltered during the parse pass and inserted only after the
+  // final symbol-name set exists, so a fresh/forced build never reparses just to filter.
+  const pendingReferences: Array<{
+    fileId: number;
+    refs: ParsedReference[];
+    symbols: ReferenceSymbol[];
+  }> = [];
 
   // First pass: insert/upsert all file rows so imports can resolve to them.
   for (const file of files) {
@@ -193,14 +210,10 @@ export async function buildGraph(
   // reference, not a dependency, and the module path is what tells the two apart.
   const goModule = goModulePath(absRoot);
 
-  // Second pass: parse + extract symbols/imports. All file rows exist now.
-  // Names already in the store, plus names discovered as this batch parses, keep plain
-  // type/reference occurrences. Calls, constructions and heritage are kept regardless
-  // (see `NON_FILTERABLE_KINDS` in parse.ts), so incremental builds retain callers of
-  // symbols in files this run did not re-parse. This filter is the POST-prune set.
-  const nameFilter = new Set<string>(
-    (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
-  );
+  // Second pass: parse + extract symbols/imports. All file rows exist now. References are
+  // extracted without a name filter (all call/heritage kinds were already unfiltered) and
+  // filtered against the FINAL symbol-name set after the loop, removing the fresh-build
+  // reparse that the growing incremental filter used to force.
   for (const { relPath, fileId, content, absPath, ext } of needsParse) {
     // Occurrences with a NULL enclosing symbol do not cascade when symbols are deleted.
     deleteRefsForFile(db, fileId);
@@ -213,8 +226,7 @@ export async function buildGraph(
     const { symbols, imports, references, referencesTruncated } = await parseFile(
       absPath,
       content,
-      ext,
-      { nameFilter }
+      ext
     );
     if (referencesTruncated) truncatedReferenceFiles.add(relPath);
     // Capture inserted symbol ids so @req annotations, reference attribution and
@@ -238,7 +250,6 @@ export async function buildGraph(
         nameStartCol: s.nameStartCol,
       });
       symbolCount++;
-      nameFilter.add(s.name);
     }
 
     // Link `@req REQ-XX` annotations to the nearest following symbol
@@ -300,8 +311,8 @@ export async function buildGraph(
       brokenImportCount++;
     }
 
-    // Persist occurrences unresolved; a later pass resolves targets and call edges.
-    insertReferences(db, fileId, references, insertedSymbols);
+    // Defer insertion until the final name set is known; fingerprints don't depend on it.
+    pendingReferences.push({ fileId, refs: references, symbols: insertedSymbols });
     writeFingerprints(db, fileId, content, insertedSymbols);
 
     // SQL extraction: only run on code files (which may embed SQL strings) and
@@ -321,23 +332,34 @@ export async function buildGraph(
     }
   }
 
-  // Reference-only sweep. The hash cache means unchanged files keep the occurrences they got on
-  // the build that last parsed them; plain `reference`/`type` occurrences are name-filtered, so a
-  // name added later (or a name that disappeared) leaves those files incomplete. The filter also
-  // grows in walk order on a fresh/forced parse, so an early file can miss usages of a symbol
-  // declared later in the walk — a fresh build must sweep too. When every walked file has already
-  // been parsed this is one redundant parse pass, accepted for correctness. The persisted marker
-  // covers an upgraded/interrupted store that has file rows but no reference rows, without
-  // re-sweeping a zero-reference repo forever.
+  // Filter the deferred occurrences against the complete, post-parse name set, then persist
+  // them. Call/heritage kinds are always kept so unchanged callers of a later symbol survive;
+  // plain reference/type/decorator kinds are kept only when their name exists somewhere.
   const namesAfter = new Set<string>(
-    (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
+    (db.prepare('SELECT DISTINCT name FROM symbols').all() as { name: string }[]).map(
+      (row) => row.name
+    )
   );
+  for (const pending of pendingReferences) {
+    const kept = pending.refs.filter(
+      (ref) => NON_FILTERABLE_KINDS.has(ref.kind) || namesAfter.has(ref.name)
+    );
+    insertReferences(db, pending.fileId, kept, pending.symbols);
+  }
+
+  // Reference-only sweep, for partial builds only. The hash cache means unchanged files keep
+  // the occurrences they got on the build that last parsed them; if a symbol name appears or
+  // disappears, their plain `reference`/`type` rows must be re-extracted. A build that parsed
+  // every walked file already inserted complete, correctly filtered refs, so it never sweeps.
+  // The persisted marker covers an upgraded/interrupted store that has file rows but no
+  // reference rows.
+  const allParsed = needsParse.length === files.length;
   const namesChanged =
     namesBefore.size !== namesAfter.size ||
     [...namesBefore].some((name) => !namesAfter.has(name));
   const referencesExtracted = hasReferencesMarker(db);
 
-  if (namesChanged || !referencesExtracted) {
+  if (!allParsed && (namesChanged || !referencesExtracted)) {
     const sweepTruncated = await sweepReferences(db, files, absRoot, namesAfter);
     for (const relPath of sweepTruncated) truncatedReferenceFiles.add(relPath);
     console.error(

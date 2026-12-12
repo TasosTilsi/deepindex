@@ -1,6 +1,12 @@
 import type Database from 'better-sqlite3';
 import type { ParsedReference } from './parse.js';
 
+/** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
+const BIT_MASKS: readonly bigint[] = Array.from(
+  { length: 64 },
+  (_, bit) => 1n << BigInt(bit)
+);
+
 /**
  * Persistence for the reference graph (schema v8).
  *
@@ -185,14 +191,14 @@ export function simhash(tokens: string[]): string {
   for (const raw of tokens) {
     const h = fnv1a64(normalizeToken(raw));
     for (let bit = 0; bit < 64; bit++) {
-      const mask = 1n << BigInt(bit);
+      const mask = BIT_MASKS[bit]!;
       weights[bit] = (weights[bit] ?? 0) + ((h & mask) === 0n ? -1 : 1);
     }
   }
 
   let hash = 0n;
   for (let bit = 0; bit < 64; bit++) {
-    if ((weights[bit] ?? 0) > 0) hash |= 1n << BigInt(bit);
+    if ((weights[bit] ?? 0) > 0) hash |= BIT_MASKS[bit]!;
   }
   return hash.toString(16).padStart(16, '0');
 }

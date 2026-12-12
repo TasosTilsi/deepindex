@@ -31,11 +31,11 @@ function renderExplain(result: ExplainResult): string {
     `symbol: ${result.target.path}:${result.target.name} (${result.target.kind})`,
     `risk: ${result.risk.level}${reasonSuffix}`,
     `confidence: ${result.confidence}`,
-    `definitions: ${result.definitions.length}`,
+    `definitions: ${result.definitionsTotal ?? result.definitions.length}`,
     `usages: ${result.usages.total}`,
     `callers: ${result.callers.total}`,
     `callees: ${result.callees.total}`,
-    `impact: breaking=${result.impact.breakingChange} files=${result.impact.affectedFiles.length} tests=${result.impact.affectedTests.length}`,
+    `impact: breaking=${result.impact.breakingChange} files=${result.impact.affectedFilesTotal ?? result.impact.affectedFiles.length} tests=${result.impact.affectedTestsTotal ?? result.impact.affectedTests.length}`,
     `budget: used=${result.budget.usedTokens} truncated=${result.budget.truncated}`,
   ];
   if (result.history !== undefined) {

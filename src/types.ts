@@ -344,6 +344,8 @@ export interface ExplainOptions {
 export interface ExplainResult {
   target: SymbolDef;
   definitions: SymbolDef[];
+  /** Total same-name definitions before the 200 cap. */
+  definitionsTotal?: number;
   usages: SymbolContext['usages'] & { omitted: number };
   callers: SymbolContext['callers'] & { omitted: number };
   callees: SymbolContext['callees'] & { omitted: number };
