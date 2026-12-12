@@ -14,7 +14,7 @@ import {
 } from './package-resolve.js';
 import { rustMissesInCrate } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
-import { REPARSE_REQUIRED_KEY } from './db.js';
+import { REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
 import {
   buildReferenceEdges,
   deleteRefsForFile,
@@ -68,6 +68,8 @@ export async function buildGraph(
 ): Promise<BuildStats> {
   const start = Date.now();
   const absRoot = resolve(repoPath);
+  // Remember the indexed root so history/explain/serve work from any cwd.
+  setRepoRoot(db, absRoot);
   const files = walk(absRoot, ignoredDirs(repoPath));
 
   // Snapshot the symbol-name set BEFORE pruning. A definition that disappears only because its

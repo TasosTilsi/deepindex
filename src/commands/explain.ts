@@ -3,12 +3,14 @@
 
 import type Database from 'better-sqlite3';
 import { explain, type ExplainOutcome } from '../explain.js';
+import { getRepoRoot } from '../graph/db.js';
 import type { ExplainResult } from '../types.js';
 import {
   commandError,
   commandOk,
   formatCandidates,
-  parseIntegerOption,
+  isCommandResult,
+  parseOptionOrError,
   type CommandResult,
 } from './result.js';
 
@@ -48,12 +50,10 @@ export function runExplain(
   db: Database.Database,
   opts: ExplainCommandOptions
 ): CommandResult {
-  const parsedBudget = parseIntegerOption(opts.budget, 0);
-  if (parsedBudget === null) {
-    return commandError(`deepindex explain: invalid --budget: ${String(opts.budget)}`);
-  }
+  const parsedBudget = parseOptionOrError('explain', 'budget', opts.budget, 0);
+  if (isCommandResult(parsedBudget)) return parsedBudget;
 
-  const repoRoot = opts.repoPath ?? process.cwd();
+  const repoRoot = opts.repoPath ?? getRepoRoot(db) ?? process.cwd();
   const outcome: ExplainOutcome = explain(db, repoRoot, opts.symbol, {
     history: opts.history !== false,
     ...(parsedBudget !== undefined ? { budgetTokens: parsedBudget } : {}),

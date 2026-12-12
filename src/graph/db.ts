@@ -200,6 +200,34 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_meta_source
 /** Consumed by buildGraph: the store's stored classifications predate the current code. */
 export const REPARSE_REQUIRED_KEY = 'schema_reparse_required';
 
+/** Absolute repository root recorded by the last build. */
+export const REPO_ROOT_KEY = 'repo_root';
+
+/** The repository root this store was built from, or null for older stores. */
+export function getRepoRoot(db: Database.Database): string | null {
+  try {
+    const row = db
+      .prepare('SELECT value FROM metadata WHERE key = ?')
+      .get(REPO_ROOT_KEY) as { value: string } | undefined;
+    return row?.value ?? null;
+  } catch {
+    // no metadata table: pre-metadata store
+    return null;
+  }
+}
+
+/** Record the indexed repository root. Never fatal for pre-metadata stores. */
+export function setRepoRoot(db: Database.Database, repoRoot: string): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      REPO_ROOT_KEY,
+      repoRoot
+    );
+  } catch {
+    // no metadata table: nothing to record
+  }
+}
+
 /** Marks the store for one forced re-parse. Never fatal: a database without the metadata table
  *  predates it, and the caller's build simply stays incremental. */
 function markStoreStale(db: Database.Database): void {

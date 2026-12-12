@@ -9,7 +9,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { fetchSymbolLog, symbolHistory, fileHistory, type RawSymbolCommit } from '../src/git/history.js';
-import { initDb } from '../src/graph/db.js';
+import { runHistory } from '../src/commands/history.js';
+import { getRepoRoot, initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { gitIndex } from '../src/git/indexer.js';
 
@@ -480,5 +481,28 @@ describe('symbolHistory / fileHistory', () => {
 
     expect(symbolHistory(db, repo, 'dup')).toBeNull();
     expect(symbolHistory(db, repo, 'missing')).toBeNull();
+  });
+
+  it('records the indexed root and finds exact history from another cwd', async () => {
+    const repo = makeRepo();
+    commitAt(repo, 'src/math.ts', ADD_V1, 'feat: add add function', D1);
+    const db = await buildIndexed(repo);
+    expect(getRepoRoot(db)).toBe(repo);
+
+    const original = process.cwd();
+    const elsewhere = mkdtempSync(join(tmpdir(), 'deepindex-elsewhere-'));
+    process.chdir(elsewhere);
+    try {
+      const result = runHistory(db, { target: 'src/math.ts:add', json: true });
+      expect(result.exitCode).toBe(0);
+      const parsed = JSON.parse(result.output) as {
+        commits: { confidence: string }[];
+      };
+      expect(parsed.commits.length).toBeGreaterThan(0);
+      expect(parsed.commits.every((c) => c.confidence === 'exact')).toBe(true);
+    } finally {
+      process.chdir(original);
+      rmSync(elsewhere, { recursive: true, force: true });
+    }
   });
 });

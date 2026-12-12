@@ -25,13 +25,11 @@ import type {
 import {
   commandError,
   commandOk,
-  parseIntegerOption,
+  isCommandResult,
+  parsePageOptions,
   resolveSymbolOrError,
   type CommandResult,
 } from './result.js';
-
-const DEFAULT_LIMIT = 20;
-const DEFAULT_OFFSET = 0;
 
 export interface AnalyzeCommandOptions {
   /** `dead-code` | `cycles` | `hotspots` | `architecture` | `similar`. */
@@ -105,16 +103,9 @@ export function runAnalyze(
   db: Database.Database,
   opts: AnalyzeCommandOptions
 ): CommandResult {
-  const parsedLimit = parseIntegerOption(opts.limit, 1);
-  if (parsedLimit === null) {
-    return commandError(`deepindex analyze: invalid --limit: ${String(opts.limit)}`);
-  }
-  const parsedOffset = parseIntegerOption(opts.offset, 0);
-  if (parsedOffset === null) {
-    return commandError(`deepindex analyze: invalid --offset: ${String(opts.offset)}`);
-  }
-  const limit = parsedLimit ?? DEFAULT_LIMIT;
-  const offset = parsedOffset ?? DEFAULT_OFFSET;
+  const page = parsePageOptions('analyze', opts);
+  if (isCommandResult(page)) return page;
+  const { limit, offset } = page;
 
   switch (opts.kind) {
     case 'dead-code': {

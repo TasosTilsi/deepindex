@@ -8,7 +8,8 @@
 
 import type Database from 'better-sqlite3';
 import { execFileSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { sha256 } from '../fingerprint.js';
+import { normalizeOffset, normalizePositiveLimit } from '../graph/paging.js';
 import { resolveSymbolTarget } from '../graph/query.js';
 import type {
   EntitySummary,
@@ -17,7 +18,7 @@ import type {
   SymbolDef,
   SymbolHistory,
 } from '../types.js';
-import { fetchSymbolLog, SYMBOL_LOG_DEFAULT_LIMIT } from './walker.js';
+import { fetchSymbolLog, git, SYMBOL_LOG_DEFAULT_LIMIT } from './walker.js';
 
 export type { RawSymbolCommit } from './walker.js';
 export { fetchSymbolLog, SYMBOL_LOG_DEFAULT_LIMIT } from './walker.js';
@@ -37,22 +38,6 @@ const RELATED_LIMIT = 20;
 const AGGREGATE_FETCH_LIMIT = 10_000;
 
 /**
- * Normalize a caller-supplied limit: missing, non-finite, zero and negative
- * values fall back to the default; positive values are floored and clamped,
- * with sub-1 fractions promoted to 1 so the query never becomes `LIMIT 0`.
- */
-function normalizeLimit(limit: number | undefined): number {
-  if (limit === undefined || !Number.isFinite(limit) || limit <= 0) return DEFAULT_LIMIT;
-  return Math.min(Math.max(1, Math.floor(limit)), MAX_LIMIT);
-}
-
-/** Normalize an offset: missing, non-finite and negative values become 0. */
-function normalizeOffset(offset: number | undefined): number {
-  if (offset === undefined || !Number.isFinite(offset) || offset <= 0) return 0;
-  return Math.floor(offset);
-}
-
-/**
  * SHA-256 of the blob at `HEAD:<path>`, or null when git cannot produce it
  * (non-git directory, missing path, unborn HEAD, shallow failure).
  *
@@ -66,7 +51,7 @@ function headBlobHash(repoRoot: string, path: string): string | null {
       cwd: repoRoot,
       maxBuffer: 64 * 1024 * 1024,
     });
-    return createHash('sha256').update(blob).digest('hex');
+    return sha256(blob);
   } catch {
     return null;
   }
@@ -79,16 +64,7 @@ function headBlobHash(repoRoot: string, path: string): string | null {
  * non-shallow, matching "fall back only when we know".
  */
 function isShallowRepository(repoRoot: string): boolean {
-  try {
-    const out = execFileSync('git', ['rev-parse', '--is-shallow-repository'], {
-      cwd: repoRoot,
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    });
-    return out.trim() === 'true';
-  } catch {
-    return false;
-  }
+  return git(repoRoot, ['rev-parse', '--is-shallow-repository']) === 'true';
 }
 
 interface FileCommitRow {
@@ -326,7 +302,7 @@ export function symbolHistory(
   if (resolution.kind !== 'symbol') return null;
 
   const symbol = resolution.symbol;
-  const limit = normalizeLimit(opts.limit);
+  const limit = normalizePositiveLimit(opts.limit, DEFAULT_LIMIT, MAX_LIMIT);
 
   const fileRow = db.prepare('SELECT hash FROM files WHERE path = ?').get(symbol.path) as
     | { hash: string }
@@ -397,7 +373,7 @@ export function fileHistory(
   opts: { limit?: number; offset?: number } = {}
 ): Page<SymbolCommit> {
   void repoRoot;
-  const limit = normalizeLimit(opts.limit);
+  const limit = normalizePositiveLimit(opts.limit, DEFAULT_LIMIT, MAX_LIMIT);
   const offset = normalizeOffset(opts.offset);
   const total = countFileCommits(db, path);
   const items = readFileHistoryItems(db, path, limit, offset);

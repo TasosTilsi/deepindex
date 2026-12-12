@@ -2,6 +2,7 @@
 // lexical/semantic/hybrid path. Extracted from src/cli.ts; read-only.
 
 import type Database from 'better-sqlite3';
+import { getRepoRoot } from '../graph/db.js';
 import { syncSafe } from '../git/indexer.js';
 import { searchEntities, type SearchHit } from '../git/search.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
@@ -67,7 +68,7 @@ export async function runSearch(
     );
   }
   const mode = rawMode as SearchMode | undefined;
-  const repoPath = opts.repoPath ?? process.cwd();
+  const repoPath = opts.repoPath ?? getRepoRoot(db) ?? process.cwd();
 
   try {
     // Incremental git-sync before searching so entities are current.

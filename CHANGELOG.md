@@ -51,6 +51,9 @@ pre-release backlog items (#23), and the Claude Code hook corrections (#25) reco
   symbol) or a shallow/non-git repo degrades to indexed file-level history with
   `confidence: 'file-level'`. `authors`/`firstSeen`/`lastChanged` describe the
   full known history. `explain` asks for 10 commits by default; the history verb defaults to 50.
+- **Indexed root** — the store records the absolute repository root (`metadata.repo_root`) at
+  build time, so `history`, `explain`, `retrieve`, `search`, the MCP symbol tools, and the
+  dashboard `/api/history` endpoint work from any working directory; older stores fall back to cwd.
 - **Explain** — fixed section order, history on by default, snippets off by default. Budget is
   `chars / 4`, default 4,000, hard cap 20,000; the mandatory skeleton is measured first and may
   exceed a tiny budget; `usedTokens` is the real serialized cost and `dropped` records

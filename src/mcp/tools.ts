@@ -7,6 +7,8 @@ import { searchEntities, getRelatedRecursive, type SearchHit } from '../git/sear
 import { syncSafe } from '../git/indexer.js';
 import { projectFullGraph } from '../graph/projection.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
+import { getRepoRoot } from '../graph/db.js';
+import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
 import { findSymbols, resolveSymbolTarget, symbolContext, callers, callees } from '../graph/query.js';
 import { impact } from '../graph/analysis.js';
 import { explain } from '../explain.js';
@@ -22,6 +24,11 @@ import type {
   SymbolHistory,
   UsageHit,
 } from '../types.js';
+
+/** The indexed repository root, falling back to cwd for older stores. */
+function repoRootFor(db: Database.Database): string {
+  return getRepoRoot(db) ?? process.cwd();
+}
 
 // --- Tool schemas (zod) ---
 
@@ -72,14 +79,14 @@ const REFERENCE_KIND_VALUES = [
 
 export const findSymbolSchema = {
   query: z.string().describe('Symbol name or substring to search for'),
-  limit: z.number().int().min(1).max(200).default(20).optional(),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
   kind: z.string().optional().describe('Exact symbol kind filter (e.g. function, class)'),
 };
 
 export const findUsagesSchema = {
   symbol: symbolTargetSchema,
   kind: z.enum(REFERENCE_KIND_VALUES).optional().describe('Only return this reference kind'),
-  limit: z.number().int().min(1).max(200).default(20).optional(),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
   offset: z.number().int().min(0).default(0).optional(),
   includeUnresolved: z
     .boolean()
@@ -91,7 +98,7 @@ export const findUsagesSchema = {
 export const callGraphSchema = {
   symbol: symbolTargetSchema,
   direction: z.enum(['callers', 'callees', 'both']).default('both').optional(),
-  limit: z.number().int().min(1).max(200).default(20).optional(),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
 };
 
 export const impactSchema = {
@@ -116,7 +123,7 @@ export const symbolHistorySchema = {
     .string()
     .optional()
     .describe('Exactly one of symbol/path: repository-relative file path'),
-  limit: z.number().int().min(1).max(200).default(20).optional(),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
 };
 
 // --- Tool implementations ---
@@ -125,8 +132,8 @@ export const symbolHistorySchema = {
  *  DI-06: sync first — long-lived MCP sessions must see commits made after
  *  serve start (syncSafe is non-fatal; stderr stays protocol-clean). */
 export function searchKnowledge(db: Database.Database, args: { query: string; limit?: number }) {
-  syncSafe(db, process.cwd());
-  const hits = searchEntities(db, args.query, args.limit ?? 20);
+  syncSafe(db, repoRootFor(db));
+  const hits = searchEntities(db, args.query, args.limit ?? DEFAULT_LIMIT);
   return {
     results: hits.map((h) => ({
       id: h.id,
@@ -146,12 +153,12 @@ export async function semanticSearch(
   db: Database.Database,
   args: { query: string; limit?: number; mode?: 'lexical' | 'semantic' | 'hybrid' }
 ): Promise<{ results: HybridHit[] | SearchHit[] }> {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   return {
     results: await hybridSearch(db, args.query, {
       mode: args.mode,
-      limit: args.limit ?? 20,
-      repoPath: process.cwd(),
+      limit: args.limit ?? DEFAULT_LIMIT,
+      repoPath: repoRootFor(db),
     }),
   };
 }
@@ -160,7 +167,7 @@ export async function semanticSearch(
  *  linked symbols + data-flow context (D-11, MCP-03). Syncs first (DI-06) —
  *  an entity from a fresh commit must be findable by name. */
 export function getEntity(db: Database.Database, args: { entity_id: string }) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const row = db
     .prepare('SELECT id, type, name, content, commit_sha, created_at, last_seen FROM entities WHERE id = ?')
     .get(args.entity_id) as EntityRow | undefined;
@@ -239,7 +246,7 @@ function requirementContext(db: Database.Database, reqId: string) {
 /** get_backlinks — multi-hop traversal with cycle guard. Enriched with
  *  linked symbols + data-flow (D-11). Syncs first (DI-06). */
 export function getBacklinks(db: Database.Database, args: { entity_id: string; hops?: number }) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const row = db.prepare('SELECT id FROM entities WHERE id = ? OR name = ?').get(args.entity_id, args.entity_id) as
     | { id: string }
     | undefined;
@@ -261,7 +268,7 @@ export function getBacklinks(db: Database.Database, args: { entity_id: string; h
 /** Type-filtered entity lists. Syncs first (DI-06) — covers the
  *  get_decisions/get_bugs/get_patterns tools. */
 export function listByType(db: Database.Database, type: string, limit: number) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const rows = db
     .prepare('SELECT id, type, name, content, commit_sha FROM entities WHERE type = ? ORDER BY created_at DESC LIMIT ?')
     .all(type, limit) as EntityRow[];
@@ -269,13 +276,13 @@ export function listByType(db: Database.Database, type: string, limit: number) {
 }
 
 export function getDecisions(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'decision', args.limit ?? 20);
+  return listByType(db, 'decision', args.limit ?? DEFAULT_LIMIT);
 }
 export function getBugs(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'bug_fix', args.limit ?? 20);
+  return listByType(db, 'bug_fix', args.limit ?? DEFAULT_LIMIT);
 }
 export function getPatterns(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'pattern', args.limit ?? 20);
+  return listByType(db, 'pattern', args.limit ?? DEFAULT_LIMIT);
 }
 
 // --- v0.4.0 symbol intelligence tools ---
@@ -288,10 +295,10 @@ export function findSymbol(
   db: Database.Database,
   args: { query: string; limit?: number; kind?: string }
 ): { definitions: SymbolDef[] } {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   return {
     definitions: findSymbols(db, args.query, {
-      limit: args.limit ?? 20,
+      limit: args.limit ?? DEFAULT_LIMIT,
       kind: args.kind,
     }),
   };
@@ -312,9 +319,9 @@ export function findUsages(
   | { symbol: SymbolDef; usages: Page<UsageHit> }
   | { error: 'ambiguous'; candidates: SymbolDef[] }
   | { error: 'not found'; symbol: string | number } {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const context = symbolContext(db, args.symbol, {
-    usageLimit: args.limit ?? 20,
+    usageLimit: args.limit ?? DEFAULT_LIMIT,
     offset: args.offset ?? 0,
     kinds: args.kind !== undefined ? [args.kind] : undefined,
     includeUnresolved: args.includeUnresolved === true,
@@ -337,7 +344,7 @@ export function callGraph(
   | { callers?: Page<CallHit>; callees?: Page<CallHit> }
   | { error: 'ambiguous'; candidates: SymbolDef[] }
   | { error: 'not found'; symbol: string | number } {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const resolution = resolveSymbolTarget(db, args.symbol);
   if (resolution.kind === 'ambiguous') {
     return { error: 'ambiguous', candidates: resolution.candidates };
@@ -347,7 +354,7 @@ export function callGraph(
   }
 
   const direction = args.direction ?? 'both';
-  const limit = args.limit ?? 20;
+  const limit = args.limit ?? DEFAULT_LIMIT;
   const result: { callers?: Page<CallHit>; callees?: Page<CallHit> } = {};
   if (direction === 'callers' || direction === 'both') {
     result.callers = callers(db, resolution.symbol.id, { limit });
@@ -366,7 +373,7 @@ export function impactTool(
   | ImpactReport
   | { error: 'ambiguous'; candidates: SymbolDef[] }
   | { error: 'not found'; symbol: string | number } {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const resolution = resolveSymbolTarget(db, args.symbol);
   if (resolution.kind === 'ambiguous') {
     return { error: 'ambiguous', candidates: resolution.candidates };
@@ -395,8 +402,8 @@ export function explainSymbol(
   | ExplainResult
   | { error: 'ambiguous'; candidates: SymbolDef[] }
   | { error: 'not found'; symbol: string | number } {
-  syncSafe(db, process.cwd());
-  const result = explain(db, process.cwd(), args.symbol, {
+  syncSafe(db, repoRootFor(db));
+  const result = explain(db, repoRootFor(db), args.symbol, {
     budgetTokens: args.budget ?? 4_000,
     history: args.history ?? true,
     includeSnippets: args.include_snippets ?? false,
@@ -415,14 +422,14 @@ export function symbolHistoryTool(
   | { error: 'missing argument' }
   | { error: 'ambiguous'; candidates: SymbolDef[] }
   | { error: 'not found'; symbol: string | number } {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const hasSymbol = args.symbol !== undefined;
   const hasPath = args.path !== undefined && args.path !== '';
   if (hasSymbol === hasPath) return { error: 'missing argument' };
 
-  const limit = args.limit ?? 20;
+  const limit = args.limit ?? DEFAULT_LIMIT;
   if (hasPath) {
-    return { history: fileHistory(db, process.cwd(), args.path!, { limit }) };
+    return { history: fileHistory(db, repoRootFor(db), args.path!, { limit }) };
   }
 
   const resolution = resolveSymbolTarget(db, args.symbol!);
@@ -432,7 +439,7 @@ export function symbolHistoryTool(
   if (resolution.kind === 'not-found') {
     return { error: 'not found', symbol: args.symbol! };
   }
-  const history = symbolHistory(db, process.cwd(), resolution.symbol.id, { limit });
+  const history = symbolHistory(db, repoRootFor(db), resolution.symbol.id, { limit });
   if (history === null) return { error: 'not found', symbol: args.symbol! };
   return { history };
 }

@@ -13,6 +13,8 @@ import {
   hotspots,
   impact,
 } from '../graph/analysis.js';
+import { getRepoRoot } from '../graph/db.js';
+import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
 import { findSymbols, symbolContext } from '../graph/query.js';
 import { symbolHistory } from '../git/history.js';
 import { listProjects, discoverProjects, type ProjectEntry } from '../registry.js';
@@ -410,10 +412,10 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     // searchEntities shape is preserved for unknown values.
     const rawMode = q.get('mode');
     const mode = rawMode === 'lexical' || rawMode === 'semantic' || rawMode === 'hybrid' ? rawMode : undefined;
-    return { status: 200, body: await apiSearch(db, query, limit, mode, rootDir ?? process.cwd()) };
+    return { status: 200, body: await apiSearch(db, query, limit, mode, rootDir ?? getRepoRoot(db) ?? process.cwd()) };
   }
   if (path === '/api/embed-status') {
-    return { status: 200, body: apiEmbedStatus(db, rootDir ?? process.cwd()) };
+    return { status: 200, body: apiEmbedStatus(db, rootDir ?? getRepoRoot(db) ?? process.cwd()) };
   }
   if (path === '/api/symbols') {
     const limit = limitParam(q.get('limit'), 500);
@@ -421,7 +423,7 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   }
   if (path === '/api/symbols/search') {
     const query = q.get('q') ?? '';
-    const limit = Math.min(limitParam(q.get('limit'), 20), 200);
+    const limit = Math.min(limitParam(q.get('limit'), DEFAULT_LIMIT), MAX_LIMIT);
     return { status: 200, body: apiSymbolSearch(db, query, limit) };
   }
   if (path === '/api/symbol') {
@@ -441,17 +443,17 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   if (path === '/api/history') {
     const id = idParam();
     if (id === null) return { status: 400, body: { error: 'invalid id' } };
-    const limit = Math.min(limitParam(q.get('limit'), 50), 200);
-    const body = apiHistory(db, rootDir ?? process.cwd(), id, limit);
+    const limit = Math.min(limitParam(q.get('limit'), 50), MAX_LIMIT);
+    const body = apiHistory(db, rootDir ?? getRepoRoot(db) ?? process.cwd(), id, limit);
     if (!body) return { status: 404, body: { error: 'symbol not found' } };
     return { status: 200, body };
   }
   if (path === '/api/architecture') {
-    const limit = Math.min(limitParam(q.get('limit'), 200), 200);
+    const limit = Math.min(limitParam(q.get('limit'), MAX_LIMIT), MAX_LIMIT);
     return { status: 200, body: apiArchitecture(db, limit) };
   }
   if (path === '/api/hotspots') {
-    const limit = Math.min(limitParam(q.get('limit'), 20), 200);
+    const limit = Math.min(limitParam(q.get('limit'), DEFAULT_LIMIT), MAX_LIMIT);
     return { status: 200, body: apiHotspots(db, limit) };
   }
   return { status: 404, body: { error: 'not found' } };

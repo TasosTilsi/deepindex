@@ -1,10 +1,14 @@
 // `find` verb: ranked symbol declaration lookup. Read-only.
 
 import type Database from 'better-sqlite3';
+import { DEFAULT_LIMIT } from '../graph/paging.js';
 import { findSymbols } from '../graph/query.js';
-import { commandError, commandOk, parseIntegerOption, type CommandResult } from './result.js';
-
-const DEFAULT_LIMIT = 20;
+import {
+  commandOk,
+  isCommandResult,
+  parseOptionOrError,
+  type CommandResult,
+} from './result.js';
 
 export interface FindCommandOptions {
   query: string;
@@ -17,10 +21,8 @@ export function runFind(
   db: Database.Database,
   opts: FindCommandOptions
 ): CommandResult {
-  const parsedLimit = parseIntegerOption(opts.limit, 1);
-  if (parsedLimit === null) {
-    return commandError(`deepindex find: invalid --limit: ${String(opts.limit)}`);
-  }
+  const parsedLimit = parseOptionOrError('find', 'limit', opts.limit, 1);
+  if (isCommandResult(parsedLimit)) return parsedLimit;
 
   const hits = findSymbols(db, opts.query, { limit: parsedLimit ?? DEFAULT_LIMIT });
   if (opts.json) return commandOk(JSON.stringify(hits, null, 2));

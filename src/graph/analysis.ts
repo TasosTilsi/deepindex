@@ -12,81 +12,29 @@ import type {
   Hotspot,
   ImpactReport,
   Page,
-  ReferenceKind,
   ResolutionConfidence,
   SimilarSymbol,
   SymbolDef,
   TestHit,
 } from '../types.js';
+import { basename } from 'node:path';
 import { resolveSymbolTarget } from './query.js';
-
-const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 200;
-
-function normalizeLimit(limit: number | undefined): number {
-  if (limit === undefined || !Number.isFinite(limit) || limit < 0) {
-    return DEFAULT_LIMIT;
-  }
-  return Math.min(Math.floor(limit), MAX_LIMIT);
-}
-
-function normalizeOffset(offset: number | undefined): number {
-  if (offset === undefined || !Number.isFinite(offset) || offset < 0) {
-    return 0;
-  }
-  return Math.floor(offset);
-}
-
-function emptyPage<T>(): Page<T> {
-  return { total: 0, items: [], omitted: 0 };
-}
-
-/** Reference kinds that form caller/callee relationships. */
-const CALLER_REFERENCE_KINDS: readonly ReferenceKind[] = [
-  'call',
-  'new',
-  'jsx',
-  'extends',
-  'implements',
-];
-
-interface SymbolRow {
-  id: number;
-  name: string;
-  kind: string;
-  path: string;
-  startLine: number;
-  endLine: number;
-  exported: number;
-  docstring: string | null;
-}
-
-const SYMBOL_COLUMNS = `s.id AS id, s.name AS name, s.kind AS kind, f.path AS path,
-       s.start_line AS startLine, s.end_line AS endLine, s.exported AS exported,
-       s.docstring AS docstring`;
-
-function mapSymbol(row: SymbolRow): SymbolDef {
-  return {
-    id: row.id,
-    name: row.name,
-    kind: row.kind,
-    path: row.path,
-    startLine: row.startLine,
-    endLine: row.endLine,
-    exported: row.exported === 1,
-    docstring: row.docstring ?? '',
-  };
-}
-
-function compareSymbolPathId(a: SymbolDef, b: SymbolDef): number {
-  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
-  return a.id - b.id;
-}
-
-function basename(path: string): string {
-  const slash = path.lastIndexOf('/');
-  return slash === -1 ? path : path.slice(slash + 1);
-}
+import {
+  MAX_LIMIT,
+  clampFloat,
+  clampInt,
+  emptyPage,
+  normalizeLimit,
+  normalizeOffset,
+} from './paging.js';
+import {
+  SYMBOL_COLUMNS,
+  callVia,
+  compareByPathAndId,
+  mapSymbol,
+  type SymbolRow,
+} from './symbol-rows.js';
+import { CALL_REFERENCE_KINDS, weakerConfidence } from './taxonomy.js';
 
 function stripFinalExtension(name: string): string {
   const dot = name.lastIndexOf('.');
@@ -133,12 +81,6 @@ function moduleKey(path: string): string {
   return dirs.slice(0, 2).join('/');
 }
 
-function callVia(kind: string): 'call' | 'extends' | 'implements' {
-  if (kind === 'extends') return 'extends';
-  if (kind === 'implements') return 'implements';
-  return 'call';
-}
-
 interface DirectCallerRow extends SymbolRow {
   line: number;
   refKind: string;
@@ -149,7 +91,7 @@ function directCallers(
   db: Database.Database,
   symbol: SymbolDef
 ): { callers: CallHit[]; total: number } {
-  const placeholders = CALLER_REFERENCE_KINDS.map(() => '?').join(', ');
+  const placeholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
   const rows = db
     .prepare(
       `SELECT r.start_line AS line, r.kind AS refKind, r.confidence AS confidence,
@@ -162,7 +104,7 @@ function directCallers(
           AND r.kind IN (${placeholders})
         ORDER BY f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC`
     )
-    .all(symbol.id, ...CALLER_REFERENCE_KINDS) as DirectCallerRow[];
+    .all(symbol.id, ...CALL_REFERENCE_KINDS) as DirectCallerRow[];
 
   // One hit per caller symbol: several occurrences in one caller are the same blast
   // radius, and the first row is the deterministic representative.
@@ -187,10 +129,7 @@ const DEFAULT_IMPACT_DEPTH = 3;
 const MAX_IMPACT_DEPTH = 10;
 
 function normalizeDepth(depth: number | undefined): number {
-  if (depth === undefined || !Number.isFinite(depth) || depth < 0) {
-    return DEFAULT_IMPACT_DEPTH;
-  }
-  return Math.min(Math.floor(depth), MAX_IMPACT_DEPTH);
+  return clampInt(depth, DEFAULT_IMPACT_DEPTH, MAX_IMPACT_DEPTH);
 }
 
 /** Reverse resolved-import adjacency (`target file id → importing file ids`), deduped. */
@@ -237,18 +176,6 @@ function selectSymbolsByIds(
   return byId;
 }
 
-const CONFIDENCE_RANK: Record<string, number> = {
-  exact: 3,
-  heuristic: 2,
-  unresolved: 1,
-};
-
-function weakerConfidence(left: string, right: string): string {
-  return (CONFIDENCE_RANK[left] ?? 0) <= (CONFIDENCE_RANK[right] ?? 0)
-    ? left
-    : right;
-}
-
 /**
  * Incoming breadth-first walk over call-like `symbol_refs` (not `edges`): refs carry
  * the resolution confidence needed for the weakest-link report. Adjacency is loaded
@@ -267,7 +194,7 @@ function transitiveCallers(
   /** Every discovered caller symbol, uncapped, in deterministic depth order. */
   allSymbols: SymbolDef[];
 } {
-  const placeholders = CALLER_REFERENCE_KINDS.map(() => '?').join(', ');
+  const placeholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
   const refRows = db
     .prepare(
       `SELECT from_symbol_id AS source, target_symbol_id AS target,
@@ -278,7 +205,7 @@ function transitiveCallers(
           AND kind IN (${placeholders})
         ORDER BY target_symbol_id ASC, from_symbol_id ASC, id ASC`
     )
-    .all(...CALLER_REFERENCE_KINDS) as {
+    .all(...CALL_REFERENCE_KINDS) as {
     source: number;
     target: number;
     confidence: string;
@@ -329,7 +256,7 @@ function transitiveCallers(
     }
 
     const byId = selectSymbolsByIds(db, [...next.keys()]);
-    const symbols = [...byId.values()].sort(compareSymbolPathId);
+    const symbols = [...byId.values()].sort(compareByPathAndId);
     for (const id of next.keys()) seen.add(id);
     if (symbols.length > 0) byDepth.push({ depth: level, symbols });
     frontier = [...next.keys()];
@@ -452,7 +379,7 @@ export function impact(
   const affectedTestsPage =
     opts.includeTests === false
       ? { total: 0, items: [] as { path: string; reason: string }[] }
-      : testsFor(db, symbol.id, { limit: MAX_LIMIT });
+      : testsFor(db, symbol.id, { limit: MAX_LIMIT, reverseImports });
 
   return {
     symbol,
@@ -479,6 +406,8 @@ export interface TestsForOptions {
   limit?: number;
   /** Test files to skip. Defaults to 0. */
   offset?: number;
+  /** Pre-loaded reverse import adjacency, when the caller already has one. */
+  reverseImports?: Map<number, number[]>;
 }
 
 /**
@@ -517,15 +446,15 @@ export function testsFor(
           `SELECT DISTINCT file_id AS id
              FROM symbol_refs
             WHERE target_symbol_id = ?
-              AND kind IN (${CALLER_REFERENCE_KINDS.map(() => '?').join(', ')})`
+              AND kind IN (${CALL_REFERENCE_KINDS.map(() => '?').join(', ')})`
         )
-        .all(symbol.id, ...CALLER_REFERENCE_KINDS) as { id: number }[]
+        .all(symbol.id, ...CALL_REFERENCE_KINDS) as { id: number }[]
     ).map((row) => row.id)
   );
 
   // Reverse import reachability from the symbol's file, up to three hops. The
   // adjacency is loaded once and walked in memory, not queried per frontier node.
-  const reverseImports = loadReverseImports(db);
+  const reverseImports = opts.reverseImports ?? loadReverseImports(db);
   const importReachable = new Set<number>();
   let frontier = new Set<number>([symbolFile.id]);
   for (let hop = 0; hop < 3 && frontier.size > 0; hop++) {
@@ -845,10 +774,7 @@ export interface ArchitectureOptions {
 const DEFAULT_ARCHITECTURE_LIMIT = 200;
 
 function normalizeArchitectureLimit(limit: number | undefined): number {
-  if (limit === undefined || !Number.isFinite(limit) || limit < 0) {
-    return DEFAULT_ARCHITECTURE_LIMIT;
-  }
-  return Math.min(Math.floor(limit), MAX_LIMIT);
+  return clampInt(limit, DEFAULT_ARCHITECTURE_LIMIT, MAX_LIMIT);
 }
 
 /**
@@ -967,10 +893,7 @@ export interface CoChangeOptions {
 const DEFAULT_MIN_COUNT = 3;
 
 function normalizeMinCount(minCount: number | undefined): number {
-  if (minCount === undefined || !Number.isFinite(minCount) || minCount < 0) {
-    return DEFAULT_MIN_COUNT;
-  }
-  return Math.floor(minCount);
+  return clampInt(minCount, DEFAULT_MIN_COUNT, Number.POSITIVE_INFINITY);
 }
 
 /**
@@ -1041,14 +964,7 @@ const DEFAULT_SIMILARITY_THRESHOLD = 0.7;
 const HASH_BITS = 64;
 
 function normalizeThreshold(threshold: number | undefined): number {
-  if (
-    threshold === undefined ||
-    !Number.isFinite(threshold) ||
-    threshold < 0
-  ) {
-    return DEFAULT_SIMILARITY_THRESHOLD;
-  }
-  return Math.min(threshold, 1);
+  return clampFloat(threshold, DEFAULT_SIMILARITY_THRESHOLD, 1);
 }
 
 function parseHash(hash: string): bigint | null {
@@ -1112,7 +1028,7 @@ export function similarSymbols(
 
   hits.sort((a, b) => {
     if (a.similarity !== b.similarity) return b.similarity - a.similarity;
-    return compareSymbolPathId(a.symbol, b.symbol);
+    return compareByPathAndId(a.symbol, b.symbol);
   });
 
   const total = hits.length;

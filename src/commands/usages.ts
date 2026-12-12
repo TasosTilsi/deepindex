@@ -3,20 +3,15 @@
 
 import type Database from 'better-sqlite3';
 import { symbolContext } from '../graph/query.js';
-import type { ReferenceKind } from '../types.js';
+import { CALL_OCCURRENCE_KINDS } from '../graph/taxonomy.js';
 import {
   commandError,
   commandOk,
   formatCandidates,
-  parseIntegerOption,
-  resolveSymbolOrError,
+  isCommandResult,
+  parsePageOptions,
   type CommandResult,
 } from './result.js';
-
-const DEFAULT_LIMIT = 20;
-
-/** `--calls-only` narrows occurrences to the kinds that form call edges. */
-const CALL_KINDS: readonly ReferenceKind[] = ['call', 'new', 'jsx'];
 
 export interface UsagesCommandOptions {
   symbol: string | number;
@@ -32,22 +27,13 @@ export function runUsages(
   db: Database.Database,
   opts: UsagesCommandOptions
 ): CommandResult {
-  const parsedLimit = parseIntegerOption(opts.limit, 1);
-  if (parsedLimit === null) {
-    return commandError(`deepindex usages: invalid --limit: ${String(opts.limit)}`);
-  }
-  const parsedOffset = parseIntegerOption(opts.offset, 0);
-  if (parsedOffset === null) {
-    return commandError(`deepindex usages: invalid --offset: ${String(opts.offset)}`);
-  }
+  const page = parsePageOptions('usages', opts);
+  if (isCommandResult(page)) return page;
 
-  const target = resolveSymbolOrError(db, 'usages', opts.symbol);
-  if (!target.ok) return target.result;
-
-  const context = symbolContext(db, target.symbol.id, {
-    usageLimit: parsedLimit ?? DEFAULT_LIMIT,
-    offset: parsedOffset ?? 0,
-    kinds: opts.callsOnly ? [...CALL_KINDS] : undefined,
+  const context = symbolContext(db, opts.symbol, {
+    usageLimit: page.limit,
+    offset: page.offset,
+    kinds: opts.callsOnly ? [...CALL_OCCURRENCE_KINDS] : undefined,
   });
   if (context === null) {
     return commandError(`deepindex usages: symbol not found: ${opts.symbol}`);

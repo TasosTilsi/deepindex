@@ -11,14 +11,15 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { hotspots, impact } from './graph/analysis.js';
+import { DEFAULT_LIMIT, MAX_LIMIT } from './graph/paging.js';
 import { resolveSymbolTarget, symbolContext } from './graph/query.js';
+import { weakestConfidence } from './graph/taxonomy.js';
 import { symbolHistory } from './git/history.js';
 import type {
   ExplainOptions,
   ExplainResult,
   ImpactReport,
   Page,
-  ResolutionConfidence,
   SymbolDef,
   UsageHit,
 } from './types.js';
@@ -27,10 +28,10 @@ export type { ExplainOptions } from './types.js';
 
 const DEFAULT_BUDGET_TOKENS = 4_000;
 const MAX_BUDGET_TOKENS = 20_000;
-const DEFAULT_PAGE_SIZE = 20;
+const DEFAULT_PAGE_SIZE = DEFAULT_LIMIT;
 const HISTORY_COMMIT_LIMIT = 10;
 const SNIPPET_LINE_LIMIT = 3;
-const HOTSPOT_PAGE_SIZE = 200;
+const HOTSPOT_PAGE_SIZE = MAX_LIMIT;
 
 /** Ambiguous targets are reported, never guessed. */
 export interface ExplainAmbiguity {
@@ -201,23 +202,6 @@ function assessRisk(
   if (medium.length > 0) return { level: 'medium', reasons: medium };
 
   return { level: 'low', reasons: [] };
-}
-
-const CONFIDENCE_RANK: Record<ResolutionConfidence, number> = {
-  exact: 3,
-  heuristic: 2,
-  unresolved: 1,
-};
-
-/** Weakest link across all retrieved evidence (exact > heuristic > unresolved). */
-function weakestConfidence(
-  confidences: readonly ResolutionConfidence[]
-): ResolutionConfidence {
-  let weakest: ResolutionConfidence = 'exact';
-  for (const confidence of confidences) {
-    if (CONFIDENCE_RANK[confidence] < CONFIDENCE_RANK[weakest]) weakest = confidence;
-  }
-  return weakest;
 }
 
 /**

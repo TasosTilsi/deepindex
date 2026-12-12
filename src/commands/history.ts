@@ -3,12 +3,14 @@
 // span history is unavailable.
 
 import type Database from 'better-sqlite3';
+import { getRepoRoot } from '../graph/db.js';
 import { fileHistory, symbolHistory } from '../git/history.js';
 import type { Page, SymbolCommit, SymbolHistory } from '../types.js';
 import {
   commandError,
   commandOk,
-  parseIntegerOption,
+  isCommandResult,
+  parseOptionOrError,
   resolveSymbolOrError,
   type CommandResult,
 } from './result.js';
@@ -52,12 +54,10 @@ export function runHistory(
   db: Database.Database,
   opts: HistoryCommandOptions
 ): CommandResult {
-  const parsedLimit = parseIntegerOption(opts.limit, 1);
-  if (parsedLimit === null) {
-    return commandError(`deepindex history: invalid --limit: ${String(opts.limit)}`);
-  }
+  const parsedLimit = parseOptionOrError('history', 'limit', opts.limit, 1);
+  if (isCommandResult(parsedLimit)) return parsedLimit;
   const limit = parsedLimit ?? DEFAULT_LIMIT;
-  const repoRoot = opts.repoPath ?? process.cwd();
+  const repoRoot = opts.repoPath ?? getRepoRoot(db) ?? process.cwd();
 
   if (opts.path) {
     const page: Page<SymbolCommit> = fileHistory(db, repoRoot, opts.target, { limit });

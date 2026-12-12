@@ -9,6 +9,15 @@ import type {
   TargetResolution,
   UsageHit,
 } from '../types.js';
+import { MAX_LIMIT, normalizeLimit, normalizeOffset } from './paging.js';
+import {
+  SYMBOL_COLUMNS,
+  callVia,
+  compareByPathAndId,
+  mapSymbol,
+  type SymbolRow,
+} from './symbol-rows.js';
+import { CALL_REFERENCE_KINDS } from './taxonomy.js';
 
 export interface FindSymbolsOptions {
   /** Maximum rows to return. Defaults to 20, clamped to 200. */
@@ -23,37 +32,9 @@ export interface FindSymbolsOptions {
   pathPrefix?: string;
 }
 
-const DEFAULT_LIMIT = 20;
-const MAX_LIMIT = 200;
-
 /** Escape LIKE metacharacters so user input matches literally under `ESCAPE '\'`. */
 function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
-}
-
-function normalizeLimit(limit: number | undefined): number {
-  if (limit === undefined || !Number.isFinite(limit) || limit < 0) {
-    return DEFAULT_LIMIT;
-  }
-  return Math.min(Math.floor(limit), MAX_LIMIT);
-}
-
-function normalizeOffset(offset: number | undefined): number {
-  if (offset === undefined || !Number.isFinite(offset) || offset < 0) {
-    return 0;
-  }
-  return Math.floor(offset);
-}
-
-interface SymbolRow {
-  id: number;
-  name: string;
-  kind: string;
-  path: string;
-  startLine: number;
-  endLine: number;
-  exported: number;
-  docstring: string;
 }
 
 /**
@@ -100,9 +81,7 @@ export function findSymbols(
 
   const rows = db
     .prepare(
-      `SELECT s.id AS id, s.name AS name, s.kind AS kind, f.path AS path,
-              s.start_line AS startLine, s.end_line AS endLine,
-              s.exported AS exported, s.docstring AS docstring
+      `SELECT ${SYMBOL_COLUMNS}
          FROM symbols s
          JOIN files f ON f.id = s.file_id
         WHERE (${conditions.join(' AND ')})
@@ -115,35 +94,13 @@ export function findSymbols(
     )
     .all(...params) as SymbolRow[];
 
-  return rows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    kind: row.kind,
-    path: row.path,
-    startLine: row.startLine,
-    endLine: row.endLine,
-    exported: row.exported === 1,
-    docstring: row.docstring,
-  }));
+  return rows.map(mapSymbol);
 }
 
 // ---------------------------------------------------------------------------
 // v0.4.0 code-intelligence read API: target resolution, symbol context,
 // callers and callees. Every function here is read-only and deterministic.
 // ---------------------------------------------------------------------------
-
-const SYMBOL_COLUMNS = `s.id AS id, s.name AS name, s.kind AS kind, f.path AS path,
-       s.start_line AS startLine, s.end_line AS endLine, s.exported AS exported,
-       s.docstring AS docstring`;
-
-/** Reference kinds that form call-graph edges (and therefore callers/callees). */
-const CALL_REFERENCE_KINDS: readonly ReferenceKind[] = [
-  'call',
-  'new',
-  'jsx',
-  'extends',
-  'implements',
-];
 
 /** Kinds that can enclose a `Class.method` target. */
 const NESTED_TYPE_KINDS: readonly string[] = [
@@ -176,25 +133,6 @@ export interface CallPageOptions {
   limit?: number;
   /** Rows skipped. Defaults to 0. */
   offset?: number;
-}
-
-function mapSymbol(row: SymbolRow): SymbolDef {
-  return {
-    id: row.id,
-    name: row.name,
-    kind: row.kind,
-    path: row.path,
-    startLine: row.startLine,
-    endLine: row.endLine,
-    exported: row.exported === 1,
-    docstring: row.docstring ?? '',
-  };
-}
-
-/** Deterministic candidate order shared by every resolution branch. */
-function compareByPathAndId(a: SymbolDef, b: SymbolDef): number {
-  if (a.path !== b.path) return a.path < b.path ? -1 : 1;
-  return a.id - b.id;
 }
 
 function selectSymbols(
@@ -414,12 +352,6 @@ interface CallSqlRow extends SymbolRow {
   col: number;
   refKind: string;
   confidence: string;
-}
-
-function callVia(kind: string): 'call' | 'extends' | 'implements' {
-  if (kind === 'extends') return 'extends';
-  if (kind === 'implements') return 'implements';
-  return 'call';
 }
 
 function mapCall(row: CallSqlRow): CallHit {

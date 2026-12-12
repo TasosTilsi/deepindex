@@ -14,7 +14,7 @@ import { runRetrieve } from './commands/retrieve.js';
 import { runSearch } from './commands/search.js';
 import { runFind } from './commands/find.js';
 import { runUsages } from './commands/usages.js';
-import { runCallers, runCallees } from './commands/callgraph.js';
+import { runCall } from './commands/callgraph.js';
 import { runImpact } from './commands/impact.js';
 import { runExplain } from './commands/explain.js';
 import { runHistory } from './commands/history.js';
@@ -83,7 +83,8 @@ const program = new Command();
 /** Shared preamble for read-only DB verbs: resolve --db, require an existing
  *  index, open the DB, run the action, format+exit on error. Centralizes the
  *  resolve/existsSync/initDb/try-catch boilerplate so each verb is its logic. */
-function withDb<T>(  verb: string,
+function withDb<T>(
+  verb: string,
   opts: { db: string },
   fn: (db: Database.Database) => T
 ): void {
@@ -326,7 +327,6 @@ program
         query,
         topK: opts.topK,
         json: opts.json,
-        repoPath: process.cwd(),
       });
       if (result.output !== '') console.log(result.output);
       if (result.error !== undefined) console.error(result.error);
@@ -848,7 +848,6 @@ program
           mode: opts.mode,
           semantic: opts.semantic,
           json: opts.json,
-          repoPath: process.cwd(),
         });
         if (result.output !== '') console.log(result.output);
         if (result.error !== undefined) console.error(result.error);
@@ -865,19 +864,11 @@ program
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
     .option('--limit <n>', 'number of results', '20')
     .option('--json', 'emit JSON to stdout', false)
-    .action((query: string, opts: { db: string; limit: string; json: boolean }) => {
-      const dbPath = resolve(opts.db);
-      if (!existsSync(dbPath)) {
-        console.error(`deepindex find: no index — run \`deepindex index <repo>\` first`);
-        process.exit(2);
-      }
-      const db = initDb(dbPath);
-      try {
-        emitCommandResult(runFind(db, { query, limit: opts.limit, json: opts.json }));
-      } finally {
-        db.close();
-      }
-    });
+    .action((query: string, opts: { db: string; limit: string; json: boolean }) =>
+      withDb('find', opts, (db) =>
+        emitCommandResult(runFind(db, { query, limit: opts.limit, json: opts.json }))
+      )
+    );
 
   program
     .command('usages')
@@ -892,14 +883,8 @@ program
       (
         symbol: string,
         opts: { db: string; limit: string; offset: string; callsOnly: boolean; json: boolean }
-      ) => {
-        const dbPath = resolve(opts.db);
-        if (!existsSync(dbPath)) {
-          console.error(`deepindex usages: no index — run \`deepindex index <repo>\` first`);
-          process.exit(2);
-        }
-        const db = initDb(dbPath);
-        try {
+      ) =>
+        withDb('usages', opts, (db) =>
           emitCommandResult(
             runUsages(db, {
               symbol,
@@ -908,11 +893,8 @@ program
               callsOnly: opts.callsOnly,
               json: opts.json,
             })
-          );
-        } finally {
-          db.close();
-        }
-      }
+          )
+        )
     );
 
   for (const direction of ['callers', 'callees'] as const) {
@@ -930,27 +912,17 @@ program
         (
           symbol: string,
           opts: { db: string; limit: string; offset: string; json: boolean }
-        ) => {
-          const dbPath = resolve(opts.db);
-          if (!existsSync(dbPath)) {
-            console.error(`deepindex ${direction}: no index — run \`deepindex index <repo>\` first`);
-            process.exit(2);
-          }
-          const db = initDb(dbPath);
-          try {
-            const run = direction === 'callers' ? runCallers : runCallees;
+        ) =>
+          withDb(direction, opts, (db) =>
             emitCommandResult(
-              run(db, {
+              runCall(db, direction, {
                 symbol,
                 limit: opts.limit,
                 offset: opts.offset,
                 json: opts.json,
               })
-            );
-          } finally {
-            db.close();
-          }
-        }
+            )
+          )
       );
   }
 
@@ -961,19 +933,11 @@ program
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
     .option('--depth <n>', 'transitive caller depth', '3')
     .option('--json', 'emit JSON to stdout', false)
-    .action((symbol: string, opts: { db: string; depth: string; json: boolean }) => {
-      const dbPath = resolve(opts.db);
-      if (!existsSync(dbPath)) {
-        console.error(`deepindex impact: no index — run \`deepindex index <repo>\` first`);
-        process.exit(2);
-      }
-      const db = initDb(dbPath);
-      try {
-        emitCommandResult(runImpact(db, { symbol, depth: opts.depth, json: opts.json }));
-      } finally {
-        db.close();
-      }
-    });
+    .action((symbol: string, opts: { db: string; depth: string; json: boolean }) =>
+      withDb('impact', opts, (db) =>
+        emitCommandResult(runImpact(db, { symbol, depth: opts.depth, json: opts.json }))
+      )
+    );
 
   program
     .command('explain')
@@ -987,27 +951,17 @@ program
       (
         symbol: string,
         opts: { db: string; budget: string; history?: boolean; json: boolean }
-      ) => {
-        const dbPath = resolve(opts.db);
-        if (!existsSync(dbPath)) {
-          console.error(`deepindex explain: no index — run \`deepindex index <repo>\` first`);
-          process.exit(2);
-        }
-        const db = initDb(dbPath);
-        try {
+      ) =>
+        withDb('explain', opts, (db) =>
           emitCommandResult(
             runExplain(db, {
               symbol,
-              repoPath: process.cwd(),
               budget: opts.budget,
               history: opts.history,
               json: opts.json,
             })
-          );
-        } finally {
-          db.close();
-        }
-      }
+          )
+        )
     );
 
   program
@@ -1022,27 +976,17 @@ program
       (
         target: string,
         opts: { db: string; path: boolean; limit: string; json: boolean }
-      ) => {
-        const dbPath = resolve(opts.db);
-        if (!existsSync(dbPath)) {
-          console.error(`deepindex history: no index — run \`deepindex index <repo>\` first`);
-          process.exit(2);
-        }
-        const db = initDb(dbPath);
-        try {
+      ) =>
+        withDb('history', opts, (db) =>
           emitCommandResult(
             runHistory(db, {
               target,
               path: opts.path,
-              repoPath: process.cwd(),
               limit: opts.limit,
               json: opts.json,
             })
-          );
-        } finally {
-          db.close();
-        }
-      }
+          )
+        )
     );
 
   program
@@ -1059,14 +1003,8 @@ program
         kind: string,
         target: string | undefined,
         opts: { db: string; limit: string; offset: string; json: boolean }
-      ) => {
-        const dbPath = resolve(opts.db);
-        if (!existsSync(dbPath)) {
-          console.error(`deepindex analyze: no index — run \`deepindex index <repo>\` first`);
-          process.exit(2);
-        }
-        const db = initDb(dbPath);
-        try {
+      ) =>
+        withDb('analyze', opts, (db) =>
           emitCommandResult(
             runAnalyze(db, {
               kind,
@@ -1075,11 +1013,8 @@ program
               offset: opts.offset,
               json: opts.json,
             })
-          );
-        } finally {
-          db.close();
-        }
-      }
+          )
+        )
     );
 
   program

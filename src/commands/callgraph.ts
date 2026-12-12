@@ -3,17 +3,15 @@
 // reported instead of silently returning an empty page.
 
 import type Database from 'better-sqlite3';
-import { callees, callers, type CallPageOptions } from '../graph/query.js';
+import { callees, callers } from '../graph/query.js';
 import type { CallHit, Page } from '../types.js';
 import {
-  commandError,
   commandOk,
-  parseIntegerOption,
+  isCommandResult,
+  parsePageOptions,
   resolveSymbolOrError,
   type CommandResult,
 } from './result.js';
-
-const DEFAULT_LIMIT = 20;
 
 export interface CallCommandOptions {
   symbol: string | number;
@@ -24,24 +22,7 @@ export interface CallCommandOptions {
   json?: boolean;
 }
 
-function parsePageOptions(
-  verb: string,
-  opts: CallCommandOptions
-): CallPageOptions | CommandResult {
-  const parsedLimit = parseIntegerOption(opts.limit, 1);
-  if (parsedLimit === null) {
-    return commandError(`deepindex ${verb}: invalid --limit: ${String(opts.limit)}`);
-  }
-  const parsedOffset = parseIntegerOption(opts.offset, 0);
-  if (parsedOffset === null) {
-    return commandError(`deepindex ${verb}: invalid --offset: ${String(opts.offset)}`);
-  }
-  return { limit: parsedLimit ?? DEFAULT_LIMIT, offset: parsedOffset ?? 0 };
-}
-
-function isCommandResult(value: CallPageOptions | CommandResult): value is CommandResult {
-  return 'exitCode' in value;
-}
+export type CallDirection = 'callers' | 'callees';
 
 /** One line per call edge: call-site path:line, then name, kind and confidence. */
 function renderPage(page: Page<CallHit>): string {
@@ -53,37 +34,36 @@ function renderPage(page: Page<CallHit>): string {
     .join('\n');
 }
 
-function runCallVerb(
+export function runCall(
   db: Database.Database,
-  verb: string,
-  opts: CallCommandOptions,
-  query: (db: Database.Database, target: number, page: CallPageOptions) => Page<CallHit>
+  direction: CallDirection,
+  opts: CallCommandOptions
 ): CommandResult {
-  const pageOptions = parsePageOptions(verb, opts);
+  const pageOptions = parsePageOptions(direction, opts);
   if (isCommandResult(pageOptions)) return pageOptions;
 
-  const target = resolveSymbolOrError(db, verb, opts.symbol);
+  const target = resolveSymbolOrError(db, direction, opts.symbol);
   if (!target.ok) return target.result;
 
-  const page = query(db, target.symbol.id, pageOptions);
+  const page =
+    direction === 'callers'
+      ? callers(db, target.symbol.id, pageOptions)
+      : callees(db, target.symbol.id, pageOptions);
   if (opts.json) return commandOk(JSON.stringify(page, null, 2));
   return commandOk(renderPage(page));
 }
 
+/** Back-compat aliases for callers that used the per-direction helpers. */
 export function runCallers(
   db: Database.Database,
   opts: CallCommandOptions
 ): CommandResult {
-  return runCallVerb(db, 'callers', opts, (database, target, page) =>
-    callers(database, target, page)
-  );
+  return runCall(db, 'callers', opts);
 }
 
 export function runCallees(
   db: Database.Database,
   opts: CallCommandOptions
 ): CommandResult {
-  return runCallVerb(db, 'callees', opts, (database, target, page) =>
-    callees(database, target, page)
-  );
+  return runCall(db, 'callees', opts);
 }

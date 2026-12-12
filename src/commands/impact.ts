@@ -5,7 +5,8 @@ import { impact } from '../graph/analysis.js';
 import {
   commandError,
   commandOk,
-  parseIntegerOption,
+  isCommandResult,
+  parseOptionOrError,
   resolveSymbolOrError,
   type CommandResult,
 } from './result.js';
@@ -46,10 +47,8 @@ export function runImpact(
   db: Database.Database,
   opts: ImpactCommandOptions
 ): CommandResult {
-  const parsedDepth = parseIntegerOption(opts.depth, 0);
-  if (parsedDepth === null) {
-    return commandError(`deepindex impact: invalid --depth: ${String(opts.depth)}`);
-  }
+  const parsedDepth = parseOptionOrError('impact', 'depth', opts.depth, 0);
+  if (isCommandResult(parsedDepth)) return parsedDepth;
 
   const target = resolveSymbolOrError(db, 'impact', opts.symbol);
   if (!target.ok) return target.result;

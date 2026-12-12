@@ -451,6 +451,8 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
   }>;
 
   const byName = new Map<string, ResolvedSymbolRow[]>();
+  const byNameAndFile = new Map<string, Map<number, ResolvedSymbolRow[]>>();
+  const exportedByName = new Map<string, ResolvedSymbolRow[]>();
   const byFile = new Map<number, ResolvedSymbolRow[]>();
   const languageByFile = new Map<number, string | null>();
   for (const file of fileRows) languageByFile.set(file.id, file.language);
@@ -458,6 +460,21 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     const named = byName.get(symbol.name);
     if (named) named.push(symbol);
     else byName.set(symbol.name, [symbol]);
+
+    if (symbol.exported === 1) {
+      const exported = exportedByName.get(symbol.name);
+      if (exported) exported.push(symbol);
+      else exportedByName.set(symbol.name, [symbol]);
+    }
+
+    let namedFiles = byNameAndFile.get(symbol.name);
+    if (namedFiles === undefined) {
+      namedFiles = new Map();
+      byNameAndFile.set(symbol.name, namedFiles);
+    }
+    const inNamedFile = namedFiles.get(symbol.file_id);
+    if (inNamedFile) inNamedFile.push(symbol);
+    else namedFiles.set(symbol.file_id, [symbol]);
 
     const inFile = byFile.get(symbol.file_id);
     if (inFile) inFile.push(symbol);
@@ -478,6 +495,8 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     'UPDATE symbol_refs SET target_symbol_id = ?, confidence = ? WHERE id = ?'
   );
   const counts: ResolutionCounts = { exact: 0, heuristic: 0, unresolved: 0 };
+  // Receiver lookups repeat for every call to the same method name on the same type.
+  const receiverMethodCache = new Map<string, ResolvedSymbolRow | null>();
 
   const resolve = (
     refId: number,
@@ -505,7 +524,12 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
               : imported?.has(symbol.file_id) === true && symbol.exported === 1)
         );
         if (types.length === 1) {
-          const method = findReceiverMethod(ref, types[0]!, byFile, languageByFile);
+          const cacheKey = `${types[0]!.id}:${ref.name}`;
+          let method = receiverMethodCache.get(cacheKey);
+          if (method === undefined) {
+            method = findReceiverMethod(ref, types[0]!, byFile, languageByFile);
+            receiverMethodCache.set(cacheKey, method);
+          }
           if (method) {
             resolve(ref.id, method.id, 'heuristic');
             continue;
@@ -515,9 +539,7 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
         continue;
       } else {
         // 2. Same-file definition.
-        const sameFile = (byName.get(ref.name) ?? []).filter(
-          (symbol) => symbol.file_id === ref.file_id
-        );
+        const sameFile = byNameAndFile.get(ref.name)?.get(ref.file_id) ?? [];
         if (sameFile.length === 1) {
           if (kindCompatibleForExact(ref.kind, sameFile[0]!.kind)) {
             resolve(ref.id, sameFile[0]!.id, 'exact');
@@ -532,8 +554,8 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
 
       // 3. Definition in a file this one imports. Cross-file use requires an export.
       if (imported) {
-        const exported = (byName.get(ref.name) ?? []).filter(
-          (symbol) => symbol.exported === 1 && imported.has(symbol.file_id)
+        const exported = (exportedByName.get(ref.name) ?? []).filter((symbol) =>
+          imported.has(symbol.file_id)
         );
         const compatible = exported.filter((symbol) =>
           kindCompatibleForExact(ref.kind, symbol.kind)

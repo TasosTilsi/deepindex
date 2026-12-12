@@ -143,6 +143,11 @@ It never throws and never claims `exact` for a span that no longer matches. `aut
 `firstSeen`, and `lastChanged` describe the full known history, not just the returned page.
 `explain` asks for 10 commits; the standalone `history` verb defaults to 50 (`--limit`, max 200).
 
+The index records the repository root it was built from (`metadata.repo_root`). `history`,
+`explain`, `retrieve`, `search`, the MCP symbol tools, and the dashboard `/api/history`
+endpoint resolve project context from the store, so `--db` alone is enough from any working
+directory. Stores built before this key fall back to the process cwd.
+
 ### Analysis semantics
 
 - **Module key** — `crossModule` and `architecture.modules` group by the first **two** path

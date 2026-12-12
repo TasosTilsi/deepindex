@@ -20,7 +20,7 @@ export interface CommitRecord {
 }
 
 /** Run a git command against repoRoot, returning trimmed stdout or '' on error. */
-function git(repoRoot: string, args: string[]): string {
+export function git(repoRoot: string, args: string[]): string {
   try {
     // `-c core.quotePath=false`: without it git returns non-ASCII paths C-quoted
     // ("caf\303\251.ts"), which match no row in `files`, so those commits lost their file links.

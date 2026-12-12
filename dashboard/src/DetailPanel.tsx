@@ -160,6 +160,49 @@ function EntityPanel({ id, qs, onClose, onSelectEntity, onOpenInGraph }: Props &
   );
 }
 
+interface RelatedRowData {
+  key: string;
+  icon: string;
+  label: string;
+  meta: string;
+  onClick?: () => void;
+}
+
+/** One symbol-detail list section (definitions/usages/callers/callees). */
+function RelatedSection({
+  title,
+  emptyText,
+  rows,
+  omitted,
+}: {
+  title: string;
+  emptyText: string;
+  rows: RelatedRowData[];
+  omitted?: number;
+}) {
+  return (
+    <section>
+      <h3 className="detail-section-title">{title}</h3>
+      {rows.length === 0 ? (
+        <p className="detail-meta">{emptyText}</p>
+      ) : (
+        rows.map((row) => (
+          <div key={row.key} className="related-row" onClick={row.onClick}>
+            <span className="related-name">
+              <span className="material-symbols-outlined" style={{ fontSize: 14 }}>{row.icon}</span>
+              <span className="name-text">{row.label}</span>
+            </span>
+            <span className="related-rel">{row.meta}</span>
+          </div>
+        ))
+      )}
+      {omitted !== undefined && omitted > 0 && (
+        <p className="detail-meta">+{omitted} more</p>
+      )}
+    </section>
+  );
+}
+
 function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }) {
   const [context, setContext] = useState<SymbolContextResponse | null>(null);
   const [impactReport, setImpactReport] = useState<ImpactReport | null>(null);
@@ -318,72 +361,55 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
         )}
       </section>
 
-      <section>
-        <h3 className="detail-section-title">Definitions</h3>
-        {context.definitions.map((d) => (
-          <div key={d.id} className="related-row" onClick={() => onSelectSymbol(d.id)}>
-            <span className="related-name">
-              <span className="material-symbols-outlined" style={{ fontSize: 14 }}>data_object</span>
-              <span className="name-text">{d.name}</span>
-            </span>
-            <span className="related-rel">{d.path}:{d.startLine + 1}</span>
-          </div>
-        ))}
-      </section>
+      <RelatedSection
+        title="Definitions"
+        emptyText="No definitions found."
+        rows={context.definitions.map((d) => ({
+          key: String(d.id),
+          icon: 'data_object',
+          label: d.name,
+          meta: `${d.path}:${d.startLine + 1}`,
+          onClick: () => onSelectSymbol(d.id),
+        }))}
+      />
 
-      <section>
-        <h3 className="detail-section-title">Usages</h3>
-        {usage.items.length === 0 ? (
-          <p className="detail-meta">No usages found.</p>
-        ) : (
-          usage.items.map((u, i) => (
-            <div key={`${u.path}:${u.line}:${u.col}:${i}`} className="related-row">
-              <span className="related-name">
-                <span className="material-symbols-outlined" style={{ fontSize: 14 }}>link</span>
-                <span className="name-text">{u.path}:{u.line}</span>
-              </span>
-              <span className="related-rel">{u.kind} · {u.confidence}</span>
-            </div>
-          ))
-        )}
-        {usage.omitted > 0 && <p className="detail-meta">+{usage.omitted} more</p>}
-      </section>
+      <RelatedSection
+        title="Usages"
+        emptyText="No usages found."
+        omitted={usage.omitted}
+        rows={usage.items.map((u, i) => ({
+          key: `${u.path}:${u.line}:${u.col}:${i}`,
+          icon: 'link',
+          label: `${u.path}:${u.line}`,
+          meta: `${u.kind} · ${u.confidence}`,
+        }))}
+      />
 
-      <section>
-        <h3 className="detail-section-title">Callers</h3>
-        {callers.items.length === 0 ? (
-          <p className="detail-meta">No callers found.</p>
-        ) : (
-          callers.items.map((c) => (
-            <div key={`${c.symbol.id}-${c.line}`} className="related-row" onClick={() => onSelectSymbol(c.symbol.id)}>
-              <span className="related-name">
-                <span className="material-symbols-outlined" style={{ fontSize: 14 }}>call_made</span>
-                <span className="name-text">{c.symbol.name}</span>
-              </span>
-              <span className="related-rel">{c.symbol.path}:{c.line}</span>
-            </div>
-          ))
-        )}
-        {callers.omitted > 0 && <p className="detail-meta">+{callers.omitted} more</p>}
-      </section>
+      <RelatedSection
+        title="Callers"
+        emptyText="No callers found."
+        omitted={callers.omitted}
+        rows={callers.items.map((c) => ({
+          key: `${c.symbol.id}-${c.line}`,
+          icon: 'call_made',
+          label: c.symbol.name,
+          meta: `${c.symbol.path}:${c.line}`,
+          onClick: () => onSelectSymbol(c.symbol.id),
+        }))}
+      />
 
-      <section>
-        <h3 className="detail-section-title">Callees</h3>
-        {callees.items.length === 0 ? (
-          <p className="detail-meta">No callees found.</p>
-        ) : (
-          callees.items.map((c) => (
-            <div key={`${c.symbol.id}-${c.line}`} className="related-row" onClick={() => onSelectSymbol(c.symbol.id)}>
-              <span className="related-name">
-                <span className="material-symbols-outlined" style={{ fontSize: 14 }}>call_received</span>
-                <span className="name-text">{c.symbol.name}</span>
-              </span>
-              <span className="related-rel">{c.symbol.path}:{c.line}</span>
-            </div>
-          ))
-        )}
-        {callees.omitted > 0 && <p className="detail-meta">+{callees.omitted} more</p>}
-      </section>
+      <RelatedSection
+        title="Callees"
+        emptyText="No callees found."
+        omitted={callees.omitted}
+        rows={callees.items.map((c) => ({
+          key: `${c.symbol.id}-${c.line}`,
+          icon: 'call_received',
+          label: c.symbol.name,
+          meta: `${c.symbol.path}:${c.line}`,
+          onClick: () => onSelectSymbol(c.symbol.id),
+        }))}
+      />
     </PanelFrame>
   );
 }

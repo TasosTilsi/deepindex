@@ -2,6 +2,7 @@
 // formatting and argument validation are testable in-process. Read-only.
 
 import type Database from 'better-sqlite3';
+import { getRepoRoot } from '../graph/db.js';
 import { syncSafe } from '../git/indexer.js';
 import { DEFAULT_TOP_K, retrieve } from '../retrieve.js';
 import { commandError, commandOk, parseIntegerOption, type CommandResult } from './result.js';
@@ -24,7 +25,7 @@ export function runRetrieve(
     return commandError(`deepindex retrieve: invalid --top-k: ${String(opts.topK)}`);
   }
   const topK = parsedTopK ?? DEFAULT_TOP_K;
-  const repoPath = opts.repoPath ?? process.cwd();
+  const repoPath = opts.repoPath ?? getRepoRoot(db) ?? process.cwd();
 
   try {
     // Incremental git-sync before querying so entities are current.
