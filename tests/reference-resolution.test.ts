@@ -1043,8 +1043,8 @@ describe('deterministic reference resolution', () => {
   });
 
   // Rust declares methods outside the struct's span, inside `impl` blocks. A
-  // receiverless free call must not bind to an impl method, and a `self` call
-  // through a separate impl block is not resolved in this wave (documented).
+  // receiverless free call must not bind to an impl method, but a `self` call
+  // reaches a method declared in any impl block for the same type.
   it('does not bind a Rust free call to an impl method', async () => {
     const repo = await makeRepo({
       'a.rs': [
@@ -1061,7 +1061,22 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('a.rs', 'render')).toMatchObject({ target: null, confidence: 'unresolved' });
   });
 
-  it('leaves a Rust self call through a separate impl block unresolved', async () => {
+  it('resolves a Rust self call to a method in its own impl block', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'struct Service;',
+        'impl Service {',
+        '  fn render(&self) {}',
+        '  fn caller(&self) { self.render(); }',
+        '}',
+      ].join('\n'),
+    });
+
+    const render = repo.symbolId('a.rs', 'render');
+    expect(repo.ref('a.rs', 'render')).toMatchObject({ target: render, confidence: 'heuristic' });
+  });
+
+  it('resolves a Rust self call through a separate impl block', async () => {
     const repo = await makeRepo({
       'a.rs': [
         'struct Renderer;',
@@ -1070,8 +1085,8 @@ describe('deterministic reference resolution', () => {
       ].join('\n'),
     });
 
-    expect(repo.symbolId('a.rs', 'render')).toBeGreaterThan(0);
-    expect(repo.ref('a.rs', 'render')).toMatchObject({ target: null, confidence: 'unresolved' });
+    const render = repo.symbolId('a.rs', 'render');
+    expect(repo.ref('a.rs', 'render')).toMatchObject({ target: render, confidence: 'heuristic' });
   });
 
   // Construction/JSX final members now record their qualifier as `receiver`; the import

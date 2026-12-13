@@ -553,7 +553,11 @@ function pickCandidate(
  * Nested-method grammars require the member to be a DIRECT member of the type — a
  * local declared inside another method's body shares the type's span but is not a
  * member, so it must never satisfy `s.method()`. Go declares methods outside the
- * struct, so the type's file is the narrowest stored scope there.
+ * struct, so the type's file is the narrowest stored scope there. Rust declares them
+ * in `impl` containers outside the struct's span, so the type's own span and every
+ * same-named `impl` container in the file form one member scope (`self.render()` in
+ * one `impl Service` reaches a method declared in another). A free call still cannot
+ * bind: `impl` containers are not type-like, so name matching never enters them.
  */
 function findReceiverMethod(
   ref: RefRow,
@@ -570,13 +574,24 @@ function findReceiverMethod(
   );
   if (candidates.length === 0) return null;
 
-  if (languageByFile.get(type.file_id) === 'go') {
+  const language = languageByFile.get(type.file_id);
+  if (language === 'go') {
     const methods = candidates.filter((symbol) => symbol.kind === 'method');
     const pool = methods.length > 0 ? methods : candidates;
     return pool.length === 1 ? pool[0]! : null;
   }
 
-  const nested = candidates.filter((symbol) => isDirectMember(symbol, type, list));
+  // Rust's `impl` container is keyed by the implemented type's base name, so it shares
+  // the struct's name. Only Rust emits `impl` rows; the language guard keeps the rule
+  // honest if another grammar ever adopts the kind.
+  const implContainers =
+    language === 'rust'
+      ? list.filter((c) => c.kind === 'impl' && c.name === type.name)
+      : [];
+  const containers = [type, ...implContainers];
+  const nested = candidates.filter((symbol) =>
+    containers.some((container) => isDirectMember(symbol, container, list))
+  );
   return nested.length === 1 ? nested[0]! : null;
 }
 
