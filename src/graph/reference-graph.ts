@@ -9,7 +9,7 @@ const BIT_MASKS: readonly bigint[] = Array.from(
 );
 
 /**
- * Persistence for the reference graph (schema v9).
+ * Persistence for the reference graph (schema v9 tables; v10 adds symbol span columns).
  *
  * Task 1.3 stores occurrences unresolved: call targets and plain usages are written
  * with `target_symbol_id = NULL` and `confidence = 'unresolved'`. A later task resolves

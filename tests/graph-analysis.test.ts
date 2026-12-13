@@ -612,14 +612,13 @@ describe('findCycles (task 3.2)', () => {
 
     const page = findCycles(db, { limit: 20, offset: 190 });
 
-    // c190..c199 are the final 10 cycles; assert the contiguous window and
-    // that the last element is c199, not a truncated or duplicated one.
+    // c190..c199 are the final 10 cycles: the full-window equality also pins that
+    // the last element is c199, so no separate last-element assertion is needed.
     const expected = Array.from({ length: 10 }, (_, i) => {
       const dir = `src/c${String(190 + i).padStart(3, '0')}`;
       return [`${dir}/a.ts`, `${dir}/b.ts`];
     });
     expect(page.map((cycle) => cycle.files)).toEqual(expected);
-    expect(page[page.length - 1]!.files[0]).toBe('src/c199/a.ts');
   });
 });
 

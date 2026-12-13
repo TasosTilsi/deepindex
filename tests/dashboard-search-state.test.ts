@@ -142,4 +142,16 @@ describe('dashboard search request state', () => {
     // The switch re-runs the pending query, not the last success.
     expect(queryToRerun(switched)).toBe('login');
   });
+
+  it('invalidates an in-flight request across a project switch without a re-run', () => {
+    const done = succeed(createSearchRequestState(), 'auth', 'lexical');
+    const pending = beginRequest(done, 'login');
+    const switched = switchProject(pending.state);
+
+    // The switch itself supersedes the old request, so it cannot land as current
+    // even if the caller never re-runs `login`.
+    expect(isCurrent(switched, pending.requestId)).toBe(false);
+    expect(acceptResponse(switched, pending.requestId, 'login', 'hybrid')).toBeNull();
+    expect(rejectRequest(switched, pending.requestId)).toBeNull();
+  });
 });

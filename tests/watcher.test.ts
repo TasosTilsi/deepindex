@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { createWatcher } from '../src/watcher.js';
-import { initDb } from '../src/graph/db.js';
+import { closeDb, initDb } from '../src/graph/db.js';
 import { sha256 } from '../src/fingerprint.js';
 
 describe('watcher', () => {
@@ -52,7 +52,9 @@ describe('watcher', () => {
     writeFileSync(target, 'export const x = 1;\n');
 
     // Build the store with the real schema via initDb (no duplicate DDL) and
-    // seed the summary row the watcher should invalidate.
+    // seed the summary row the watcher should invalidate. `closeDb` (not a raw
+    // handle close) clears the module singleton, so no closed handle is left
+    // reachable through the shared `_db`.
     const dbPath = join(dir, 'test.db');
     const seed = initDb(dbPath);
     const key = 'summary:' + sha256(target);
@@ -62,7 +64,7 @@ describe('watcher', () => {
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(key, '{}', 'hash', 1, 1, 2, Date.now(), Date.now());
-    seed.close();
+    closeDb();
 
     const errors: string[] = [];
     const errSpy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {

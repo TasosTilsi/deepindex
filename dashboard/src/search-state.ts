@@ -69,8 +69,10 @@ export function acceptResponse(
 }
 
 /**
- * Accept a failure only when it is still the newest request. A failed query
- * has no rows to show, so the previous query's rows/mode are dropped too.
+ * Accept a failure only when it is still the newest request. The helper drops
+ * only the result mode; the view is what clears the rows (and additive symbol
+ * matches), so an errored query cannot leave another query's rows visible
+ * under the error.
  */
 export function rejectRequest(
   state: SearchRequestState,
@@ -95,10 +97,11 @@ export function queryToRerun(state: SearchRequestState): string {
 
 /**
  * Project switch: the rows on screen belong to the old project, so the result
- * mode is dropped. No explicit request-id bump is needed — a non-empty re-run
- * starts (and supersedes any in-flight request) synchronously, and an empty
- * latest query means no request was ever made for this view.
+ * mode is dropped and `requestId` is bumped. The bump is defensive: it makes
+ * an in-flight request from the old project stale on its own, so the switch
+ * stays correct even if the caller does not re-run. The view still re-runs
+ * `queryToRerun` synchronously when it is non-empty.
  */
 export function switchProject(state: SearchRequestState): SearchRequestState {
-  return { ...state, resultMode: null };
+  return { ...state, requestId: state.requestId + 1, resultMode: null };
 }

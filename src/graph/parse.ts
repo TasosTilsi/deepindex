@@ -1178,10 +1178,10 @@ function normalizeTypeName(text: string): string | undefined {
   let trimmed = text.trim();
   if (/[|<>[\]{},()]/.test(trimmed)) return undefined;
   trimmed = trimmed
-    // A TypeScript/Swift annotation node carries its leading colon (`: Service`).
+    // A TypeScript/Swift annotation node carries its leading colon (`: Service`); the
+    // `:\s*` alternative also consumes a Rust leading `::` through its `+` repeat.
     .replace(/^(?::\s*|const\s+|mut\s+|ref\s+|&mut\s+|&\s*|\*\s*)+/, '')
     .replace(/(?:\s*[&*?!])+$/, '')
-    .replace(/^::/, '')
     .trim();
   if (!/^[A-Za-z_$][\w$]*((?:\.|::)[A-Za-z_$][\w$]*)*$/.test(trimmed)) return undefined;
   return trimmed.split(/\.|::/).pop();

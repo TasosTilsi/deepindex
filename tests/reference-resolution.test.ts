@@ -792,6 +792,39 @@ describe('deterministic reference resolution', () => {
     expect(receiverRef.confidence).toBe('unresolved');
   });
 
+  it('documents one-line local bare calls: out-of-scope calls bind the local by module-level name', async () => {
+    const repo = await makeRepo({
+      'a.ts':
+        'export class A { m() { const localRun = () => 1; return localRun(); } other() { return localRun(); } test(a: A) { return a.localRun(); } }\n',
+    });
+
+    const local = repo.symbolId('a.ts', 'localRun');
+    const bareCalls = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'localRun' AND receiver IS NULL ORDER BY id`
+      )
+      .all(repo.fileId('a.ts')) as Array<{ target: number | null; confidence: string }>;
+    // Both bare calls name the local const: the in-scope one by its own span and
+    // the out-of-scope one through module-level name matching (locals nested in a
+    // method are not direct members, so they stay in the name index). This is the
+    // known module-level-local limitation documented in the release notes.
+    expect(bareCalls).toHaveLength(2);
+    for (const row of bareCalls) {
+      expect(row).toMatchObject({ target: local, confidence: 'exact' });
+    }
+
+    // A receiver access is not a bare call: `localRun` is not a member of `A`.
+    const receiverRef = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence
+           FROM symbol_refs
+          WHERE file_id = ? AND name = 'localRun' AND receiver IS NOT NULL`
+      )
+      .get(repo.fileId('a.ts')) as { target: number | null; confidence: string };
+    expect(receiverRef).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
   it('keeps same-line sibling classes each owning their own direct method', async () => {
     const repo = await makeRepo({
       'a.ts':
@@ -1397,6 +1430,29 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
   });
 
+  it('leaves a call in a Rust match-arm body shadowed by the arm binding unresolved', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'pub fn item() {}',
+        'pub fn caller(opt: Option<i32>) {',
+        '    match opt {',
+        '        Some(item) => { item(); }',
+        '        None => {}',
+        '    }',
+        '}',
+      ].join('\n'),
+    });
+
+    const rows = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE name = 'item' AND kind = 'call'`
+      )
+      .all() as Array<{ target: number | null; confidence: string }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
   it('leaves calls shadowed by nested Rust fn/closure and shorthand pattern bindings unresolved', async () => {
     const repo = await makeRepo({
       'a.rs': [
@@ -1540,7 +1596,7 @@ describe('deterministic reference resolution', () => {
   });
 });
 
-describe('Go and Elixir declaration symbols', () => {
+describe('Go, Elixir, and Rust declaration symbols', () => {
   it('indexes a Go type and resolves a receiver call through it', async () => {
     const repo = await makeRepo({
       'main.go': [

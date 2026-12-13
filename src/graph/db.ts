@@ -101,9 +101,9 @@ END;
 // Phase 8: Semantic Retrieval & Embeddings (schema v6). PLAIN SQL ONLY — the
 // vec0 virtual tables (entity_vecs/symbol_vecs/doc_vecs) are created lazily by
 // src/semantic/vec.ts#ensureVecTables, which loads the sqlite-vec extension per
-// connection. initDb must NEVER require the extension: readonly watcher handles
-// (src/watcher.ts) and serve db copies (src/serve.ts) open connections that
-// must keep working without it. embeddings_meta maps each embedded doc to its
+// connection. initDb must NEVER require the extension: readonly cache readers
+// (src/cache.ts#cacheStats) and serve db copies (src/serve.ts) open connections
+// that must keep working without it. embeddings_meta maps each embedded doc to its
 // vec0 rowid (auto-rowid inserts only — declared-PK inserts are broken in
 // sqlite-vec 0.1.9) and records the model/dim per row.
 /**

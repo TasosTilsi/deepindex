@@ -56,6 +56,21 @@ function canonical(path: string): string {
 }
 
 /**
+ * The prefix a top-level-relative path carries before the indexed root, `''`
+ * when `repoRoot` IS the top level, or null when it lies outside the work tree.
+ *
+ * Computed from canonical paths, so it resolves realpath twice per call. A
+ * caller rebasing many paths must compute it once and use the batch helper
+ * (`fromTopLevelPaths`) instead of paying that cost per path.
+ */
+export function topLevelPrefix(topLevel: string, repoRoot: string): string | null {
+  const rel = relative(canonical(topLevel), canonical(repoRoot));
+  if (rel === '') return '';
+  if (isAbsolute(rel) || rel.split(sep)[0] === '..') return null;
+  return `${rel.split(sep).join('/')}/`;
+}
+
+/**
  * Convert a `repoRoot`-relative path into the top-level-relative form git
  * expects, or null when `repoRoot` lies outside the work tree.
  *
@@ -69,10 +84,9 @@ export function toTopLevelPath(
   repoRoot: string,
   path: string
 ): string | null {
-  const rel = relative(canonical(topLevel), canonical(repoRoot));
-  if (rel === '') return path;
-  if (isAbsolute(rel) || rel.split(sep)[0] === '..') return null;
-  return `${rel.split(sep).join('/')}/${path}`;
+  const prefix = topLevelPrefix(topLevel, repoRoot);
+  if (prefix === null) return null;
+  return `${prefix}${path}`;
 }
 
 /**
@@ -90,11 +104,28 @@ export function fromTopLevelPath(
   repoRoot: string,
   path: string
 ): string | null {
-  const rel = relative(canonical(topLevel), canonical(repoRoot));
-  if (rel === '') return path;
-  if (isAbsolute(rel) || rel.split(sep)[0] === '..') return null;
-  const prefix = `${rel.split(sep).join('/')}/`;
+  const prefix = topLevelPrefix(topLevel, repoRoot);
+  if (prefix === null) return null;
+  if (prefix === '') return path;
   return path.startsWith(prefix) ? path.slice(prefix.length) : null;
+}
+
+/**
+ * Batch form of `fromTopLevelPath`: resolves the top-level→repoRoot relation
+ * once, then filters/rebases every path. Paths outside the indexed root (and
+ * the `packages/foo2` prefix trap) are dropped rather than mis-joined.
+ */
+export function fromTopLevelPaths(
+  topLevel: string,
+  repoRoot: string,
+  paths: readonly string[]
+): string[] {
+  const prefix = topLevelPrefix(topLevel, repoRoot);
+  if (prefix === null) return [];
+  if (prefix === '') return [...paths];
+  return paths
+    .filter((path) => path.startsWith(prefix))
+    .map((path) => path.slice(prefix.length));
 }
 
 /** Parse `git log` porcelain output into raw commit fields. */

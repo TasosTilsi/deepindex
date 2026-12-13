@@ -3,7 +3,7 @@
 // last_indexed_sha cursor (D-13).
 
 import type Database from 'better-sqlite3';
-import { fromTopLevelPath, gitTopLevel, walkCommits, type CommitRecord } from './walker.js';
+import { fromTopLevelPaths, gitTopLevel, walkCommits, type CommitRecord } from './walker.js';
 import {
   extractDeterministic,
   deriveRelationships,
@@ -125,14 +125,16 @@ function writeLastSha(db: Database.Database, sha: string): void {
  * and every join against `files.path = 'src/a.ts'` misses — so file-level
  * history silently returns nothing. Paths outside the indexed root (other
  * packages in the same monorepo) are dropped rather than mis-joined.
+ *
+ * The relation is resolved once by the batch helper: rebasing the full history
+ * per path paid two realpath calls each, so `gitSync` also narrows the list to
+ * the new commits before calling this.
  */
 function rebaseChangedPaths(commits: CommitRecord[], repoRoot: string): void {
   const topLevel = gitTopLevel(repoRoot);
   if (!topLevel) return;
   for (const commit of commits) {
-    commit.filesChanged = commit.filesChanged
-      .map((path) => fromTopLevelPath(topLevel, repoRoot, path))
-      .filter((path): path is string => path !== null);
+    commit.filesChanged = fromTopLevelPaths(topLevel, repoRoot, commit.filesChanged);
   }
 }
 
@@ -198,8 +200,9 @@ export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
 export function gitSync(db: Database.Database, repoRoot: string): IndexResult {
   const lastSha = readLastSha(db);
   const all = walkCommits(repoRoot);
-  rebaseChangedPaths(all, repoRoot);
+  // Filter first: only the commits that will be processed need their paths rebased.
   const newCommits = commitsAfter(all, lastSha);
+  rebaseChangedPaths(newCommits, repoRoot);
   if (newCommits.length === 0) {
     return { commitsProcessed: 0, entitiesInserted: 0, entitiesUpdated: 0, relationshipsWritten: 0 };
   }

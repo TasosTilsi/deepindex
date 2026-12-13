@@ -1,6 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { rmSync } from 'node:fs';
-import { walkCommits, fetchDiff, fetchFilesChanged, batchCommits } from '../src/git/walker.js';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  walkCommits,
+  fetchDiff,
+  fetchFilesChanged,
+  batchCommits,
+  fromTopLevelPaths,
+  topLevelPrefix,
+} from '../src/git/walker.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 
 describe('git walker', () => {
@@ -71,6 +80,53 @@ describe('git walker', () => {
     expect(batches.length).toBe(1);
     expect(batches[0].length).toBe(commits.length);
     expect(batchCommits([], 10)).toEqual([]);
+  });
+});
+
+describe('top-level path rebasing', () => {
+  let root: string;
+
+  beforeAll(() => {
+    root = mkdtempSync(join(tmpdir(), 'deepindex-rebase-'));
+    mkdirSync(join(root, 'packages/foo/src'), { recursive: true });
+    mkdirSync(join(root, 'packages/foo2/src'), { recursive: true });
+  });
+
+  afterAll(() => {
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  it('rebases a batch once and drops paths outside the indexed root', () => {
+    const repoRoot = join(root, 'packages/foo');
+    expect(topLevelPrefix(root, repoRoot)).toBe('packages/foo/');
+    expect(
+      fromTopLevelPaths(root, repoRoot, [
+        'packages/foo/src/a.ts',
+        // The `packages/foo2` prefix trap: a plain startsWith would rebase this wrongly.
+        'packages/foo2/src/b.ts',
+        // Not under the prefix, so it belongs to another indexed root (or none).
+        'src/root.ts',
+        'packages/foo/src/a.ts',
+      ])
+    ).toEqual(['src/a.ts', 'src/a.ts']);
+  });
+
+  it('is an identity rebase when the indexed root IS the top level', () => {
+    expect(topLevelPrefix(root, root)).toBe('');
+    expect(fromTopLevelPaths(root, root, ['src/a.ts', 'packages/foo/src/b.ts'])).toEqual([
+      'src/a.ts',
+      'packages/foo/src/b.ts',
+    ]);
+  });
+
+  it('drops every path when the indexed root lies outside the work tree', () => {
+    const outside = mkdtempSync(join(tmpdir(), 'deepindex-outside-'));
+    try {
+      expect(topLevelPrefix(root, outside)).toBeNull();
+      expect(fromTopLevelPaths(root, outside, ['src/a.ts'])).toEqual([]);
+    } finally {
+      rmSync(outside, { recursive: true, force: true });
+    }
   });
 });
 
