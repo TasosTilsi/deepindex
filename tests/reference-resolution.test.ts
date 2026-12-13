@@ -1397,6 +1397,65 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
   });
 
+  it('leaves calls shadowed by nested Rust fn/closure and shorthand pattern bindings unresolved', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'pub fn param() {}',
+        'pub fn a() {}',
+        'pub fn z() {}',
+        'pub fn width() {}',
+        'pub struct Point { pub width: i32 }',
+        'pub fn caller(xs: Vec<i32>, p: Point) {',
+        '    for item in xs {',
+        '        fn inner(param: i32) { param(); }',
+        '    }',
+        '    let f = |a: i32| a();',
+        '    let g = move |z| z();',
+        '    let Point { width } = p;',
+        '    width();',
+        '}',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('a.rs', 'caller');
+    const rows = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE name IN ('param', 'a', 'z', 'width') AND kind = 'call'`
+      )
+      .all() as Array<{ target: number | null; confidence: string }>;
+    expect(rows).toHaveLength(4);
+    for (const row of rows) {
+      expect(row).toMatchObject({ target: null, confidence: 'unresolved' });
+    }
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('leaves calls shadowed by Scala val/var inside for bodies unresolved', async () => {
+    const repo = await makeRepo({
+      'a.scala': [
+        'object A {',
+        '  def helper(): Int = 1',
+        '  def caller(xs: List[Int]) = {',
+        '    for (i <- xs) {',
+        '      val helper = 2',
+        '      helper()',
+        '    }',
+        '  }',
+        '}',
+      ].join('\n'),
+    });
+
+    const rows = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE name = 'helper' AND kind = 'call'`
+      )
+      .all() as Array<{ target: number | null; confidence: string }>;
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
   it('leaves calls shadowed by C/C++ locals unresolved', async () => {
     const repo = await makeRepo({
       'a.c': [

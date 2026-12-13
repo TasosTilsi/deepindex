@@ -1409,6 +1409,15 @@ function patternBinding(node: SyntaxNode): boolean | undefined {
       case 'list_splat_pattern':
       case 'dictionary_splat_pattern':
         return true;
+      case 'field_pattern': {
+        // Rust struct patterns: a named field (`Point { y: a }`) names a property and only
+        // its value pattern binds; a shorthand field (`Point { x }`) binds `x` itself.
+        const name = parent.childForFieldName('name');
+        if (name && isAncestorOrSelf(name, node)) {
+          return node.type === 'shorthand_field_identifier' || node.type === 'field_identifier';
+        }
+        break;
+      }
       case 'object_pattern':
       case 'array_pattern':
         // Direct identifier children are bound names; nested patterns decide their own
@@ -1564,6 +1573,8 @@ const BINDING_NAME_NODE_TYPES: ReadonlySet<string> = new Set([
   'simple_identifier',
   // `{ a }` in a TS/JS binding pattern.
   'shorthand_property_identifier_pattern',
+  // `Point { x }` in a Rust struct pattern.
+  'shorthand_field_identifier',
 ]);
 
 /** Parameter lists whose direct identifier children are the bound names. */
@@ -1573,6 +1584,7 @@ const DIRECT_PARAMETER_LISTS: ReadonlySet<string> = new Set([
   'method_parameters', // Ruby
   'block_parameters', // Ruby `|x|`
   'lambda_parameters',
+  'closure_parameters', // Rust untyped `|x|` parameters; typed ones use `parameter`
 ]);
 
 /** Parameter-like nodes whose `name`/`pattern`/`declarator` field holds the binding. */
@@ -1661,12 +1673,19 @@ function isParameterBinding(node: SyntaxNode, parent: SyntaxNode): boolean {
   );
 }
 
-/** The nearest Rust pattern owner decides whether `node` is a binding. */
+/**
+ * The nearest Rust pattern owner decides whether `node` is a binding, but only while the
+ * occurrence sits inside that owner's pattern subtree. Everywhere else — a nested `fn`
+ * parameter in a `for`/`match`/`let` body, a closure parameter in a `let` initializer,
+ * or a Scala `val` inside a `for` (whose `for_expression` has no `pattern` field) — the
+ * walk continues so the general parameter/declaration rules can bind the name.
+ */
 function rustPatternBinding(node: SyntaxNode): boolean | undefined {
   for (let cur: SyntaxNode | null = node.parent; cur; cur = cur.parent) {
     if (!RUST_PATTERN_NODE_TYPES.has(cur.type)) continue;
     const pattern = cur.childForFieldName('pattern');
-    return pattern ? isWithinBindingTarget(pattern, node) : false;
+    if (!pattern || !isAncestorOrSelf(pattern, node)) continue;
+    return isWithinBindingTarget(pattern, node);
   }
   return undefined;
 }

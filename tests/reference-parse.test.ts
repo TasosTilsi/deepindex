@@ -926,6 +926,50 @@ describe('parameter and local binding collection', () => {
     expect(names).not.toContain('None');
   });
 
+  it('collects Rust nested fn and closure parameters and shorthand struct bindings', async () => {
+    const { bindings, references } = await parseFile(
+      'a.rs',
+      [
+        'struct Point { width: i32, height: i32 }',
+        'fn caller(xs: Vec<i32>, p: Point) {',
+        '    for item in xs {',
+        '        fn inner(param: i32) { param; }',
+        '    }',
+        '    let f = |a, b: i32| a + b;',
+        '    let g = move |z| z;',
+        '    let Point { width } = p;',
+        '    let Point { height: renamed } = p;',
+        '    width;',
+        '    renamed;',
+        '}',
+      ].join('\n'),
+      '.rs'
+    );
+    const names = bindings.map((binding) => binding.name);
+    expect(names).toEqual(
+      expect.arrayContaining(['xs', 'p', 'item', 'param', 'a', 'b', 'z', 'width', 'renamed'])
+    );
+    // A named struct-pattern field (`height: renamed`) is a property name, not a usage.
+    expect(references.some((reference) => reference.name === 'height')).toBe(false);
+  });
+
+  it('collects Scala val and var locals inside for bodies', async () => {
+    const names = await bindingNames(
+      'a.scala',
+      [
+        'def caller(xs: List[Int]) = {',
+        '  for (i <- xs) {',
+        '    val helper = 1',
+        '    var other = 2',
+        '    helper + other',
+        '  }',
+        '}',
+      ].join('\n'),
+      '.scala'
+    );
+    expect(names).toEqual(expect.arrayContaining(['helper', 'other']));
+  });
+
   it('collects C and C++ local declarations', async () => {
     const cNames = await bindingNames(
       'a.c',
