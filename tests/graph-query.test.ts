@@ -346,6 +346,21 @@ describe('resolveSymbolTarget', () => {
     expect(resolveSymbolTarget(db, 'Service.missing')).toEqual({ kind: 'not-found' });
     expect(resolveSymbolTarget(db, 'Missing.run')).toEqual({ kind: 'not-found' });
   });
+
+  it('falls back to a bare name for a single-dot Elixir module target', () => {
+    const a = addFile(db, 'lib/app/web.ex');
+    const id = addSymbol(db, a, 'App.Web', { kind: 'class', startLine: 0, endLine: 5 });
+
+    // The dotted name is not `App` containing `Web`; it is one module name.
+    expect(expectSymbol(resolveSymbolTarget(db, 'App.Web')).id).toBe(id);
+  });
+
+  it('still reports a missing dotted target as not-found after the fallback', () => {
+    const a = addFile(db, 'lib/app/web.ex');
+    addSymbol(db, a, 'App.Web', { kind: 'class', startLine: 0, endLine: 5 });
+
+    expect(resolveSymbolTarget(db, 'App.Missing')).toEqual({ kind: 'not-found' });
+  });
 });
 
 describe('symbolContext', () => {

@@ -240,7 +240,8 @@ function resolveNestedMethod(
  *   `path/to/file.ts:name`     → path-qualified (split on the last `:` or `#`);
  *   `path/to/file.ts#name`     → path-qualified;
  *   `name`                     → exact name, then case-insensitive;
- *   `Class.method`             → a method nested inside a class/type span.
+ *   `Class.method`             → a method nested inside a class/type span;
+ *                              → else a bare name (Elixir's `App.Web` module).
  *
  * Ambiguity always returns `ambiguous` with candidates; no surface silently picks one.
  */
@@ -270,7 +271,12 @@ export function resolveSymbolTarget(
   if (separator > 0) {
     const path = raw.slice(0, separator);
     const name = raw.slice(separator + 1);
-    if (path !== '' && name !== '') return resolvePathQualified(db, path, name);
+    if (path !== '' && name !== '') {
+      const resolved = resolvePathQualified(db, path, name);
+      // A target that looks path-qualified may still be a literal symbol name; try the
+      // bare-name grammar before reporting not-found.
+      return resolved.kind === 'not-found' ? resolveBareName(db, raw) : resolved;
+    }
     return { kind: 'not-found' };
   }
   if (separator === 0) {
@@ -288,9 +294,12 @@ export function resolveSymbolTarget(
     !raw.includes('/') &&
     !raw.includes('\\')
   ) {
-    return resolveNestedMethod(db, raw.slice(0, dot), raw.slice(dot + 1));
+    const nested = resolveNestedMethod(db, raw.slice(0, dot), raw.slice(dot + 1));
+    if (nested.kind !== 'not-found') return nested;
   }
 
+  // Elixir names a module with a dot (`App.Web`), which the nested-method grammar above
+  // cannot find. Bare-name resolution accepts the dotted name when the class lookup fails.
   return resolveBareName(db, raw);
 }
 

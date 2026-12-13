@@ -1656,6 +1656,76 @@ describe('Go and Elixir declaration symbols', () => {
       symbol: { id: run },
     });
   });
+
+  it('resolves an impl-header implemented type to the struct, not the hidden container', async () => {
+    const repo = await makeRepo({
+      'src/lib.rs': 'pub struct Service;\nimpl Service {\n  fn run(&self) {}\n}\n',
+    });
+
+    const service = findSymbols(repo.db, 'Service')[0]!.id;
+    expect(repo.ref('src/lib.rs', 'Service')).toMatchObject({
+      target: service,
+      confidence: 'exact',
+    });
+  });
+
+  it('never binds an impl-header reference to the hidden container', async () => {
+    const repo = await makeRepo({
+      'a.rs': 'impl External for Service { fn run(&self) {} }\n',
+    });
+
+    // Neither side has a user-facing definition, so the reference stays unresolved
+    // instead of being absorbed by the internal `impl` row named after the type.
+    expect(repo.ref('a.rs', 'Service')).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
+  it('resolves a self call through a path-qualified impl path', async () => {
+    const repo = await makeRepo({
+      'src/service.rs': [
+        'pub struct Service;',
+        'impl crate::service::Service {',
+        '  fn render(&self) {}',
+        '  fn caller(&self) { self.render(); }',
+        '}',
+      ].join('\n'),
+    });
+
+    const render = repo.symbolId('src/service.rs', 'render');
+    expect(repo.ref('src/service.rs', 'render')).toMatchObject({
+      target: render,
+      confidence: 'heuristic',
+    });
+    // The container is named after the implemented type, so member lookup still works.
+    expect(resolveSymbolTarget(repo.db, 'Service.render')).toMatchObject({
+      kind: 'symbol',
+      symbol: { id: render },
+    });
+  });
+
+  it('leaves a self call unresolved when duplicate impl blocks declare the method', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'struct Service;',
+        'impl Service { fn run(&self) {} }',
+        'impl Service { fn run(&self) {} fn caller(&self) { self.run(); } }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('a.rs', 'run')).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
+  it('does not bind a self call across impl blocks of different types', async () => {
+    const repo = await makeRepo({
+      'a.rs': [
+        'struct Renderer;',
+        'struct Service;',
+        'impl Renderer { fn render(&self) {} }',
+        'impl Service { fn caller(&self) { self.render(); } }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('a.rs', 'render')).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
 });
 
 describe('destructuring defaults and binding positions', () => {

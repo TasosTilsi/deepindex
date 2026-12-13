@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { ParsedBinding, ParsedImportBinding, ParsedReference } from './parse.js';
-import { NESTED_TYPE_KINDS } from './taxonomy.js';
+import { INTERNAL_SYMBOL_KINDS, NESTED_TYPE_KINDS } from './taxonomy.js';
 
 /** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
 const BIT_MASKS: readonly bigint[] = Array.from(
@@ -717,6 +717,9 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
   const exportedByName = new Map<string, ResolvedSymbolRow[]>();
   for (const symbol of symbols) {
     if (nested.has(symbol.id)) continue; // module-level indexes only
+    // Internal containers (`impl`) back member lookup through `byFile` but are never a
+    // user-facing definition: a bare or impl-header reference must not bind to them.
+    if (INTERNAL_SYMBOL_KINDS.has(symbol.kind)) continue;
 
     const named = byName.get(symbol.name);
     if (named) named.push(symbol);

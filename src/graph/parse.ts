@@ -10,6 +10,7 @@ import {
   type NormalizedKind,
 } from '../parser/languages.js';
 import type { ReferenceKind } from '../types.js';
+import { INTERNAL_SYMBOL_KINDS } from './taxonomy.js';
 
 export interface ParsedSymbol {
   name: string;
@@ -520,8 +521,17 @@ function nodeToSymbol(
         typeNode.type === 'generic_type'
           ? typeNode.childForFieldName('type') ?? typeNode
           : typeNode;
-      name = base.text;
-      nameNode = base;
+      // `impl crate::models::Service` names the container by the implemented type's final
+      // path segment, the same name a receiver and the struct carry. The final segment node
+      // (when the grammar exposes one) also gives the container an accurate name span.
+      const finalSegment =
+        base.type === 'scoped_type_identifier'
+          ? [...base.namedChildren]
+              .reverse()
+              .find((c) => c.type === 'type_identifier' || c.type === 'identifier')
+          : undefined;
+      name = finalSegment ? finalSegment.text : base.text;
+      nameNode = finalSegment ?? base;
     }
   }
 
@@ -1159,10 +1169,11 @@ function classifyReference(
   return { kind: 'reference' };
 }
 
-/** The final segment of a simple, optionally qualified type name (`pkg.Service` -> `Service`).
- *  Compound types (unions, intersections, generics, arrays, functions) are not uniquely
- *  identifiable and return undefined, so receiver resolution leaves them unresolved.
- *  Pointer/reference/nullability wrappers used by Go, Rust, C++ and Kotlin are peeled. */
+/** The final segment of a simple, optionally qualified type name (`pkg.Service` -> `Service`,
+ *  `crate::Service` -> `Service`). Compound types (unions, intersections, generics, arrays,
+ *  functions) are not uniquely identifiable and return undefined, so receiver resolution
+ *  leaves them unresolved. Pointer/reference/nullability wrappers used by Go, Rust, C++ and
+ *  Kotlin are peeled. */
 function normalizeTypeName(text: string): string | undefined {
   let trimmed = text.trim();
   if (/[|<>[\]{},()]/.test(trimmed)) return undefined;
@@ -1170,9 +1181,10 @@ function normalizeTypeName(text: string): string | undefined {
     // A TypeScript/Swift annotation node carries its leading colon (`: Service`).
     .replace(/^(?::\s*|const\s+|mut\s+|ref\s+|&mut\s+|&\s*|\*\s*)+/, '')
     .replace(/(?:\s*[&*?!])+$/, '')
+    .replace(/^::/, '')
     .trim();
-  if (!/^[A-Za-z_$][\w$]*(\.[A-Za-z_$][\w$]*)*$/.test(trimmed)) return undefined;
-  return trimmed.slice(trimmed.lastIndexOf('.') + 1);
+  if (!/^[A-Za-z_$][\w$]*((?:\.|::)[A-Za-z_$][\w$]*)*$/.test(trimmed)) return undefined;
+  return trimmed.split(/\.|::/).pop();
 }
 
 function bindingType(binding: SyntaxNode, receiver: string): string | undefined {
@@ -1946,8 +1958,13 @@ function collectReferences(
     ...KNOWN_IMPORT_NODE_TYPES,
   ]);
   // Declaration names are skipped by exact source position, matching the span recorded on
-  // the symbol by Task 1.1.
-  const declarationNames = new Set(symbols.map((s) => `${s.nameLine}:${s.nameStartCol}`));
+  // the symbol by Task 1.1. Internal containers (Rust `impl`) are exceptions: the name of
+  // the implemented type is a real reference to the type, not a declaration occurrence.
+  const declarationNames = new Set(
+    symbols
+      .filter((s) => !INTERNAL_SYMBOL_KINDS.has(s.kind))
+      .map((s) => `${s.nameLine}:${s.nameStartCol}`)
+  );
   const max = opts.maxReferences ?? 20_000;
   const seen = new Set<string>();
   let truncated = false;

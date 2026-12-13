@@ -238,6 +238,34 @@ describe('Rust impl containers', () => {
     const { symbols } = await parseFile('a.rs', 'impl<T> Service<T> { fn run(&self) {} }\n', '.rs');
     expect(symbols.find((s) => s.kind === 'impl')?.name).toBe('Service');
   });
+
+  it('names a scoped impl container after the final path segment', async () => {
+    for (const src of [
+      'impl crate::Service { fn run(&self) {} }\n',
+      'impl crate::models::Service { fn run(&self) {} }\n',
+      'impl<T> crate::models::Service<T> { fn run(&self) {} }\n',
+    ]) {
+      const { symbols } = await parseFile('a.rs', src, '.rs');
+      expect(symbols.find((s) => s.kind === 'impl')?.name, src).toBe('Service');
+    }
+  });
+
+  it('keeps an impl-header implemented type as a reference', async () => {
+    const plain = await parseFile('a.rs', 'struct Service;\nimpl Service { fn run(&self) {} }\n', '.rs');
+    expect(plain.references).toContainEqual(
+      expect.objectContaining({ name: 'Service', kind: 'type', startLine: 2 })
+    );
+
+    // Trait impl: the trait and the implemented type are both references, while the
+    // hidden container's own name span is not suppressed.
+    const trait = await parseFile('a.rs', 'impl Display for Service { fn fmt(&self) {} }\n', '.rs');
+    expect(trait.references).toContainEqual(
+      expect.objectContaining({ name: 'Display', kind: 'type' })
+    );
+    expect(trait.references).toContainEqual(
+      expect.objectContaining({ name: 'Service', kind: 'type' })
+    );
+  });
 });
 
 describe('language reference config', () => {
