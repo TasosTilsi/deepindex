@@ -10,18 +10,22 @@ from a recorded run in the repository named in the entry; nothing is estimated.
 
 ## [0.4.0] — 2026-12-12
 
-Reference graph & code intelligence. Schema v8 adds raw symbol occurrences, resolved
-references/calls, and SimHash fingerprints; new CLI verbs, six MCP tools, dashboard endpoints
-and an Architecture view expose them. Also ships the post-0.3.4 fixes (#3–#17), the
+Reference graph & code intelligence. The schema reaches **v10**: raw symbol occurrences,
+resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
+columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
+them. Also ships the post-0.3.4 fixes (#3–#17), the
 pre-release backlog items (#23), and the Claude Code hook corrections (#25) recorded below.
 
 ### Added — reference graph and code intelligence
 
-- **Schema v8** adds `symbol_refs` (one row per identifier occurrence: kind, span, enclosing
-  symbol, receiver, resolved target, confidence), `symbol_fingerprints` (64-bit SimHash +
-  token count, never source bodies), `files.checked_at`, and a unique index on
-  `(from_symbol_id, to_symbol_id, kind)`. An older store is marked stale and re-parses once on
-  the next build, so **`--rebuild` is not required**; the store self-heals.
+- **Schema v8–v10** add `symbol_refs` (one row per identifier occurrence: kind, span,
+  enclosing symbol, receiver, resolved target, confidence), `symbol_fingerprints` (64-bit
+  SimHash + token count, never source bodies), `files.checked_at`, and a unique index on
+  `(from_symbol_id, to_symbol_id, kind)` (v8); `local_bindings`/`import_bindings` for
+  scope-aware shadowing and namespace aliases (v9); and `symbols.start_col`/`end_col` so
+  containment is exact for one-line and same-line sibling declarations (v10). Each migration
+  is gated on `user_version`; an older store is marked stale and re-parses once on the next
+  build, so **`--rebuild` is not required**; the store self-heals.
 - **Reference/call extraction** reuses `LANGUAGE_CONFIGS`: call, construction, inheritance and
   identifier occurrences are collected per file (calls regardless of the current name set),
   declaration names and import subtrees excluded, 20,000 refs/file cap. Methods are captured
@@ -47,9 +51,13 @@ pre-release backlog items (#23), and the Claude Code hook corrections (#25) reco
   co-change, similar symbols. `Page.omitted` is `total − items.length` (includes rows before
   `offset`).
 - **History** — `git log -L` over the indexed span only while the file hash matches `HEAD` and
-  the repo is not shallow; a hash mismatch for that file (dirty edit, index behind HEAD, moved
-  symbol) or a shallow/non-git repo degrades to indexed file-level history with
-  `confidence: 'file-level'`. `authors`/`firstSeen`/`lastChanged` describe the
+  the repo is not shallow. The indexed path is rebased from the repo root onto the git top
+  level, so a store built from a subdirectory still matches; when the digest differs only
+  because of a clean filter (`autocrlf` stores LF in the blob but the checkout is CRLF), the
+  file counts as matching if `git diff --quiet HEAD -- <path>` reports it clean and the stored
+  hash still matches the on-disk bytes. A genuine hash mismatch for that file (dirty edit,
+  index behind HEAD, moved symbol) or a shallow/non-git repo degrades to indexed file-level
+  history with `confidence: 'file-level'`. `authors`/`firstSeen`/`lastChanged` describe the
   full known history. `explain` asks for 10 commits by default; the history verb defaults to 50.
 - **Indexed root** — the store records the absolute repository root (`metadata.repo_root`) at
   build time, so `history`, `explain`, `retrieve`, `search`, the MCP symbol tools, and the

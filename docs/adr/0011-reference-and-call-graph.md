@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-12
-- **Release:** 0.4.0 (schema v9)
+- **Release:** 0.4.0 (schema v10)
 
 ## Context
 
@@ -21,13 +21,16 @@ outputs.
 Extract raw symbol occurrences once at index time and resolve them against the symbol/import
 graph that already exists.
 
-- **Schema v8.** `symbol_refs` stores one row per identifier occurrence of an indexed name
-  (`file_id`, optional enclosing `from_symbol_id`, name, kind, span, `receiver`,
-  `receiver_type`, `target_symbol_id`, `confidence`). `symbol_fingerprints` stores only a
-  64-bit SimHash and token count — never source bodies. `files.checked_at` gives the health
-  score monotonic freshness. A unique index on `(from_symbol_id, to_symbol_id, kind)` makes
-  edge writes idempotent. Existing stores are marked stale and re-parse once on the next build;
-  the store self-heals, so `--rebuild` is not required.
+- **Schema v8, extended by v9 and v10.** `symbol_refs` stores one row per identifier
+  occurrence of an indexed name (`file_id`, optional enclosing `from_symbol_id`, name, kind,
+  span, `receiver`, `receiver_type`, `target_symbol_id`, `confidence`).
+  `symbol_fingerprints` stores only a 64-bit SimHash and token count — never source bodies.
+  `files.checked_at` gives the health score monotonic freshness. A unique index on
+  `(from_symbol_id, to_symbol_id, kind)` makes edge writes idempotent. Schema v9 adds
+  `local_bindings`/`import_bindings` for scope-aware shadowing and namespace aliases; v10 adds
+  `symbols.start_col`/`end_col` so span containment is exact on one-line and same-line sibling
+  declarations. Each migration is gated on `user_version`; existing stores are marked stale
+  and re-parse once on the next build, so the store self-heals — `--rebuild` is not required.
 - **Extraction reuses the existing per-language config.** `LANGUAGE_CONFIGS` gains optional
   `callNodes`, `referenceNodes`, and `importNodes`. Call/construction/inheritance occurrences
   are collected regardless of the current symbol-name set (so incremental builds can resolve

@@ -4,7 +4,7 @@
 # src
 
 ## Purpose
-Framework source. Turns a repository into an indexed, queryable, self-repairing context store: a tree-sitter symbol/import/reference graph persisted to SQLite (schema v9), cached content with fingerprints, a health scorer, TF-IDF retrieval, a code-intelligence layer (usages, callers, impact, history, explain, analysis), a 4-stage repair pipeline, plus the watcher, HTTP server, CLI, MCP server, dashboard API, and Claude Code adapter.
+Framework source. Turns a repository into an indexed, queryable, self-repairing context store: a tree-sitter symbol/import/reference graph persisted to SQLite (schema v10), cached content with fingerprints, a health scorer, TF-IDF retrieval, a code-intelligence layer (usages, callers, impact, history, explain, analysis), a 4-stage repair pipeline, plus the watcher, HTTP server, CLI, MCP server, dashboard API, and Claude Code adapter.
 
 ## Key Files
 | File | Description |

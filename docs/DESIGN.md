@@ -4,7 +4,7 @@
 
 DeepIndex is a **context engineering framework** for AI coding harnesses. It turns a repository into a persistent, queryable, self-repairing knowledge store. The core idea: **deterministic-first, LLM-optional** — all indexing and retrieval works without an LLM; LLM is configurable enrichment only.
 
-The system is built around a **single SQLite database** (schema v9) that holds four interlinked knowledge layers:
+The system is built around a **single SQLite database** (schema v10) that holds four interlinked knowledge layers:
 
 1. **Symbol/import/reference graph** — what the code is, where it is used, and what calls what.
 2. **Data-flow graph** — how data moves through the code.
@@ -32,7 +32,7 @@ The system is built around a **single SQLite database** (schema v9) that holds f
         └───────────────┴──────────┬───────────┴────────────────┘
                                    │
                           ┌────────▼────────┐
-                          │   SQLite (v9)   │
+                          │   SQLite (v10)  │
                           │  one .db store  │
                           └─────────────────┘
 ```
@@ -50,13 +50,14 @@ The system is built around a **single SQLite database** (schema v9) that holds f
 
 ---
 
-## Data Model (SQLite schema v9)
+## Data Model (SQLite schema v10)
 
 ### Symbol/import/reference graph
 - **`files`** — repo-relative path (unique), sha256 hash, mtime, size, language, `checked_at` (monotonic freshness).
-- **`symbols`** — name, kind, start/end line, exported, complexity, docstring, `file_id` FK.
+- **`symbols`** — name, kind, start/end line and column (`start_col`/`end_col`), exported, complexity, docstring, `file_id` FK. The column span makes containment exact for one-line and same-line sibling declarations.
 - **`imports`** — source, resolved flag, `resolved_file_id` FK, external classification.
 - **`edges`** — `from_symbol_id` → `to_symbol_id`, kind (`imports`/`calls`/`extends`/`implements`), unique on the triple.
+- **`local_bindings`** / **`import_bindings`** — parameter/local names and import aliases (v9), so a shadowing binding or a namespace alias is resolved from scope rather than guessed.
 - **`symbol_refs`** — one row per identifier occurrence of an indexed name: kind, span, optional enclosing/from symbol, `receiver`, `receiver_type`, resolved `target_symbol_id`, `confidence` (`exact`/`heuristic`/`unresolved`).
 - **`symbol_fingerprints`** — per-symbol 64-bit SimHash and token count; no source bodies.
 - **`requirement_code_links`** — `symbol_id` ↔ `req_id` (from `@req` annotations).
@@ -154,7 +155,7 @@ The project was built in 9 GSD phases:
 | 6 | Merge: Unified Interfaces (MCP, hooks, CLI/HTTP) |
 | 7 | UI Dashboard |
 | 8 | Semantic retrieval & embeddings (hybrid search) |
-| 9 | Reference graph & code intelligence (schema v9, 0.4.0) |
+| 9 | Reference graph & code intelligence (schema v10, 0.4.0) |
 
 ---
 

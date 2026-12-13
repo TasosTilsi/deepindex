@@ -4,13 +4,13 @@
 # tests
 
 ## Purpose
-Vitest unit suites. One test file per src module, exercising parse/build/query, the v8 reference/call graph, code-intelligence query/analysis/history/explain, cache/fingerprint, health/retrieve/repair/reflect, and the watcher, adapter, MCP, dashboard API, and CLI against in-memory or temp-file SQLite databases and `fixtures/sample-repo`.
+Vitest unit suites. One test file per src module, exercising parse/build/query, the reference/call graph (schema v10), code-intelligence query/analysis/history/explain, cache/fingerprint, health/retrieve/repair/reflect, and the watcher, adapter, MCP, dashboard API, and CLI against in-memory or temp-file SQLite databases and `fixtures/sample-repo`.
 
 ## Key Files
 | File | Description |
 |------|-------------|
 | `graph.test.ts` | Graph subsystem: build stats, symbols/imports/edges, resolution, BFS |
-| `ref-schema.test.ts` | Schema v8 shape: `symbol_refs`, `symbol_fingerprints`, `checked_at`, unique edge index, migration |
+| `ref-schema.test.ts` | Schema v8–v10 shape: `symbol_refs`, `symbol_fingerprints`, `checked_at`, symbol `start_col`/`end_col`, unique edge index, migration |
 | `reference-parse.test.ts`, `reference-resolution.test.ts` | Occurrence extraction, confidence, receiver rule, re-resolution, call edges |
 | `graph-query.test.ts`, `graph-queries.test.ts`, `graph-analysis.test.ts` | Target resolution, paging, usages/callers/callees, impact/tests/dead-code/cycles/hotspots/architecture |
 | `git-history.test.ts` | Exact span vs file-level history, shallow/dirty degradation, linked entities |
@@ -40,7 +40,7 @@ None.
 ### Testing Requirements
 - `pnpm test` — all suites green.
 - Any src behavior change must carry a matching test update in this directory.
-- Code-intelligence tests should use `helpers/ref-db.ts` for synthetic v8 stores; integration tests should use `buildGraph` on a temp repo. Keep results deterministic (stable ids/paths), and use a non-git cwd when calling MCP handlers so `syncSafe` cannot perturb a fixture.
+- Code-intelligence tests should use `helpers/ref-db.ts` for synthetic stores at the current schema; integration tests should use `buildGraph` on a temp repo. Keep results deterministic (stable ids/paths), and use a non-git cwd when calling MCP handlers so `syncSafe` cannot perturb a fixture.
 
 ### Common Patterns
 - `beforeEach`/`afterEach` creating and closing a fresh `initDb` per test.

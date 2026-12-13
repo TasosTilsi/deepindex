@@ -12,10 +12,12 @@ The `deepindex` binary is the CLI. It reads/writes a single SQLite database (def
 
 ## Upgrading
 
-**0.4.0 (schema v9) needs no manual rebuild.** Opening an older store marks it stale, and the
-next build re-parses every file once so raw reference occurrences exist. The same build then
-resolves them; later builds are incremental again. `deepindex index . --rebuild` remains an
-optional escape hatch, not an upgrade step:
+**0.4.0 (schema v10) needs no manual rebuild.** Opening an older store marks it stale, and
+the next build re-parses every file once so raw reference occurrences and symbol column spans
+exist. The same build then resolves them; later builds are incremental again. Each schema step
+is gated on the stored `user_version` (v8 reference tables, v9 scope/import bindings, v10
+symbol `start_col`/`end_col`), so a v6 or v9 store takes only the migrations it still needs.
+`deepindex index . --rebuild` remains an optional escape hatch, not an upgrade step:
 
 ```bash
 deepindex index .
