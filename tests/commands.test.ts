@@ -597,6 +597,24 @@ describe('runAnalyze', () => {
     expect(text.output).toContain('import cycle: src/a.ts -> src/b.ts');
   });
 
+  it('pages import cycles by offset beyond the 200-cycle limit', () => {
+    db.prepare('DELETE FROM imports').run();
+    for (let i = 0; i < 250; i++) {
+      const dir = `src/cycle${String(i).padStart(3, '0')}`;
+      const a = addFile(db, `${dir}/a.ts`);
+      const b = addFile(db, `${dir}/b.ts`);
+      addImport(db, a, b);
+      addImport(db, b, a);
+    }
+
+    const result = runAnalyze(db, { kind: 'cycles', limit: 20, offset: 200, json: true });
+
+    expect(result.exitCode).toBe(0);
+    const parsed = JSON.parse(result.output) as Array<{ files: string[] }>;
+    expect(parsed).toHaveLength(20);
+    expect(parsed[0]!.files[0]).toBe('src/cycle200/a.ts');
+  });
+
   it('ranks hotspots', () => {
     const result = runAnalyze(db, { kind: 'hotspots', json: true, limit: 5 });
     const parsed = JSON.parse(result.output) as {

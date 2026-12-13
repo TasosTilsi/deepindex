@@ -597,6 +597,8 @@ export function deadCode(
 export interface FindCyclesOptions {
   /** Maximum cycles returned. Defaults to 20, clamped to 200. */
   limit?: number;
+  /** Cycles to skip after canonical sorting. Defaults to 0. */
+  offset?: number;
 }
 
 /**
@@ -701,7 +703,11 @@ export function findCycles(
     const right = b.files.join('\u0000');
     return left < right ? -1 : left > right ? 1 : 0;
   });
-  return cycles.slice(0, normalizeLimit(opts.limit));
+  // `limit` bounds the page, not the total list: slicing the full sorted list
+  // lets `offset` page past the 200-cycle boundary instead of losing cycles.
+  const limit = normalizeLimit(opts.limit);
+  const offset = normalizeOffset(opts.offset);
+  return cycles.slice(offset, offset + limit);
 }
 
 // ---------------------------------------------------------------------------

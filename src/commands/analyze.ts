@@ -113,8 +113,7 @@ export function runAnalyze(
       return commandOk(opts.json ? JSON.stringify(page, null, 2) : renderDeadCode(page));
     }
     case 'cycles': {
-      // findCycles has no offset; read enough to skip then slice deterministically.
-      const cycles = findCycles(db, { limit: limit + offset }).slice(offset, offset + limit);
+      const cycles = findCycles(db, { limit, offset });
       return commandOk(opts.json ? JSON.stringify(cycles, null, 2) : renderCycles(cycles));
     }
     case 'hotspots': {

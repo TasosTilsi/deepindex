@@ -579,6 +579,36 @@ describe('findCycles (task 3.2)', () => {
       'src/m.ts',
     ]);
   });
+
+  it('pages cycles past the 200-cycle limit by offset', () => {
+    for (let i = 0; i < 250; i++) {
+      const dir = `src/c${String(i).padStart(3, '0')}`;
+      const a = addFile(db, `${dir}/a.ts`);
+      const b = addFile(db, `${dir}/b.ts`);
+      addImport(db, a, b);
+      addImport(db, b, a);
+    }
+
+    const page = findCycles(db, { limit: 20, offset: 200 });
+
+    expect(page).toHaveLength(20);
+    expect(page[0]!.files).toEqual(['src/c200/a.ts', 'src/c200/b.ts']);
+  });
+
+  it('returns a short final page when the offset window runs past the end', () => {
+    for (let i = 0; i < 200; i++) {
+      const dir = `src/c${String(i).padStart(3, '0')}`;
+      const a = addFile(db, `${dir}/a.ts`);
+      const b = addFile(db, `${dir}/b.ts`);
+      addImport(db, a, b);
+      addImport(db, b, a);
+    }
+
+    const page = findCycles(db, { limit: 20, offset: 190 });
+
+    expect(page).toHaveLength(10);
+    expect(page[0]!.files[0]).toBe('src/c190/a.ts');
+  });
 });
 
 describe('hotspots (task 3.3)', () => {
