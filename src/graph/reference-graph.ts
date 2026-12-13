@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import type { ParsedBinding, ParsedReference } from './parse.js';
+import type { ParsedBinding, ParsedImportBinding, ParsedReference } from './parse.js';
 import { NESTED_TYPE_KINDS } from './taxonomy.js';
 
 /** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
@@ -69,6 +69,39 @@ export function insertLocalBindings(
       const symbolId = symbolIds[binding.symbolIndex];
       if (symbolId === undefined) continue;
       insert.run(symbolId, binding.name, binding.startLine, binding.endLine);
+      inserted++;
+    }
+  });
+  writeAll();
+  return inserted;
+}
+
+/** Remove every import binding recorded for a file. CASCADE only fires when the file row
+ *  itself is deleted, so a re-parse needs the explicit prune to avoid stale aliases. */
+export function deleteImportBindingsForFile(db: Database.Database, fileId: number): void {
+  db.prepare('DELETE FROM import_bindings WHERE file_id = ?').run(fileId);
+}
+
+/**
+ * Persist the namespace/module aliases an import introduces (schema v9). `targetFileId` is
+ * the indexed file the import resolved to; imports with no in-repo target record nothing.
+ */
+export function insertImportBindings(
+  db: Database.Database,
+  fileId: number,
+  targetFileId: number,
+  bindings: readonly ParsedImportBinding[]
+): number {
+  if (bindings.length === 0) return 0;
+  const insert = db.prepare(
+    `INSERT INTO import_bindings (file_id, local_name, target_file_id, imported_name)
+     VALUES (?, ?, ?, ?)`
+  );
+
+  let inserted = 0;
+  const writeAll = db.transaction(() => {
+    for (const binding of bindings) {
+      insert.run(fileId, binding.localName, targetFileId, binding.importedName);
       inserted++;
     }
   });
@@ -547,19 +580,27 @@ function findReceiverMethod(
   return nested.length === 1 ? nested[0]! : null;
 }
 
+/** Key for the (importing file, local alias) lookup. Kept separate so both sides of the
+ *  resolver build the identical string (a NUL cannot appear in an identifier). */
+function importBindingKey(fileId: number, localName: string): string {
+  return `${fileId}\u0000${localName}`;
+}
+
 /**
  * Resolve every stored occurrence to a symbol id with an explicit confidence. Runs on
  * every build (not only changed files): an unchanged caller of a symbol added later must
  * pick up the new definition on the next resolution pass.
  *
- * Order per ref: receiver-typed member call, same-file definition, imported-file
- * definition, unique global definition. Names are matched case-sensitively — identifiers
- * are case-sensitive; only the future query-target grammar is case-insensitive. A
- * receiver-typed ref runs only the receiver rule: when the receiver's declared type or
- * the member it names is not uniquely identifiable, the ref stays `unresolved` and never
- * falls through to same-file/imported/global name matching, so it cannot bind to an
- * unrelated same-named free function. Non-receiver refs keep the name-matching order.
- * Ambiguity is left `unresolved`.
+ * Order per ref: receiver-typed member call (or namespace/module alias member), same-file
+ * definition, imported-file definition, unique global definition. Names are matched
+ * case-sensitively — identifiers are case-sensitive; only the future query-target grammar is
+ * case-insensitive. A receiver-typed ref runs only the receiver rule: when the receiver's
+ * declared type or the member it names is not uniquely identifiable, the ref stays
+ * `unresolved` and never falls through to same-file/imported/global name matching, so it
+ * cannot bind to an unrelated same-named free function. A receiver with no derivable type is
+ * looked up in `import_bindings`; the imported file's unique exported member resolves as
+ * `exact`, and a missing/ambiguous member stays `unresolved`. Non-receiver refs keep the
+ * name-matching order. Ambiguity is left `unresolved`.
  */
 export function resolveReferences(db: Database.Database): ResolutionCounts {
   const symbols = db
@@ -584,6 +625,15 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
         WHERE resolved = 1 AND resolved_file_id IS NOT NULL`
     )
     .all() as Array<{ file_id: number; resolved_file_id: number }>;
+  // Namespace/module aliases per importing file (schema v9). A receiver with no derivable
+  // type is looked up here: `lib` in `lib.helper()` is the local name an import bound.
+  const importBindingRows = db
+    .prepare(
+      `SELECT file_id, local_name, target_file_id
+         FROM import_bindings
+        WHERE target_file_id IS NOT NULL`
+    )
+    .all() as Array<{ file_id: number; local_name: string; target_file_id: number }>;
   // Ref files need not own a symbol (top-level calls), so read languages from `files`
   // rather than deriving them from the symbol rows.
   const fileRows = db.prepare('SELECT id, language FROM files').all() as Array<{
@@ -653,6 +703,19 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
       importsByFile.set(row.file_id, targets);
     }
     targets.add(row.resolved_file_id);
+  }
+
+  // (file, local alias) -> imported target files. More than one distinct target means the
+  // alias is ambiguous, so a qualified call stays unresolved rather than picking one.
+  const importTargets = new Map<string, Set<number>>();
+  for (const row of importBindingRows) {
+    const key = importBindingKey(row.file_id, row.local_name);
+    let targets = importTargets.get(key);
+    if (!targets) {
+      targets = new Set();
+      importTargets.set(key, targets);
+    }
+    targets.add(row.target_file_id);
   }
 
   const update = db.prepare(
@@ -751,6 +814,29 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
             }
             if (method) {
               resolve(ref.id, method.id, 'heuristic');
+              continue;
+            }
+          }
+        } else if (ref.receiver) {
+          // 1b. Namespace/package membership. The receiver names an import alias
+          //     (`import * as lib`, Python `import lib`, Rust `use ... as ns`), so the
+          //     imported file's unique exported member with this name is the target.
+          //     A local/parameter that shadows the alias is that local, not the import,
+          //     so the alias rule is skipped. A missing or ambiguous member stays
+          //     unresolved instead of falling through to a same-named free function.
+          const shadowed =
+            ref.from_symbol_id !== null &&
+            shadowedBySymbol.get(ref.from_symbol_id)?.has(ref.receiver) === true;
+          const targets = shadowed
+            ? undefined
+            : importTargets.get(importBindingKey(ref.file_id, ref.receiver));
+          if (targets?.size === 1) {
+            const targetFileId = [...targets][0]!;
+            const exported = (exportedByName.get(ref.name) ?? []).filter(
+              (symbol) => symbol.file_id === targetFileId
+            );
+            if (exported.length === 1 && kindCompatibleForExact(ref.kind, exported[0]!.kind)) {
+              resolve(ref.id, exported[0]!.id, 'exact');
               continue;
             }
           }

@@ -30,10 +30,21 @@ export interface ParsedSymbol {
   docstring: string;
 }
 
+/** A local name an import binds to a module. `importedName` is `default` for a default
+ *  import and null for a namespace/module binding (`import * as ns`, Python `import mod`,
+ *  Rust `use ... as ns`). These feed `import_bindings`, so a qualified call such as
+ *  `ns.helper()` can find the imported file's unique exported member. */
+export interface ParsedImportBinding {
+  localName: string;
+  importedName: string | null;
+}
+
 export interface ParsedImport {
   source: string;
   /** Java only: `import static a.b.C.member;` — the last segment is a member. */
   isStatic?: boolean;
+  /** Local namespace/module aliases this import introduces, when the grammar exposes them. */
+  bindings?: ParsedImportBinding[];
 }
 
 /** One identifier occurrence found in a parsed file (Task 1.2). */
@@ -723,7 +734,11 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
       const name = node.childForFieldName('name');
       const inline = node.namedChildren.some((child) => child.type === 'declaration_list');
       if (name && !inline) {
-        out.push({ source: `self::${name.text}` });
+        out.push({
+          source: `self::${name.text}`,
+          // `mod lib;` introduces the sibling module under its own name.
+          bindings: [{ localName: name.text, importedName: null }],
+        });
         return;
       }
       // An INLINE `mod tests { use crate::x; }` declares no file, but it CONTAINS real imports.
@@ -737,7 +752,10 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
           .replace(/\s*::\s*\*$/, '') // use a::b::*;
           .replace(/\s+as\s+[\s\S]*$/, '') // use a::b as c;
           .trim();
-        if (source) out.push({ source });
+        if (source) {
+          const binding = rustUseBinding(argument, source);
+          out.push({ source, ...(binding ? { bindings: [binding] } : {}) });
+        }
       }
       return;
     }
@@ -747,12 +765,27 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     langKey === 'python' &&
     (node.type === 'import_statement' || node.type === 'import_from_statement')
   ) {
+    // Python module bindings: `import lib` binds `lib`; `import pkg.mod` binds `pkg` (the
+    // first component, unlike the dotted path); `import pkg.mod as m` binds `m`. A
+    // `from lib import helper` imports a member, not a module alias, so it records none.
     if (node.type === 'import_statement') {
       for (const child of node.namedChildren) {
-        if (child.type === 'dotted_name') out.push({ source: child.text });
-        else if (child.type === 'aliased_import') {
+        if (child.type === 'dotted_name') {
+          // `import lib` binds `lib` to the module file. `import pkg.mod` binds the PACKAGE
+          // `pkg`, not the module file `pkg/mod.py`, so a namespace call through it cannot be
+          // attributed to that file; it records no binding rather than guessing.
+          const simple = !child.text.includes('.');
+          out.push({
+            source: child.text,
+            bindings: simple ? [{ localName: child.text, importedName: null }] : [],
+          });
+        } else if (child.type === 'aliased_import') {
           // `import pkg.mod as m` names pkg.mod; the alias is not part of the path.
-          out.push({ source: child.text.replace(/\s+as\s+[\s\S]*$/, '') });
+          const alias = child.namedChildren.filter((c) => c.type === 'identifier').pop();
+          out.push({
+            source: child.text.replace(/\s+as\s+[\s\S]*$/, ''),
+            bindings: alias ? [{ localName: alias.text, importedName: null }] : [],
+          });
         }
       }
       return;
@@ -766,7 +799,8 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     const src = node.childForFieldName('source');
     if (src) {
       const s = src.text.replace(/^['"]|['"]$/g, '');
-      out.push({ source: s });
+      const bindings = typescriptImportBindings(node);
+      out.push({ source: s, ...(bindings.length > 0 ? { bindings } : {}) });
     }
     return;
   }
@@ -796,6 +830,47 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     const c = node.child(i);
     if (c) collectImports(c, out, langKey);
   }
+}
+
+/**
+ * TS/JS namespace and default import aliases. `import * as ns` binds `ns` to the whole
+ * module; `import def` binds the default export. Named `{ a as b }` specifiers are not
+ * module aliases (a call through them is already resolved by the imported-name rule), so
+ * they record no binding.
+ */
+function typescriptImportBindings(node: SyntaxNode): ParsedImportBinding[] {
+  const clause = node.namedChildren.find((child) => child.type === 'import_clause');
+  if (!clause) return [];
+  const bindings: ParsedImportBinding[] = [];
+  for (const child of clause.namedChildren) {
+    if (child.type === 'namespace_import') {
+      const identifier = child.namedChildren.find((c) => c.type === 'identifier');
+      if (identifier) bindings.push({ localName: identifier.text, importedName: null });
+    } else if (child.type === 'identifier') {
+      // A bare identifier in the clause is the default import: `import lib from './lib'`.
+      bindings.push({ localName: child.text, importedName: 'default' });
+    }
+  }
+  return bindings;
+}
+
+/**
+ * The local name a Rust `use` binds. `use a::b as c` binds `c`; `use a::b` binds the last
+ * segment `b`; `use a::b::{C, D}` and `use a::*` import members, not a module alias, and
+ * record none (their argument node types are distinguished before the path is normalised).
+ */
+function rustUseBinding(argument: SyntaxNode, source: string): ParsedImportBinding | undefined {
+  if (argument.type === 'scoped_use_list' || argument.type === 'use_wildcard') return undefined;
+  const asClause =
+    argument.type === 'use_as_clause'
+      ? argument
+      : argument.namedChildren.find((child) => child.type === 'use_as_clause');
+  if (asClause) {
+    const alias = asClause.namedChildren.filter((child) => child.type === 'identifier').pop();
+    return alias ? { localName: alias.text, importedName: null } : undefined;
+  }
+  const lastSegment = source.split('::').pop()?.trim();
+  return lastSegment ? { localName: lastSegment, importedName: null } : undefined;
 }
 
 // ---------------------------------------------------------------------------

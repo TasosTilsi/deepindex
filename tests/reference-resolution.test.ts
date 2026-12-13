@@ -326,14 +326,74 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('types.ts', 'render')).toMatchObject({ target: render, confidence: 'heuristic' });
   });
 
-  // Accepted limitation (v0.4.0): a receiver-qualified call whose receiver is a
-  // namespace/package name has no derivable type, so it stays unresolved rather than being
-  // name-matched to a same-named free function. These pin that behaviour until the parser
-  // records import aliases; `this`/`self` and annotated receivers still resolve, and
-  // compound types stay unresolved by design.
-  it('leaves a TS namespace-qualified call unresolved', async () => {
+  // Namespace/package-qualified calls resolve through the import binding recorded for the
+  // receiver. The unique exported member of the imported file is `exact`; a missing or
+  // ambiguous member stays unresolved rather than falling through to name matching.
+  it('resolves a TS namespace-qualified call exactly', async () => {
     const repo = await makeRepo({
       'lib.ts': 'export function helper() { return 1; }\n',
+      'use.ts':
+        "import * as lib from './lib.js';\n" +
+        'export function caller() { return lib.helper(); }\n',
+    });
+
+    const helper = repo.symbolId('lib.ts', 'helper');
+    expect(repo.ref('use.ts', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+    const caller = repo.symbolId('use.ts', 'caller');
+    expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
+  });
+
+  it('resolves a Python module-qualified call exactly', async () => {
+    const repo = await makeRepo({
+      'lib.py': 'def helper():\n    return 1\n',
+      'use.py': 'import lib\n\n\ndef caller():\n    return lib.helper()\n',
+    });
+
+    const helper = repo.symbolId('lib.py', 'helper');
+    expect(repo.ref('use.py', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+    const caller = repo.symbolId('use.py', 'caller');
+    expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
+  });
+
+  it('resolves a Rust module-qualified call exactly', async () => {
+    const repo = await makeRepo({
+      'use/lib.rs': 'pub fn helper() -> i32 { 1 }\n',
+      'use.rs': 'mod lib;\n\nfn caller() -> i32 { lib::helper() }\n',
+    });
+
+    const helper = repo.symbolId('use/lib.rs', 'helper');
+    expect(repo.ref('use.rs', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+    const caller = repo.symbolId('use.rs', 'caller');
+    expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
+  });
+
+  it('resolves a Rust aliased module call exactly', async () => {
+    const repo = await makeRepo({
+      'use/lib.rs': 'pub fn helper() -> i32 { 1 }\n',
+      'use.rs': 'use self::lib as l;\n\nfn caller() -> i32 { l::helper() }\n',
+    });
+
+    const helper = repo.symbolId('use/lib.rs', 'helper');
+    expect(repo.ref('use.rs', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+    const caller = repo.symbolId('use.rs', 'caller');
+    expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
+  });
+
+  it('leaves a namespace call unresolved when the imported file has no such member', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export function other() { return 1; }\n',
       'use.ts':
         "import * as lib from './lib.js';\n" +
         'export function caller() { return lib.helper(); }\n',
@@ -347,9 +407,9 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
   });
 
-  it('leaves a Python module-qualified call unresolved', async () => {
+  it('leaves a namespace call unresolved when the member is ambiguous', async () => {
     const repo = await makeRepo({
-      'lib.py': 'def helper():\n    return 1\n',
+      'lib.py': 'def helper():\n    return 1\n\n\ndef helper():\n    return 2\n',
       'use.py': 'import lib\n\n\ndef caller():\n    return lib.helper()\n',
     });
 
@@ -361,18 +421,76 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
   });
 
-  it('leaves a Rust module-qualified call unresolved', async () => {
+  it('leaves a namespace call unresolved when a parameter shadows the alias', async () => {
     const repo = await makeRepo({
-      'lib.rs': 'pub fn helper() -> i32 { 1 }\n',
-      'use.rs': 'mod lib;\n\nfn caller() -> i32 { lib::helper() }\n',
+      'lib.ts': 'export function helper() { return 1; }\n',
+      'use.ts':
+        "import * as lib from './lib.js';\n" +
+        'export function caller(lib: any) { return lib.helper(); }\n',
     });
 
-    expect(repo.ref('use.rs', 'helper')).toMatchObject({
+    expect(repo.ref('use.ts', 'helper')).toMatchObject({
       target: null,
       confidence: 'unresolved',
     });
-    const caller = repo.symbolId('use.rs', 'caller');
+    const caller = repo.symbolId('use.ts', 'caller');
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('records import bindings for namespace, default, Python and Rust aliases', async () => {
+    const repo = await makeRepo({
+      'ns.ts': 'export function helper() { return 1; }\n',
+      'def.ts': 'export function helper() { return 1; }\n',
+      'lib.py': 'def helper():\n    return 1\n',
+      'use/lib.rs': 'pub fn helper() -> i32 { 1 }\n',
+      'use.ts': [
+        "import * as ns from './ns.js';",
+        "import def from './def.js';",
+        'export function caller() { return ns.helper() + def.helper(); }',
+      ].join('\n'),
+      'use.py': 'import lib\n',
+      'use.rs': 'use self::lib as l;\n',
+    });
+
+    const rows = (path: string): Array<{ local_name: string; imported_name: string | null; target: string }> =>
+      repo.db
+        .prepare(
+          `SELECT ib.local_name, ib.imported_name, tf.path AS target
+             FROM import_bindings ib
+             JOIN files tf ON tf.id = ib.target_file_id
+            WHERE ib.file_id = ?
+            ORDER BY ib.local_name`
+        )
+        .all(repo.fileId(path)) as Array<{ local_name: string; imported_name: string | null; target: string }>;
+
+    expect(rows('use.ts')).toEqual([
+      { local_name: 'def', imported_name: 'default', target: 'def.ts' },
+      { local_name: 'ns', imported_name: null, target: 'ns.ts' },
+    ]);
+    expect(rows('use.py')).toEqual([{ local_name: 'lib', imported_name: null, target: 'lib.py' }]);
+    expect(rows('use.rs')).toEqual([
+      { local_name: 'l', imported_name: null, target: 'use/lib.rs' },
+    ]);
+  });
+
+  it('prunes stale import bindings when the import is removed', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export function helper() { return 1; }\n',
+      'use.ts':
+        "import * as lib from './lib.js';\n" +
+        'export function caller() { return lib.helper(); }\n',
+    });
+    const bindings = (): number =>
+      (
+        repo.db
+          .prepare('SELECT COUNT(*) AS c FROM import_bindings WHERE file_id = ?')
+          .get(repo.fileId('use.ts')) as { c: number }
+      ).c;
+    expect(bindings()).toBe(1);
+
+    repo.write('use.ts', "import { helper } from './lib.js';\nexport function caller() { return helper(); }\n");
+    await buildGraph(repo.db, repo.dir);
+    expect(bindings()).toBe(0);
   });
 
   it('emits extends and implements edges', async () => {
@@ -870,10 +988,10 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('a.rs', 'render')).toMatchObject({ target: null, confidence: 'unresolved' });
   });
 
-  // Construction/JSX final members now record their qualifier as `receiver`, so
-  // the receiver branch leaves them unresolved when that qualifier has no
-  // derivable type instead of binding an unrelated same-named local.
-  it('leaves a namespaced construction with no derivable receiver type unresolved', async () => {
+  // Construction/JSX final members now record their qualifier as `receiver`; the import
+  // binding rule resolves the imported file's member exactly, even when a same-named local
+  // class exists in the importing file.
+  it('resolves a namespaced construction exactly', async () => {
     const repo = await makeRepo({
       'lib.ts': 'export class Widget {}\n',
       'use.ts': [
@@ -883,13 +1001,14 @@ describe('deterministic reference resolution', () => {
       ].join('\n'),
     });
 
+    const imported = repo.symbolId('lib.ts', 'Widget');
     expect(repo.ref('use.ts', 'Widget')).toMatchObject({
-      target: null,
-      confidence: 'unresolved',
+      target: imported,
+      confidence: 'exact',
     });
   });
 
-  it('leaves a namespaced JSX member with no derivable receiver type unresolved', async () => {
+  it('resolves a namespaced JSX member exactly', async () => {
     const repo = await makeRepo({
       'lib.js': 'export class Widget {}\n',
       'use.jsx': [
@@ -899,9 +1018,10 @@ describe('deterministic reference resolution', () => {
       ].join('\n'),
     });
 
+    const imported = repo.symbolId('lib.js', 'Widget');
     expect(repo.ref('use.jsx', 'Widget')).toMatchObject({
-      target: null,
-      confidence: 'unresolved',
+      target: imported,
+      confidence: 'exact',
     });
   });
 

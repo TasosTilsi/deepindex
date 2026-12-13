@@ -152,6 +152,49 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
+  it('forces one re-parse when a v9 store predates import binding extraction', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
+    const dbPath = join(repo, '.deepindex.db');
+    try {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(
+        join(repo, 'src', 'lib.ts'),
+        'export function helper() { return 1; }\n'
+      );
+      writeFileSync(
+        join(repo, 'src', 'use.ts'),
+        "import * as lib from './lib.js';\nexport function caller() { return lib.helper(); }\n"
+      );
+
+      const written = initDb(dbPath);
+      await buildGraph(written, repo);
+      // Simulate a store written at user_version 9 by a build that did not record import
+      // bindings: the table is empty and no backfill marker exists yet.
+      written.exec('DELETE FROM import_bindings');
+      written
+        .prepare("DELETE FROM metadata WHERE key = 'import_bindings_extracted_at'")
+        .run();
+      expect(written.pragma('user_version', { simple: true })).toBe(9);
+      written.close();
+
+      const reopened = initDb(dbPath);
+      const forced = await buildGraph(reopened, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+
+      const rows = reopened
+        .prepare('SELECT local_name, imported_name FROM import_bindings')
+        .all() as Array<{ local_name: string; imported_name: string | null }>;
+      expect(rows).toContainEqual({ local_name: 'lib', imported_name: null });
+
+      // Backfill happens once: the marker is written and the next pass is incremental.
+      const incremental = await buildGraph(reopened, repo);
+      expect(incremental.fileCount).toBe(0);
+      reopened.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it('cascades local bindings when their symbol or file is deleted', () => {
     const db = initDb(':memory:');
     try {

@@ -120,11 +120,11 @@
 - Parser extracts `import * as ns`, default imports, Python `import mod`, and Rust `use ... as ns`; build inserts bindings.
 - `resolveReferences`: for a ref with `ref.receiver` and no derivable type, look up `import_bindings(file_id, local_name=receiver)`, then resolve the unique exported member `ref.name` in `target_file_id` as `exact`; otherwise unresolved.
 
-- [ ] **Step 1: Write failing tests** — TS `import * as lib; lib.helper()`, Python `import lib; lib.helper()`, Rust `use lib; lib::helper()` resolve `exact`; an ambiguous/missing member stays unresolved.
-- [ ] **Step 2: Run them** — expect current unresolved.
-- [ ] **Step 3: Implement** the v9 table, binding extraction, and resolver branch. Remove the “known limitation” wording.
-- [ ] **Step 4: Run focused + full suite.**
-- [ ] **Step 5: Commit.**
+- [x] **Step 1: Write failing tests** — TS `import * as lib; lib.helper()`, Python `import lib; lib.helper()`, Rust `use lib; lib::helper()` resolve `exact`; an ambiguous/missing member stays unresolved.
+- [x] **Step 2: Run them** — expected current unresolved, confirmed RED.
+- [x] **Step 3: Implement** the v9 table, binding extraction, and resolver branch. Removed the “known limitation” wording. A store already at `user_version = 9` with an empty `import_bindings` table is forced through one re-parse (metadata marker `import_bindings_extracted_at`), so the backfill happens without a second schema bump.
+- [x] **Step 4: Run focused + full suite.**
+- [x] **Step 5: Commit.**
 
 ---
 

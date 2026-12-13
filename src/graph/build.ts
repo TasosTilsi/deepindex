@@ -17,8 +17,10 @@ import { goImportIsInModule, goModulePath } from './go-resolve.js';
 import { REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
 import {
   buildReferenceEdges,
+  deleteImportBindingsForFile,
   deleteLocalBindingsForFile,
   deleteRefsForFile,
+  insertImportBindings,
   insertLocalBindings,
   insertReferences,
   resolveReferences,
@@ -46,6 +48,11 @@ export interface BuildOptions {
  *  absence means a store can carry file rows with no occurrences (an upgrade, or an interrupted
  *  build), which the name-set comparison alone cannot detect. */
 const REFERENCES_EXTRACTED_KEY = 'references_extracted_at';
+
+/** Metadata marker: import bindings have been extracted for the store's current file set.
+ *  A v9 store written before binding extraction has the table but no marker and no rows, so
+ *  the next build must re-parse once to fill it. */
+const IMPORT_BINDINGS_EXTRACTED_KEY = 'import_bindings_extracted_at';
 
 /** Reference kinds retained regardless of the final symbol-name set. Must match the
  *  parser's `NON_FILTERABLE_KINDS`: calls and heritage are always useful to resolve. */
@@ -152,6 +159,14 @@ export async function buildGraph(
     console.error(
       'deepindex: the index schema changed — re-parsing every file once so stored classifications match the current code'
     );
+  } else if (needsImportBindingBackfill(db)) {
+    // A store already at user_version 9 (written before import bindings were recorded) has
+    // an empty import_bindings table and no marker. The hash cache would skip every file, so
+    // force one pass; the marker written below makes the following build incremental again.
+    reparseRequired = true;
+    console.error(
+      'deepindex: import bindings are missing — re-parsing every file once so namespace/package calls resolve'
+    );
   }
   const changedFiles: string[] = [];
   // Files whose reference extraction hit the parser's per-file cap. Reported once at
@@ -226,6 +241,9 @@ export async function buildGraph(
     deleteLocalBindingsForFile(db, fileId);
     deleteSymbolsForFile.run(fileId);
     deleteImportsForFile.run(fileId);
+    // Import bindings reference the file row and the target file row, neither of which the
+    // re-parse deletes, so CASCADE does not fire here; prune them explicitly.
+    deleteImportBindingsForFile(db, fileId);
     // CASCADE only fires when the file row is removed, not on re-parse, so
     // stale sql_queries/query_tables rows would accumulate across rebuilds.
     deleteQueriesForFile.run(fileId);
@@ -292,6 +310,11 @@ export async function buildGraph(
         const targetRow = getFileByPath.get(resolved) as { id: number } | undefined;
         if (targetRow) {
           insertImport.run(fileId, imp.source, targetRow.id, 1, 0);
+          // Store the local names this import introduces (namespace/default/module aliases)
+          // so the resolver can turn `lib.helper()` into an exact member edge.
+          if (imp.bindings && imp.bindings.length > 0) {
+            insertImportBindings(db, fileId, targetRow.id, imp.bindings);
+          }
         } else {
           // Resolved to a path the walk did not index: we cannot link it, so it counts
           // as broken rather than silently disappearing.
@@ -392,6 +415,10 @@ export async function buildGraph(
   // Do not mark a transient empty walk: nothing was extracted, so a later populated build must
   // still be able to sweep.
   if (files.length > 0) markReferencesExtracted(db);
+  // Extraction completed (including the forced backfill pass above): record it so the next
+  // open does not re-parse again. Guard the transient empty walk exactly like the reference
+  // marker: marking it there would strand a populated store with empty bindings forever.
+  if (files.length > 0) markImportBindingsExtracted(db);
 
   // Build edges: for each import that resolved, link source file's first symbol
   // to each exported symbol of target file. Cheap approximation of symbol-level
@@ -593,6 +620,40 @@ function markReferencesExtracted(db: Database.Database): void {
     );
   } catch {
     // nothing to mark
+  }
+}
+
+/** Whether a store needs the one-time import-binding backfill: it has files but no binding
+ *  rows and no marker recording that extraction ran. A fresh store has no files yet, and a
+ *  repository with no namespace imports legitimately keeps the table empty — the marker is
+ *  what stops either case from re-parsing on every build. */
+function needsImportBindingBackfill(db: Database.Database): boolean {
+  const hasMarker = (): boolean => {
+    try {
+      return Boolean(
+        db.prepare('SELECT value FROM metadata WHERE key = ?').get(IMPORT_BINDINGS_EXTRACTED_KEY)
+      );
+    } catch {
+      // No metadata table: no marker can be read, so treat it as absent.
+      return false;
+    }
+  };
+  if (hasMarker()) return false;
+  const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
+  if (files.c === 0) return false;
+  const bindings = db.prepare('SELECT COUNT(*) AS c FROM import_bindings').get() as { c: number };
+  return bindings.c === 0;
+}
+
+/** Record that import bindings were extracted. Best-effort, like the reference marker. */
+function markImportBindingsExtracted(db: Database.Database): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      IMPORT_BINDINGS_EXTRACTED_KEY,
+      String(Date.now())
+    );
+  } catch {
+    // no metadata table: nothing to mark
   }
 }
 

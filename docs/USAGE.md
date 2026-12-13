@@ -110,7 +110,8 @@ dropped from `byDepth` by the cap), `affectedFilesTotal`, `affectedTestsTotal`, 
 
 Each resolved link is labelled:
 
-- **`exact`** — same-file definition, or a definition reached through a resolved import.
+- **`exact`** — same-file definition, a definition reached through a resolved import, or a
+  namespace/module-qualified member (`import * as lib; lib.helper()`).
 - **`heuristic`** — a unique global name, or a receiver-based method match. Plausible, not
   proven.
 - **`unresolved`** — no safe target. Stored, but never returned as a caller. A
