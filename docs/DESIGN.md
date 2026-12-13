@@ -4,7 +4,7 @@
 
 DeepIndex is a **context engineering framework** for AI coding harnesses. It turns a repository into a persistent, queryable, self-repairing knowledge store. The core idea: **deterministic-first, LLM-optional** — all indexing and retrieval works without an LLM; LLM is configurable enrichment only.
 
-The system is built around a **single SQLite database** (schema v8) that holds four interlinked knowledge layers:
+The system is built around a **single SQLite database** (schema v9) that holds four interlinked knowledge layers:
 
 1. **Symbol/import/reference graph** — what the code is, where it is used, and what calls what.
 2. **Data-flow graph** — how data moves through the code.
@@ -32,7 +32,7 @@ The system is built around a **single SQLite database** (schema v8) that holds f
         └───────────────┴──────────┬───────────┴────────────────┘
                                    │
                           ┌────────▼────────┐
-                          │   SQLite (v8)   │
+                          │   SQLite (v9)   │
                           │  one .db store  │
                           └─────────────────┘
 ```
@@ -50,7 +50,7 @@ The system is built around a **single SQLite database** (schema v8) that holds f
 
 ---
 
-## Data Model (SQLite schema v8)
+## Data Model (SQLite schema v9)
 
 ### Symbol/import/reference graph
 - **`files`** — repo-relative path (unique), sha256 hash, mtime, size, language, `checked_at` (monotonic freshness).
@@ -103,7 +103,7 @@ Built from `symbol_refs` + `edges`; every surface shares the same read-only quer
 - **Query** — `findSymbols`, `symbolContext`, `callers`, `callees`, `callPath`.
 - **Analysis** — `impact` (direct/transitive callers, affected files/tests, breaking-change signal), `testsFor`, `deadCode`, `findCycles` (Tarjan SCC over resolved imports), `hotspots`, `architecture`, `coChange`, `similarSymbols`. `breakingChange` is computed without consulting confidence: `likely` for an exported symbol with a caller in another module; `possible` for an exported symbol with only same-module callers or no callers at all; `unlikely` for an unexported symbol. Confidence is reported separately in `impact.confidence`. Modules use the **first two path segments** (`.` for root files). `hotspots.score = fanIn × complexity × (1 + churn)`. Dead-code findings exclude entry points and files nothing imports, and cannot see dynamic/reflective use; re-export barrels can produce false positives.
 - **Paging** — `usages`, `callers`, `callees`, `testsFor`, `deadCode`, `hotspots`, `similarSymbols`, `coChange`, and `fileHistory` return `Page<T> = { total, items, omitted }`. `omitted` counts every matching row not on this page, including rows before `offset`; it is `total − items.length`. `findSymbols` returns `SymbolDef[]`, `findCycles` returns `CycleReport[]`, `impact`/`architecture`/`symbolHistory` return report objects, and `explain.definitions` is an array. Unpaged report arrays are capped at **200** entries: `impact.directCallers`, the flattened `impact.transitiveCallers.byDepth`, `impact.affectedFiles`, `impact.affectedTests`, and `symbolContext.definitions`. Truthful counts accompany them (`directCallersTotal`, `transitiveCallers.total` with `omitted`, `affectedFilesTotal`, `affectedTestsTotal`, `definitionsTotal`). MCP `find_symbol` and `impact` are not paged but keep these caps.
-- **History** — `symbolHistory` uses `git log -L` over the indexed span only while that file's stored hash equals `HEAD:<path>` and the repo is not shallow; a hash mismatch for the file (dirty edit, index behind HEAD, moved symbol) or a shallow/non-git repo degrades to indexed file-level history (`confidence: 'file-level'`). Unrelated dirty files do not affect it. `authors`/`firstSeen`/`lastChanged` describe the full known history, not the returned page. `explain` asks for 10 commits by default.
+- **History** — `symbolHistory` uses `git log -L` over the indexed span only while that file's stored hash matches the blob at `HEAD:<path>` and the repo is not shallow. The indexed path is rebased from the repo root onto the git top level, so a checkout indexed from a subdirectory still matches; when the digest differs only because of a clean filter (e.g. `autocrlf` stores LF in the blob but the checkout is CRLF), the file counts as matching if `git diff --quiet HEAD -- <path>` reports it clean and the stored hash still matches the on-disk bytes. A genuine mismatch for the file (dirty edit, index behind HEAD, moved symbol) or a shallow/non-git repo degrades to indexed file-level history (`confidence: 'file-level'`). Unrelated dirty files do not affect it. `authors`/`firstSeen`/`lastChanged` describe the full known history, not the returned page. `explain` asks for 10 commits by default.
 - **Explain** — fixed section order, history on by default, snippets off by default. Budget is approximated as `chars / 4`, default 4,000, hard cap 20,000. The mandatory skeleton is measured first and may exceed a tiny budget; `budget.usedTokens` is the real serialized cost excluding the `budget` field, and `budget.dropped` records per-section cuts. `truncated` is true when any section was cut or the skeleton alone is over budget.
 - **Pruning** — the walk is authoritative. A zero-file walk is refused, and a walk that would remove more than 75% of a store of at least 20 files is refused with a warning (partial/transient walks must not wipe the index).
 
@@ -154,7 +154,7 @@ The project was built in 9 GSD phases:
 | 6 | Merge: Unified Interfaces (MCP, hooks, CLI/HTTP) |
 | 7 | UI Dashboard |
 | 8 | Semantic retrieval & embeddings (hybrid search) |
-| 9 | Reference graph & code intelligence (schema v8, 0.4.0) |
+| 9 | Reference graph & code intelligence (schema v9, 0.4.0) |
 
 ---
 

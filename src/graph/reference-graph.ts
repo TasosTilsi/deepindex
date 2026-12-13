@@ -9,7 +9,7 @@ const BIT_MASKS: readonly bigint[] = Array.from(
 );
 
 /**
- * Persistence for the reference graph (schema v8).
+ * Persistence for the reference graph (schema v9).
  *
  * Task 1.3 stores occurrences unresolved: call targets and plain usages are written
  * with `target_symbol_id = NULL` and `confidence = 'unresolved'`. A later task resolves
@@ -576,9 +576,11 @@ function findReceiverMethod(
 
   const language = languageByFile.get(type.file_id);
   if (language === 'go') {
+    // Go declares methods outside the struct, so the type's file is the narrowest stored
+    // scope. Only a genuine `method_declaration` member may satisfy a receiver call: a
+    // same-named package-level function is a different kind and must not bind (Important 2).
     const methods = candidates.filter((symbol) => symbol.kind === 'method');
-    const pool = methods.length > 0 ? methods : candidates;
-    return pool.length === 1 ? pool[0]! : null;
+    return methods.length === 1 ? methods[0]! : null;
   }
 
   // Rust's `impl` container is keyed by the implemented type's base name, so it shares

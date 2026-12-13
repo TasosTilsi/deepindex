@@ -68,6 +68,8 @@ export interface ParsedReference {
 export interface ParseOptions {
   /** Hard cap on emitted occurrences; truncation is reported. Defaults to 20_000. */
   maxReferences?: number;
+  /** Hard cap on emitted parameter/local bindings; truncation is reported. Defaults to 20_000. */
+  maxBindings?: number;
   /**
    * Names to keep for plain `reference`/`type` occurrences. Calls, constructions, JSX,
    * extends and implements are always kept so an incremental build retains unchanged
@@ -85,6 +87,8 @@ export interface ParseResult {
   referencesTruncated: boolean;
   /** Parameter/local binding names, owned by the symbol whose body declares them (v9). */
   bindings: ParsedBinding[];
+  /** Whether the per-file binding cap was hit. */
+  bindingsTruncated: boolean;
 }
 
 /**
@@ -103,7 +107,14 @@ export interface ParsedBinding {
 }
 
 function emptyParseResult(): ParseResult {
-  return { symbols: [], imports: [], references: [], referencesTruncated: false, bindings: [] };
+  return {
+    symbols: [],
+    imports: [],
+    references: [],
+    referencesTruncated: false,
+    bindings: [],
+    bindingsTruncated: false,
+  };
 }
 
 let _initPromise: Promise<void> | null = null;
@@ -197,9 +208,14 @@ export async function parseFile(
     }
 
     const bindings: ParsedBinding[] = [];
-    collectBindings(tree.rootNode, symbols, bindings);
+    const bindingsTruncated = collectBindings(
+      tree.rootNode,
+      symbols,
+      bindings,
+      opts.maxBindings ?? 20_000
+    );
 
-    return { symbols, imports, references, referencesTruncated, bindings };
+    return { symbols, imports, references, referencesTruncated, bindings, bindingsTruncated };
   } catch (e) {
     // Missing grammar (e.g. a language whose .wasm isn't vendored) is not an
     // error — skip the file silently. Real parse errors are logged. `strict`
@@ -1406,8 +1422,22 @@ function isBindingName(node: SyntaxNode): boolean {
     return node.type === 'type_identifier' || sameNode(parent.childForFieldName('name'), node);
   }
 
-  // Parameter bindings (Python plain `parameter`, annotated/default forms; Java/Go forms).
-  if (parent.type === 'parameters' && node.type === 'identifier') return true;
+  // Parameter bindings (JS/JSX bare identifiers, Python plain `parameter`, annotated/default
+  // forms; Java/Go forms). A single-parameter arrow function has no parameter-list wrapper:
+  // the grammar exposes the identifier directly as the `parameter` field.
+  if (
+    (parent.type === 'parameters' || parent.type === 'formal_parameters') &&
+    node.type === 'identifier'
+  ) {
+    return true;
+  }
+  if (parent.type === 'arrow_function' && sameNode(parent.childForFieldName('parameter'), node)) {
+    return true;
+  }
+  if (parent.type === 'parameter_declaration' && parent.childForFieldName('declarator') === null) {
+    // Go groups names before one type: `a, b int` exposes only `a` through the `name` field.
+    return isLeadingIdentifierOf(node, parent);
+  }
   if (
     parent.type === 'formal_parameter' ||
     parent.type === 'parameter_declaration' ||
@@ -1467,8 +1497,12 @@ function isBindingName(node: SyntaxNode): boolean {
   }
 
   // Local/global declarations. Patterns are handled above.
-  if (parent.type === 'variable_declarator' || parent.type === 'var_spec') {
+  if (parent.type === 'variable_declarator') {
     return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'var_spec') {
+    // Go groups names before one type/initializer: `var a, b int`, `var r, s = 1, 2`.
+    return isLeadingIdentifierOf(node, parent);
   }
   // Python annotated assignment (`s: Service = ...`) is a declaration.
   if (parent.type === 'assignment') {
@@ -1523,6 +1557,7 @@ const BINDING_NAME_NODE_TYPES: ReadonlySet<string> = new Set([
 /** Parameter lists whose direct identifier children are the bound names. */
 const DIRECT_PARAMETER_LISTS: ReadonlySet<string> = new Set([
   'parameters',
+  'formal_parameters', // JS/JSX function and parenthesized arrow parameters
   'method_parameters', // Ruby
   'block_parameters', // Ruby `|x|`
   'lambda_parameters',
@@ -1645,7 +1680,12 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   const parent = node.parent;
   if (!parent) return false;
 
-  // Python/Ruby bare parameter lists hold identifier children directly.
+  // A single-parameter arrow function binds the identifier directly as the `parameter`
+  // field, with no parameter-list wrapper.
+  if (parent.type === 'arrow_function') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  // Python/Ruby/JS bare parameter lists hold identifier children directly.
   if (DIRECT_PARAMETER_LISTS.has(parent.type)) return true;
   if (PARAMETER_BINDING_NODE_TYPES.has(parent.type)) return isParameterBinding(node, parent);
 
@@ -1710,6 +1750,46 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   return false;
 }
 
+/** A symbol candidate indexed by the source lines its span covers. */
+interface BindingLineCandidate {
+  index: number;
+  span: number;
+  nameLine: number;
+  nameStartCol: number;
+}
+
+/**
+ * Line -> every symbol whose span covers that line, built once per file. Binding
+ * attribution then costs O(candidates on the binding's own line) instead of scanning
+ * every symbol for every binding.
+ */
+function buildBindingSymbolIndex(
+  symbols: readonly ParsedSymbol[]
+): Array<BindingLineCandidate[] | undefined> {
+  let maxLine = -1;
+  for (const symbol of symbols) if (symbol.endLine > maxLine) maxLine = symbol.endLine;
+  if (maxLine < 0) return [];
+
+  const byLine: Array<BindingLineCandidate[] | undefined> = new Array(maxLine + 1);
+  for (let index = 0; index < symbols.length; index++) {
+    const symbol = symbols[index]!;
+    const candidate: BindingLineCandidate = {
+      index,
+      span: symbol.endLine - symbol.startLine,
+      nameLine: symbol.nameLine,
+      nameStartCol: symbol.nameStartCol,
+    };
+    const start = Math.max(0, symbol.startLine);
+    const end = Math.min(maxLine, symbol.endLine);
+    for (let line = start; line <= end; line++) {
+      const list = byLine[line];
+      if (list) list.push(candidate);
+      else byLine[line] = [candidate];
+    }
+  }
+  return byLine;
+}
+
 /**
  * Innermost symbol whose span contains the binding, with the declaration's own
  * symbol excluded (a local `const helper` must be attributed to its enclosing
@@ -1718,58 +1798,70 @@ function isLocalBindingName(node: SyntaxNode): boolean {
  * or before the binding on that row (so two declarations sharing a line do not
  * capture each other's parameters); fall back to the tightest span.
  */
-function enclosingSymbolIndex(node: SyntaxNode, symbols: readonly ParsedSymbol[]): number {
+function enclosingSymbolIndex(
+  node: SyntaxNode,
+  byLine: ReadonlyArray<BindingLineCandidate[] | undefined>
+): number {
   const row = node.startPosition.row;
   const col = node.startPosition.column;
-  const candidates: number[] = [];
-  for (let i = 0; i < symbols.length; i++) {
-    const symbol = symbols[i]!;
-    if (row < symbol.startLine || row > symbol.endLine) continue;
-    if (symbol.nameLine === row + 1 && symbol.nameStartCol === col) continue;
-    candidates.push(i);
-  }
+  const candidates = byLine[row];
+  if (!candidates || candidates.length === 0) return -1;
 
-  const isInnermost = (index: number, best: number): boolean => {
-    if (best < 0) return true;
-    const candidate = symbols[index]!;
-    const current = symbols[best]!;
-    const span = candidate.endLine - candidate.startLine;
-    const bestSpan = current.endLine - current.startLine;
-    if (span !== bestSpan) return span < bestSpan;
-    if (candidate.nameLine !== current.nameLine) return candidate.nameLine > current.nameLine;
-    return candidate.nameStartCol > current.nameStartCol;
+  const isOwnDeclaration = (candidate: BindingLineCandidate): boolean =>
+    candidate.nameLine === row + 1 && candidate.nameStartCol === col;
+
+  const isInnermost = (
+    candidate: BindingLineCandidate,
+    best: BindingLineCandidate | undefined
+  ): boolean => {
+    if (!best) return true;
+    if (candidate.span !== best.span) return candidate.span < best.span;
+    if (candidate.nameLine !== best.nameLine) return candidate.nameLine > best.nameLine;
+    return candidate.nameStartCol > best.nameStartCol;
   };
 
-  let best = -1;
-  for (const index of candidates) {
-    const symbol = symbols[index]!;
+  let best: BindingLineCandidate | undefined;
+  for (const candidate of candidates) {
+    if (isOwnDeclaration(candidate)) continue;
     const precedes =
-      symbol.nameLine < row + 1 ||
-      (symbol.nameLine === row + 1 && symbol.nameStartCol <= col);
-    if (precedes && isInnermost(index, best)) best = index;
+      candidate.nameLine < row + 1 ||
+      (candidate.nameLine === row + 1 && candidate.nameStartCol <= col);
+    if (precedes && isInnermost(candidate, best)) best = candidate;
   }
-  if (best < 0) {
-    for (const index of candidates) {
-      if (isInnermost(index, best)) best = index;
+  if (!best) {
+    for (const candidate of candidates) {
+      if (isOwnDeclaration(candidate)) continue;
+      if (isInnermost(candidate, best)) best = candidate;
     }
   }
-  return best;
+  return best ? best.index : -1;
 }
 
-/** Collect every parameter/local binding, owned by its innermost enclosing symbol. */
+/**
+ * Collect every parameter/local binding, owned by its innermost enclosing symbol.
+ * Returns whether the per-file `max` cap was reached; traversal stops there, mirroring
+ * the reference extractor's cap.
+ */
 function collectBindings(
   root: SyntaxNode,
   symbols: readonly ParsedSymbol[],
-  out: ParsedBinding[]
-): void {
+  out: ParsedBinding[],
+  max: number
+): boolean {
+  const byLine = buildBindingSymbolIndex(symbols);
   const seen = new Set<string>();
-  const visit = (node: SyntaxNode): void => {
+  let truncated = false;
+  const visit = (node: SyntaxNode): boolean => {
     // `_` is a discard (Go), never a name a call can refer to.
     if (node.text !== '_' && isLocalBindingName(node)) {
-      const symbolIndex = enclosingSymbolIndex(node, symbols);
+      const symbolIndex = enclosingSymbolIndex(node, byLine);
       if (symbolIndex >= 0) {
         const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
         if (!seen.has(key)) {
+          if (out.length >= max) {
+            truncated = true;
+            return false;
+          }
           seen.add(key);
           out.push({
             name: node.text,
@@ -1780,9 +1872,13 @@ function collectBindings(
         }
       }
     }
-    for (const child of node.namedChildren) visit(child);
+    for (const child of node.namedChildren) {
+      if (!visit(child)) return false;
+    }
+    return true;
   };
   visit(root);
+  return truncated;
 }
 
 /**

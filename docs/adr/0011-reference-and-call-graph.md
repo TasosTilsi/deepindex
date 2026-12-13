@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-12
-- **Release:** 0.4.0 (schema v8)
+- **Release:** 0.4.0 (schema v9)
 
 ## Context
 

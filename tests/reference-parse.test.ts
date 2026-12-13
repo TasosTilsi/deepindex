@@ -112,6 +112,13 @@ describe('method symbols', () => {
     expect(method.exported).toBe(false);
   });
 
+  it('distinguishes a Go free function from a receiver method', async () => {
+    const src = 'package main\n\ntype T struct{}\n\nfunc free() {}\nfunc (t T) Meth() {}\n';
+    const { symbols } = await parseFile('a.go', src, '.go');
+    expect(symbols.find((s) => s.name === 'free')!.kind).toBe('function');
+    expect(symbols.find((s) => s.name === 'Meth')!.kind).toBe('method');
+  });
+
   it('captures a Go method and applies the capitalisation rule', async () => {
     const src = 'package main\n\ntype T struct{}\n\nfunc (t T) Do() {}\nfunc (t T) hidden() {}\n';
     const { symbols } = await parseFile('a.go', src, '.go');
@@ -817,6 +824,76 @@ describe('parameter and local binding collection', () => {
       expect.arrayContaining(['a', 'helper', 'xs', 'p', 'q', 'r', 's', 'item'])
     );
     expect(names).not.toContain('_');
+  });
+
+  it('treats JS/JSX function and arrow parameters as bindings', async () => {
+    for (const ext of ['.js', '.jsx']) {
+      const { references, bindings } = await parseFile(
+        `a${ext}`,
+        [
+          'function caller(shadowFn) { return shadowFn(); }',
+          'const paren = (arrowFn) => arrowFn();',
+          'const bare = single => single();',
+        ].join('\n'),
+        ext
+      );
+      const names = bindings.map((binding) => binding.name);
+      expect(names, ext).toEqual(expect.arrayContaining(['shadowFn', 'arrowFn', 'single']));
+
+      // Only the three calls remain: the declaration-position identifiers are bindings.
+      const parameterRefs = references.filter((ref) =>
+        ['shadowFn', 'arrowFn', 'single'].includes(ref.name)
+      );
+      expect(parameterRefs, ext).toHaveLength(3);
+      expect(parameterRefs.every((ref) => ref.kind === 'call'), ext).toBe(true);
+    }
+  });
+
+  it('excludes every name of grouped Go parameters and var specs as references', async () => {
+    const { references } = await parseFile(
+      'a.go',
+      [
+        'package main',
+        '',
+        'func helper() {}',
+        '',
+        'func caller(a, helper int) {',
+        '\tvar p, q int',
+        '\tp = q',
+        '}',
+        '',
+      ].join('\n'),
+      '.go'
+    );
+
+    // `helper` is a grouped parameter name and `q` the second var name: neither is a
+    // usage at its declaration position. `p = q` keeps the later `q` as a real reference.
+    expect(references.filter((ref) => ref.name === 'helper')).toHaveLength(0);
+    const qRefs = references.filter((ref) => ref.name === 'q');
+    expect(qRefs).toHaveLength(1);
+    expect(qRefs[0]).toMatchObject({ startLine: 7, kind: 'reference' });
+  });
+
+  it('stops at maxBindings and flags truncation', async () => {
+    const { bindings, bindingsTruncated } = await parseFile(
+      'a.js',
+      'function f(a, b, c, d, e) { return a + b + c + d + e; }',
+      '.js',
+      { maxBindings: 2 }
+    );
+    expect(bindings).toHaveLength(2);
+    expect(bindingsTruncated).toBe(true);
+  });
+
+  it('does not flag binding truncation when the cap is exactly met', async () => {
+    const { bindings, bindingsTruncated } = await parseFile(
+      'a.js',
+      'function f(a, b) { return a + b; }',
+      '.js',
+      { maxBindings: 2 }
+    );
+    expect(bindings).toHaveLength(2);
+    expect(bindingsTruncated).toBe(false);
   });
 
   it('collects Rust for/if-let/match bindings without constants or variants', async () => {

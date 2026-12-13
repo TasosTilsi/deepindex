@@ -195,6 +195,50 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
+  it('forces one re-parse when a v9 store predates the Go function-kind change', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
+    const dbPath = join(repo, '.deepindex.db');
+    try {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(
+        join(repo, 'src', 'main.go'),
+        'package main\n\ntype Service struct{}\n\nfunc Run() {}\n\nfunc caller(s Service) { s.Run() }\n'
+      );
+
+      const written = initDb(dbPath);
+      await buildGraph(written, repo);
+      // Simulate a store written before the kind change: the free function is stored as a
+      // `method`, which the new Go receiver rule would treat as a genuine member.
+      written
+        .prepare("UPDATE symbols SET kind = 'method' WHERE name = 'Run'")
+        .run();
+      written
+        .prepare("DELETE FROM metadata WHERE key = 'go_function_kind_reparsed_at'")
+        .run();
+      expect(written.pragma('user_version', { simple: true })).toBe(9);
+      written.close();
+
+      const reopened = initDb(dbPath);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(9);
+      const forced = await buildGraph(reopened, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+
+      const kind = (
+        reopened.prepare("SELECT kind FROM symbols WHERE name = 'Run'").get() as {
+          kind: string;
+        }
+      ).kind;
+      expect(kind).toBe('function');
+
+      // The marker is written, so the next pass is incremental again.
+      const incremental = await buildGraph(reopened, repo);
+      expect(incremental.fileCount).toBe(0);
+      reopened.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it('re-parses when the backfill marker is absent even though some bindings exist', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
     const dbPath = join(repo, '.deepindex.db');

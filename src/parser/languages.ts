@@ -1,6 +1,7 @@
 export type NormalizedKind =
   | 'class'
   | 'method'
+  | 'function'
   | 'interface'
   | 'type'
   | 'enum'
@@ -158,7 +159,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       // name field of its own.
       'type_spec': 'type',
       'type_alias': 'type',
-      'function_declaration': 'method',
+      // A package-level function is not a receiver method. Keeping the kinds distinct is
+      // what lets receiver resolution refuse a same-named free function (Important 2).
+      'function_declaration': 'function',
       // Methods with a receiver (`func (t T) M()`) are `method_declaration`.
       'method_declaration': 'method',
     },

@@ -54,6 +54,12 @@ const REFERENCES_EXTRACTED_KEY = 'references_extracted_at';
  *  the next build must re-parse once to fill it. */
 const IMPORT_BINDINGS_EXTRACTED_KEY = 'import_bindings_extracted_at';
 
+/** Metadata marker: Go `function_declaration` symbols were re-parsed after they changed
+ *  kind from `method` to `function`. A v9 store written before that change holds free
+ *  functions classified as methods, which the receiver rule would treat as genuine
+ *  members, so the next build must re-parse once to correct the stored kinds. */
+const GO_FUNCTION_KIND_REPARSED_KEY = 'go_function_kind_reparsed_at';
+
 /** Reference kinds retained regardless of the final symbol-name set. Must match the
  *  parser's `NON_FILTERABLE_KINDS`: calls and heritage are always useful to resolve. */
 const NON_FILTERABLE_KINDS: ReadonlySet<string> = new Set([
@@ -167,11 +173,19 @@ export async function buildGraph(
     console.error(
       'deepindex: import bindings are missing — re-parsing every file once so namespace/package calls resolve'
     );
+  } else if (needsGoFunctionKindReparse(db)) {
+    // A v9 store written before Go functions stopped being classified as methods would keep
+    // those rows forever; the receiver rule would then treat a package function as a member.
+    reparseRequired = true;
+    console.error(
+      'deepindex: Go function kinds changed — re-parsing every file once so receiver calls do not bind package functions'
+    );
   }
   const changedFiles: string[] = [];
-  // Files whose reference extraction hit the parser's per-file cap. Reported once at
-  // the end of the build rather than per file.
+  // Files whose reference or binding extraction hit the parser's per-file cap. Reported
+  // once at the end of the build rather than per file.
   const truncatedReferenceFiles = new Set<string>();
+  const truncatedBindingFiles = new Set<string>();
   const needsParse: Array<{ relPath: string; fileId: number; content: string; absPath: string; ext: string }> = [];
   // References are extracted unfiltered during the parse pass and inserted only after the
   // final symbol-name set exists, so a fresh/forced build never reparses just to filter.
@@ -248,12 +262,16 @@ export async function buildGraph(
     // stale sql_queries/query_tables rows would accumulate across rebuilds.
     deleteQueriesForFile.run(fileId);
 
-    const { symbols, imports, references, referencesTruncated, bindings } = await parseFile(
-      absPath,
-      content,
-      ext
-    );
+    const {
+      symbols,
+      imports,
+      references,
+      referencesTruncated,
+      bindings,
+      bindingsTruncated,
+    } = await parseFile(absPath, content, ext);
     if (referencesTruncated) truncatedReferenceFiles.add(relPath);
+    if (bindingsTruncated) truncatedBindingFiles.add(relPath);
     // Capture inserted symbol ids so @req annotations, reference attribution and
     // fingerprints can link back to them.
     const insertedSymbols: {
@@ -406,7 +424,13 @@ export async function buildGraph(
   const referencesExtracted = hasReferencesMarker(db);
 
   if (!allParsed && (namesChanged || !referencesExtracted)) {
-    const sweepTruncated = await sweepReferences(db, files, absRoot, namesAfter);
+    const sweepTruncated = await sweepReferences(
+      db,
+      files,
+      absRoot,
+      namesAfter,
+      truncatedBindingFiles
+    );
     for (const relPath of sweepTruncated) truncatedReferenceFiles.add(relPath);
     console.error(
       `deepindex: ${
@@ -419,6 +443,11 @@ export async function buildGraph(
       `deepindex: reference extraction truncated in ${truncatedReferenceFiles.size} file(s) (20,000 cap)`
     );
   }
+  if (truncatedBindingFiles.size > 0) {
+    console.error(
+      `deepindex: binding extraction truncated in ${truncatedBindingFiles.size} file(s) (20,000 cap)`
+    );
+  }
   // Do not mark a transient empty walk: nothing was extracted, so a later populated build must
   // still be able to sweep.
   if (files.length > 0) markReferencesExtracted(db);
@@ -426,6 +455,10 @@ export async function buildGraph(
   // open does not re-parse again. Guard the transient empty walk exactly like the reference
   // marker: marking it there would strand a populated store with empty bindings forever.
   if (files.length > 0) markImportBindingsExtracted(db);
+  // The Go kind correction is a one-time re-parse too. Recording it on every populated build
+  // means a fresh store never gets forced through it later, and an upgraded one is left
+  // incremental after its first post-change pass.
+  if (files.length > 0) markGoFunctionKindReparsed(db);
 
   // Build edges: for each import that resolved, link source file's first symbol
   // to each exported symbol of target file. Cheap approximation of symbol-level
@@ -535,7 +568,8 @@ async function sweepReferences(
   db: Database.Database,
   files: ReadonlyArray<{ absPath: string; ext: string }>,
   absRoot: string,
-  nameFilter: ReadonlySet<string>
+  nameFilter: ReadonlySet<string>,
+  truncatedBindingFiles: Set<string>
 ): Promise<string[]> {
   const truncated: string[] = [];
   const getFileByPath = db.prepare('SELECT id FROM files WHERE path = ?');
@@ -557,13 +591,10 @@ async function sweepReferences(
       continue;
     }
 
-    const { symbols, references, referencesTruncated, bindings } = await parseFile(
-      file.absPath,
-      content,
-      file.ext,
-      { nameFilter }
-    );
+    const { symbols, references, referencesTruncated, bindings, bindingsTruncated } =
+      await parseFile(file.absPath, content, file.ext, { nameFilter });
     if (referencesTruncated) truncated.push(relative(absRoot, file.absPath));
+    if (bindingsTruncated) truncatedBindingFiles.add(relative(absRoot, file.absPath));
 
     const byDeclaration = new Map<string, number>();
     for (const row of getSymbolsForFile.all(fileRow.id) as Array<{
@@ -654,6 +685,33 @@ function markImportBindingsExtracted(db: Database.Database): void {
   try {
     db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
       IMPORT_BINDINGS_EXTRACTED_KEY,
+      String(Date.now())
+    );
+  } catch {
+    // no metadata table: nothing to mark
+  }
+}
+
+/** Whether a populated store predates the Go function-kind correction. The marker, not the
+ *  stored kinds, is authoritative: a repository legitimately may have no Go file at all.
+ *  A fresh store has no files yet, so nothing is forced. */
+function needsGoFunctionKindReparse(db: Database.Database): boolean {
+  try {
+    if (db.prepare('SELECT value FROM metadata WHERE key = ?').get(GO_FUNCTION_KIND_REPARSED_KEY)) {
+      return false;
+    }
+  } catch {
+    // No metadata table: no marker can be read, so treat it as absent.
+  }
+  const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
+  return files.c > 0;
+}
+
+/** Record that Go symbols were re-parsed after the function/method kind split. */
+function markGoFunctionKindReparsed(db: Database.Database): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      GO_FUNCTION_KIND_REPARSED_KEY,
       String(Date.now())
     );
   } catch {

@@ -1266,6 +1266,56 @@ describe('deterministic reference resolution', () => {
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
   });
 
+  it('leaves a JS function parameter that shadows a module function unresolved', async () => {
+    const repo = await makeRepo({
+      'a.js': [
+        'export function shadowFn() { return 1; }',
+        'export function caller(shadowFn) { return shadowFn(); }',
+      ].join('\n'),
+    });
+
+    const caller = repo.symbolId('a.js', 'caller');
+    expect(repo.ref('a.js', 'shadowFn')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    // The parameter declaration is a binding, not an occurrence: only the call remains.
+    const count = repo.db
+      .prepare("SELECT COUNT(*) AS c FROM symbol_refs WHERE name = 'shadowFn'")
+      .get() as { c: number };
+    expect(count.c).toBe(1);
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+
+    const bindings = repo.db
+      .prepare('SELECT name FROM local_bindings WHERE symbol_id = ?')
+      .all(caller) as Array<{ name: string }>;
+    expect(bindings).toContainEqual({ name: 'shadowFn' });
+  });
+
+  it('leaves JS/JSX arrow parameters that shadow a module function unresolved', async () => {
+    for (const ext of ['.js', '.jsx']) {
+      const repo = await makeRepo({
+        [`a${ext}`]: [
+          'export function shadowFn() { return 1; }',
+          'export const paren = (shadowFn) => shadowFn();',
+          'export const bare = shadowFn => shadowFn();',
+        ].join('\n'),
+      });
+
+      const rows = repo.db
+        .prepare(
+          "SELECT target_symbol_id AS target, confidence FROM symbol_refs WHERE name = 'shadowFn'"
+        )
+        .all() as Array<{ target: number | null; confidence: string }>;
+      // Only the two calls are occurrences; both see their own arrow parameter.
+      expect(rows, ext).toHaveLength(2);
+      expect(
+        rows.every((row) => row.target === null && row.confidence === 'unresolved'),
+        ext
+      ).toBe(true);
+    }
+  });
+
   it('leaves calls shadowed by Rust for/if-let/match bindings unresolved', async () => {
     const repo = await makeRepo({
       'a.rs': [
@@ -1399,6 +1449,46 @@ describe('Go and Elixir declaration symbols', () => {
     expect(found[0]).toMatchObject({ kind: 'type' });
     expect(resolveSymbolTarget(repo.db, 'Service')).toMatchObject({ kind: 'symbol' });
     expect(repo.ref('main.go', 'Run')).toMatchObject({ target: run, confidence: 'heuristic' });
+  });
+
+  it('does not bind a Go struct receiver call to a same-named package function', async () => {
+    const repo = await makeRepo({
+      'main.go': [
+        'package main',
+        '',
+        'type Service struct{}',
+        '',
+        'func Run() {}',
+        '',
+        'func caller(s Service) { s.Run() }',
+        '',
+      ].join('\n'),
+    });
+
+    // A free function is not a method of `Service`; the receiver rule has no genuine
+    // member, so the call stays unresolved rather than binding the package function.
+    expect(repo.ref('main.go', 'Run')).toMatchObject({ target: null, confidence: 'unresolved' });
+    const caller = repo.symbolId('main.go', 'caller');
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('does not bind a Go interface receiver call to a same-named package function', async () => {
+    const repo = await makeRepo({
+      'main.go': [
+        'package main',
+        '',
+        'type Runner interface { Run() }',
+        '',
+        'func Run() {}',
+        '',
+        'func caller(r Runner) { r.Run() }',
+        '',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('main.go', 'Run')).toMatchObject({ target: null, confidence: 'unresolved' });
+    const caller = repo.symbolId('main.go', 'caller');
+    expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
   });
 
   it('indexes Elixir modules and functions without def-keyword references', async () => {

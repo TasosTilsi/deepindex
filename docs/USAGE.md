@@ -12,7 +12,7 @@ The `deepindex` binary is the CLI. It reads/writes a single SQLite database (def
 
 ## Upgrading
 
-**0.4.0 (schema v8) needs no manual rebuild.** Opening an older store marks it stale, and the
+**0.4.0 (schema v9) needs no manual rebuild.** Opening an older store marks it stale, and the
 next build re-parses every file once so raw reference occurrences exist. The same build then
 resolves them; later builds are incremental again. `deepindex index . --rebuild` remains an
 optional escape hatch, not an upgrade step:
@@ -144,10 +144,15 @@ default (10 commits); `--no-history` skips git entirely.
 ### History semantics
 
 `history <symbol>` runs `git log -L` over the indexed symbol span only while the stored file
-hash equals `HEAD:<path>` and the repository is not shallow. Any difference for **that file**
-(a dirty edit to it, an index behind `HEAD`, a moved symbol), or a shallow/non-git repository,
-**degrades to file-level history** from the indexed commit graph, and every row is labelled
-`confidence: 'file-level'`. Unrelated dirty files do not affect span history.
+hash matches the blob at `HEAD:<path>` and the repository is not shallow. The indexed path is
+rebased from the repo root onto the git top level, so a checkout indexed from a subdirectory
+still matches. When the digest differs only because of a clean filter (for example `autocrlf`
+stores LF in the blob but the checkout is CRLF), the file counts as matching if
+`git diff --quiet HEAD -- <path>` reports it clean and the stored hash still matches the
+on-disk bytes. Any genuine difference for **that file** (a dirty edit to it, an index behind
+`HEAD`, a moved symbol), or a shallow/non-git repository, **degrades to file-level history**
+from the indexed commit graph, and every row is labelled `confidence: 'file-level'`. Unrelated
+dirty files do not affect span history.
 It never throws and never claims `exact` for a span that no longer matches. `authors`,
 `firstSeen`, and `lastChanged` describe the full known history, not just the returned page.
 `explain` asks for 10 commits; the standalone `history` verb defaults to 50 (`--limit`, max 200).

@@ -62,7 +62,7 @@ Self-healing, token-efficient context engineering framework for AI coding harnes
 - `src/git/search.ts` (FTS5) + `src/graph/projection.ts` (data-flow) feed the MCP tools and dashboard API.
 
 ### External
-- better-sqlite3 — SQLite storage (WAL mode, schema v8)
+- better-sqlite3 — SQLite storage (WAL mode, schema v9)
 - web-tree-sitter — 32-language parsing (grammars in `.tree-sitter/`)
 - chokidar — file watching
 - commander — CLI parsing
