@@ -24,12 +24,14 @@ export interface CallCommandOptions {
 
 export type CallDirection = 'callers' | 'callees';
 
-/** One line per call edge: call-site path:line, then name, kind and confidence. */
-function renderPage(page: Page<CallHit>): string {
+/** One line per call edge. Callers keep the call-site `path:line`; callees pair
+ *  the call site with the callee definition so the two files cannot be confused. */
+function renderPage(page: Page<CallHit>, direction: CallDirection): string {
   return page.items
-    .map(
-      (hit) =>
-        `${hit.symbol.path}:${hit.line}  ${hit.symbol.name}  ${hit.via}  ${hit.confidence}`
+    .map((hit) =>
+      direction === 'callees'
+        ? `${hit.callSitePath}:${hit.line} -> ${hit.symbol.path}:${hit.symbol.name}  ${hit.via}  ${hit.confidence}`
+        : `${hit.symbol.path}:${hit.line}  ${hit.symbol.name}  ${hit.via}  ${hit.confidence}`
     )
     .join('\n');
 }
@@ -50,7 +52,7 @@ export function runCall(
       ? callers(db, target.symbol.id, pageOptions)
       : callees(db, target.symbol.id, pageOptions);
   if (opts.json) return commandOk(JSON.stringify(page, null, 2));
-  return commandOk(renderPage(page));
+  return commandOk(renderPage(page, direction));
 }
 
 /** Back-compat aliases for callers that used the per-direction helpers. */

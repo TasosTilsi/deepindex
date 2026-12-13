@@ -711,6 +711,30 @@ describe('callers and callees', () => {
     expect(firstCallees.items[0]).toMatchObject({ symbol: { id: callee1 }, via: 'call' });
   });
 
+  it('reports the call-site path and line for callees', () => {
+    const a = addFile(db, 'src/a.ts');
+    const b = addFile(db, 'src/b.ts');
+    const foo = addSymbol(db, a, 'foo', { startLine: 0, endLine: 2 });
+    const main = addSymbol(db, b, 'main', { startLine: 5, endLine: 20 });
+    // The call is in b.ts:12; the callee is defined in a.ts.
+    addRef(db, b, foo, { name: 'foo', kind: 'call', fromSymbolId: main, line: 12 });
+
+    const calleePage = callees(db, main);
+    expect(calleePage.items[0]).toMatchObject({
+      callSitePath: 'src/b.ts',
+      line: 12,
+      symbol: { name: 'foo', path: 'src/a.ts' },
+    });
+
+    // A caller lives in the same file as its call site.
+    const callerPage = callers(db, foo);
+    expect(callerPage.items[0]).toMatchObject({
+      callSitePath: 'src/b.ts',
+      line: 12,
+      symbol: { name: 'main', path: 'src/b.ts' },
+    });
+  });
+
   it('returns an empty page for a not-found target', () => {
     expect(callers(db, 'missing')).toEqual({ total: 0, items: [], omitted: 0 });
     expect(callees(db, 'missing')).toEqual({ total: 0, items: [], omitted: 0 });

@@ -332,6 +332,8 @@ export function findUsages(
 }
 
 /** call_graph — direct caller and/or callee pages for one resolved symbol.
+ *  Each `CallHit` pairs the occurrence's `callSitePath`/`line` with the target
+ *  symbol's definition (`symbol.path`/`symbol.name`).
  *  These are direct pages; no depth parameter is advertised or accepted. */
 export function callGraph(
   db: Database.Database,

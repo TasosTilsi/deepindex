@@ -292,11 +292,17 @@ describe('runCallers / runCallees', () => {
     expect(result.exitCode).toBe(0);
     const parsed = JSON.parse(result.output) as {
       total: number;
-      items: Array<{ symbol: { name: string; path: string }; line: number; via: string }>;
+      items: Array<{
+        symbol: { name: string; path: string };
+        callSitePath: string;
+        line: number;
+        via: string;
+      }>;
     };
     expect(parsed.total).toBe(1);
     expect(parsed.items[0]).toMatchObject({
       symbol: { name: 'bar', path: 'src/b.ts' },
+      callSitePath: 'src/b.ts',
       line: 13,
       via: 'call',
     });
@@ -305,8 +311,20 @@ describe('runCallers / runCallees', () => {
   it('emits the callees API page as JSON', () => {
     const result = runCallees(db, { symbol: 'bar', json: true });
     expect(result.exitCode).toBe(0);
-    const parsed = JSON.parse(result.output) as { items: Array<{ symbol: { name: string } }> };
+    const parsed = JSON.parse(result.output) as {
+      items: Array<{ symbol: { name: string }; callSitePath: string }>;
+    };
     expect(parsed.items.map((hit) => hit.symbol.name)).toEqual(['foo', 'uniqueFn']);
+    expect(parsed.items.map((hit) => hit.callSitePath)).toEqual(['src/b.ts', 'src/b.ts']);
+  });
+
+  it('renders callees as call-site -> definition lines', () => {
+    const result = runCallees(db, { symbol: 'bar' });
+    expect(result.exitCode).toBe(0);
+    expect(result.output).toBe(
+      'src/b.ts:12 -> src/a.ts:foo  call  exact\n' +
+        'src/b.ts:13 -> src/a.ts:uniqueFn  call  exact'
+    );
   });
 
   it('renders callers as path:line kind confidence lines', () => {

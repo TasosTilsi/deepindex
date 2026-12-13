@@ -368,12 +368,19 @@ describe('mcp symbol intelligence tools', () => {
     expect(callersOnly.callees).toBeUndefined();
     expect(callersOnly.callers).toMatchObject({ total: 3, omitted: 1 });
     expect(callersOnly.callers!.items).toHaveLength(2);
+    // A caller's call site is in the caller's own file.
+    expect(callersOnly.callers!.items[0]).toMatchObject({ callSitePath: 'src/use.ts' });
 
     const both = callGraph(db, { symbol: 'use' });
     expect('error' in both).toBe(false);
     if ('error' in both) return;
     expect(both.callers).toMatchObject({ total: 0, omitted: 0 });
     expect(both.callees).toMatchObject({ total: 3, omitted: 0 });
+    // Callees report the call site's file separately from the definition's file.
+    for (const hit of both.callees!.items) {
+      expect(hit.callSitePath).toBe('src/use.ts');
+      expect(hit.symbol.path).toBe('src/math.ts');
+    }
 
     expect(callGraph(db, { symbol: 'missing' })).toEqual({
       error: 'not found',

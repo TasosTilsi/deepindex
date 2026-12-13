@@ -116,6 +116,7 @@ function directCallers(
     seen.add(row.id);
     callers.push({
       symbol: mapSymbol(row),
+      callSitePath: row.path,
       line: row.line,
       confidence: row.confidence as ResolutionConfidence,
       via: callVia(row.refKind),

@@ -356,6 +356,7 @@ function mapUsage(row: UsageSqlRow): UsageHit {
 
 interface CallSqlRow extends SymbolRow {
   refId: number;
+  callSitePath: string;
   line: number;
   col: number;
   refKind: string;
@@ -365,6 +366,7 @@ interface CallSqlRow extends SymbolRow {
 function mapCall(row: CallSqlRow): CallHit {
   return {
     symbol: mapSymbol(row),
+    callSitePath: row.callSitePath,
     line: row.line,
     confidence: row.confidence as ResolutionConfidence,
     via: callVia(row.refKind),
@@ -443,7 +445,7 @@ function queryCallers(
   const rows = db
     .prepare(
       `SELECT r.id AS refId, r.start_line AS line, r.start_col AS col,
-              r.kind AS refKind, r.confidence AS confidence,
+              f.path AS callSitePath, r.kind AS refKind, r.confidence AS confidence,
               ${SYMBOL_COLUMNS}
          FROM symbol_refs r
          JOIN symbols s ON s.id = r.from_symbol_id
@@ -482,11 +484,12 @@ function queryCallees(
   const rows = db
     .prepare(
       `SELECT r.id AS refId, r.start_line AS line, r.start_col AS col,
-              r.kind AS refKind, r.confidence AS confidence,
+              rf.path AS callSitePath, r.kind AS refKind, r.confidence AS confidence,
               ${SYMBOL_COLUMNS}
          FROM symbol_refs r
          JOIN symbols s ON s.id = r.target_symbol_id
          JOIN files f ON f.id = s.file_id
+         JOIN files rf ON rf.id = r.file_id
         WHERE ${where}
         ORDER BY r.start_line ASC, r.start_col ASC, r.id ASC
         LIMIT ? OFFSET ?`

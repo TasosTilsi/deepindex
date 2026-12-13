@@ -198,6 +198,9 @@ export interface UsageHit {
 /** One caller/callee edge reached through the call graph. */
 export interface CallHit {
   symbol: SymbolDef;
+  /** File containing the call occurrence (the caller's file for callers). */
+  callSitePath: string;
+  /** 1-based call-site line. */
   line: number;
   confidence: ResolutionConfidence;
   via: 'call' | 'extends' | 'implements';

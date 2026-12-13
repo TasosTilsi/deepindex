@@ -403,10 +403,10 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
         emptyText="No callees found."
         omitted={callees.omitted}
         rows={callees.items.map((c) => ({
-          key: `${c.symbol.id}-${c.line}`,
+          key: `${c.symbol.id}-${c.callSitePath}-${c.line}`,
           icon: 'call_received',
-          label: c.symbol.name,
-          meta: `${c.symbol.path}:${c.line}`,
+          label: `${c.callSitePath}:${c.line}`,
+          meta: `${c.symbol.path}:${c.symbol.name}`,
           onClick: () => onSelectSymbol(c.symbol.id),
         }))}
       />
