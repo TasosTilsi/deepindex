@@ -390,10 +390,10 @@ function SymbolPanel({ id, qs, onClose, onSelectSymbol }: Props & { id: number }
         emptyText="No callers found."
         omitted={callers.omitted}
         rows={callers.items.map((c) => ({
-          key: `${c.symbol.id}-${c.line}`,
+          key: `${c.symbol.id}-${c.callSitePath}-${c.line}`,
           icon: 'call_made',
           label: c.symbol.name,
-          meta: `${c.symbol.path}:${c.line}`,
+          meta: `${c.callSitePath}:${c.line}`,
           onClick: () => onSelectSymbol(c.symbol.id),
         }))}
       />
