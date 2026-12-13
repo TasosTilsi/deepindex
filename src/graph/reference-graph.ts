@@ -378,6 +378,10 @@ interface Span {
 /**
  * Whether `inner`'s span sits inside `outer`'s. Rows decide across lines; on a shared
  * boundary row the columns decide. That is what tells two declarations on one line apart.
+ *
+ * This mirrors `symbol-rows.ts#isWithinSpan` rather than sharing it: the resolver rows are
+ * snake_case SQL projections and the comparison runs in a hot per-candidate loop, so a
+ * camelCase view would allocate on every check. Keep the point rule identical.
  */
 function isWithinSpan(inner: Span, outer: Span): boolean {
   const startsAfter =

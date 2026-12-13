@@ -37,23 +37,25 @@ export function mapSymbol(row: SymbolRow): SymbolDef {
   };
 }
 
-/** A symbol's source span: 0-based, end rows inclusive, end columns exclusive. */
-export interface SourceSpan {
+/** A source span: 0-based, end rows inclusive, end columns exclusive. Columns are
+ *  optional because `SymbolDef` is an additive public shape and hand-built literals may
+ *  omit them; a missing column is treated as 0 (the pre-v10 line-only value). */
+export interface SpanLike {
   startLine: number;
   endLine: number;
-  startCol: number;
-  endCol: number;
+  startCol?: number;
+  endCol?: number;
 }
 
 /** Whether `inner` sits inside `outer`. Rows decide across lines; columns decide only when
  *  the boundary rows are shared, which is what tells same-line siblings apart. */
-export function isWithinSpan(inner: SourceSpan, outer: SourceSpan): boolean {
+export function isWithinSpan(inner: SpanLike, outer: SpanLike): boolean {
   const startsAfter =
     inner.startLine > outer.startLine ||
-    (inner.startLine === outer.startLine && inner.startCol >= outer.startCol);
+    (inner.startLine === outer.startLine && (inner.startCol ?? 0) >= (outer.startCol ?? 0));
   const endsBefore =
     inner.endLine < outer.endLine ||
-    (inner.endLine === outer.endLine && inner.endCol <= outer.endCol);
+    (inner.endLine === outer.endLine && (inner.endCol ?? 0) <= (outer.endCol ?? 0));
   return startsAfter && endsBefore;
 }
 

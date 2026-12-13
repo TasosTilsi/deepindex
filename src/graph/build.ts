@@ -167,15 +167,15 @@ export async function buildGraph(
       'deepindex: the index schema changed — re-parsing every file once so stored classifications match the current code'
     );
   } else if (needsImportBindingBackfill(db)) {
-    // A store already at user_version 9 (written before import bindings were recorded) has
-    // an empty import_bindings table and no marker. The hash cache would skip every file, so
-    // force one pass; the marker written below makes the following build incremental again.
+    // A store built before import bindings were recorded has an empty import_bindings
+    // table and no marker. The hash cache would skip every file, so force one pass; the
+    // marker written below makes the following build incremental again.
     reparseRequired = true;
     console.error(
       'deepindex: import bindings are missing — re-parsing every file once so namespace/package calls resolve'
     );
   } else if (needsGoFunctionKindReparse(db)) {
-    // A v9 store written before Go functions stopped being classified as methods would keep
+    // A store written before Go functions stopped being classified as methods would keep
     // those rows forever; the receiver rule would then treat a package function as a member.
     reparseRequired = true;
     console.error(

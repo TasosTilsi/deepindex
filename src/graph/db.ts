@@ -371,6 +371,9 @@ export function initDb(dbPath: string): Database.Database {
   // V10: source columns for true span containment. Fresh databases get them from the
   // base CREATE TABLE above; this idempotent ALTER ladder upgrades existing stores (and
   // repairs an interrupted open, where user_version is still below 10).
+  // Lazy-migration window: until the forced re-parse below actually rebuilds a row, an
+  // upgraded store's old symbols carry 0/0 here, so containment falls back to the old
+  // line-only rule. The stale marker is what closes that window on the next build.
   if (v < 10) {
     addColumnIfMissing(db, 'symbols', 'start_col', 'start_col INTEGER NOT NULL DEFAULT 0');
     addColumnIfMissing(db, 'symbols', 'end_col', 'end_col INTEGER NOT NULL DEFAULT 0');

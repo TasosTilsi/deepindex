@@ -182,7 +182,19 @@ describe('upgrading a store written by an older deepindex', () => {
       // The marker is consumed: the following build is incremental again.
       const incremental = await buildGraph(upgraded, repo);
       expect(incremental.fileCount).toBe(0);
+
+      // Reopening an already-migrated store changes nothing and forces no extra pass.
       upgraded.close();
+      const reopened = initDb(dbPath);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(10);
+      const stillIncremental = await buildGraph(reopened, repo);
+      expect(stillIncremental.fileCount).toBe(0);
+      const reopenedCols = (
+        reopened.pragma('table_info(symbols)') as Array<{ name: string }>
+      ).map((column) => column.name);
+      expect(reopenedCols.filter((name) => name === 'start_col')).toHaveLength(1);
+      expect(reopenedCols.filter((name) => name === 'end_col')).toHaveLength(1);
+      reopened.close();
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }

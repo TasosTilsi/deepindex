@@ -42,6 +42,17 @@ describe('declaration name spans', () => {
     expect(s.nameStartCol).toBe(4);
     expect(s.nameEndCol).toBe(10);
   });
+
+  it('records the full declaration span across lines', async () => {
+    const src = 'export function helper(\n  a: number,\n) {\n  return a;\n}\n';
+    const { symbols } = await parseFile('a.ts', src, '.ts');
+    const s = symbols.find((x) => x.name === 'helper')!;
+    // The declaration node is the `function` child of the export statement.
+    expect(s.startLine).toBe(0);
+    expect(s.startCol).toBe(7);
+    expect(s.endLine).toBe(4);
+    expect(s.endCol).toBe(1);
+  });
 });
 
 describe('method symbols', () => {
