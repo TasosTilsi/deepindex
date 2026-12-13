@@ -75,6 +75,28 @@ export function toTopLevelPath(
   return `${rel.split(sep).join('/')}/${path}`;
 }
 
+/**
+ * Convert a top-level-relative git path into the `repoRoot`-relative form the
+ * store uses, or null when the path lies outside the indexed root.
+ *
+ * `git diff --name-only` reports changed files relative to the work-tree top
+ * level even when run from a subdirectory. A store indexed at `packages/foo`
+ * therefore has to rebase `packages/foo/src/a.ts` to `src/a.ts` before the
+ * commit_files join can match `files.path`; a commit touching only files
+ * outside the indexed root correctly yields no path.
+ */
+export function fromTopLevelPath(
+  topLevel: string,
+  repoRoot: string,
+  path: string
+): string | null {
+  const rel = relative(canonical(topLevel), canonical(repoRoot));
+  if (rel === '') return path;
+  if (isAbsolute(rel) || rel.split(sep)[0] === '..') return null;
+  const prefix = `${rel.split(sep).join('/')}/`;
+  return path.startsWith(prefix) ? path.slice(prefix.length) : null;
+}
+
 /** Parse `git log` porcelain output into raw commit fields. */
 function parseLog(raw: string): Array<{
   sha: string;
@@ -207,6 +229,10 @@ export const SYMBOL_LOG_DEFAULT_LIMIT = 50;
  * `path` is relative to `repoRoot`; it is rebased onto the git top level so an
  * index rooted at a monorepo subdirectory still tracks the file.
  *
+ * `topLevel` lets a caller that has already run the (repository-wide) top-level
+ * lookup pass it in; `undefined` resolves it here, and `null` means "not a git
+ * work tree" and returns `[]`.
+ *
  * Never throws: missing path, non-git directory, shallow history and rename edge
  * cases all return `[]`.
  */
@@ -216,12 +242,13 @@ export function fetchSymbolLog(
   startLine: number,
   endLine: number,
   limit: number = SYMBOL_LOG_DEFAULT_LIMIT,
+  topLevel?: string | null,
 ): RawSymbolCommit[] {
   if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return [];
   if (startLine < 1 || endLine < startLine) return [];
-  const topLevel = gitTopLevel(repoRoot);
-  if (!topLevel) return [];
-  const repoPath = toTopLevelPath(topLevel, repoRoot, path);
+  const resolvedTopLevel = topLevel === undefined ? gitTopLevel(repoRoot) : topLevel;
+  if (!resolvedTopLevel) return [];
+  const repoPath = toTopLevelPath(resolvedTopLevel, repoRoot, path);
   if (repoPath === null) return [];
   const cap =
     Number.isFinite(limit) && limit > 0
@@ -230,7 +257,7 @@ export function fetchSymbolLog(
 
   // Ask git for one extra commit so a full page tells us whether older history
   // exists: if it does, the oldest commit we return is not the introduction.
-  const raw = git(topLevel, [
+  const raw = git(resolvedTopLevel, [
     'log',
     '-n',
     String(cap + 1),

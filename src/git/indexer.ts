@@ -3,7 +3,7 @@
 // last_indexed_sha cursor (D-13).
 
 import type Database from 'better-sqlite3';
-import { walkCommits, type CommitRecord } from './walker.js';
+import { fromTopLevelPath, gitTopLevel, walkCommits, type CommitRecord } from './walker.js';
 import {
   extractDeterministic,
   deriveRelationships,
@@ -116,6 +116,26 @@ function writeLastSha(db: Database.Database, sha: string): void {
   db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(LAST_SHA_KEY, sha);
 }
 
+/**
+ * Rebase each commit's changed paths from the git top level onto `repoRoot`.
+ *
+ * `git diff --name-only` prints work-tree-top-level paths even when run from a
+ * subdirectory, while `files.path` is `repoRoot`-relative. Without this, a store
+ * indexed at `packages/foo` records `packages/foo/src/a.ts` in `commit_files`
+ * and every join against `files.path = 'src/a.ts'` misses — so file-level
+ * history silently returns nothing. Paths outside the indexed root (other
+ * packages in the same monorepo) are dropped rather than mis-joined.
+ */
+function rebaseChangedPaths(commits: CommitRecord[], repoRoot: string): void {
+  const topLevel = gitTopLevel(repoRoot);
+  if (!topLevel) return;
+  for (const commit of commits) {
+    commit.filesChanged = commit.filesChanged
+      .map((path) => fromTopLevelPath(topLevel, repoRoot, path))
+      .filter((path): path is string => path !== null);
+  }
+}
+
 /** Commits after a given sha (oldest-first list). Falls back to all if sha not found. */
 function commitsAfter(commits: CommitRecord[], sha: string | null): CommitRecord[] {
   if (!sha) return commits;
@@ -158,6 +178,7 @@ function processCommits(
 /** Full rebuild: walk all commits, extract, index. */
 export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
   const commits = walkCommits(repoRoot);
+  rebaseChangedPaths(commits, repoRoot);
   const tx = db.transaction(() => {
     db.prepare('DELETE FROM metadata WHERE key = ?').run(LAST_SHA_KEY);
     const r = processCommits(db, commits);
@@ -177,6 +198,7 @@ export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
 export function gitSync(db: Database.Database, repoRoot: string): IndexResult {
   const lastSha = readLastSha(db);
   const all = walkCommits(repoRoot);
+  rebaseChangedPaths(all, repoRoot);
   const newCommits = commitsAfter(all, lastSha);
   if (newCommits.length === 0) {
     return { commitsProcessed: 0, entitiesInserted: 0, entitiesUpdated: 0, relationshipsWritten: 0 };

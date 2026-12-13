@@ -94,9 +94,16 @@ function isCleanAtHead(topLevel: string, repoPath: string): boolean {
  * is accepted if `git diff --quiet HEAD` reports it clean *and* the stored hash
  * still matches the on-disk bytes — so a stale index (or a dirtied checkout)
  * still degrades to file-level history.
+ *
+ * `topLevel` is resolved once by the caller and threaded through, so a history
+ * request does not pay for two `rev-parse --show-toplevel` invocations.
  */
-function matchesHead(repoRoot: string, path: string, storedHash: string): boolean {
-  const topLevel = gitTopLevel(repoRoot);
+function matchesHead(
+  topLevel: string | null,
+  repoRoot: string,
+  path: string,
+  storedHash: string
+): boolean {
   if (!topLevel) return false;
   const repoPath = toTopLevelPath(topLevel, repoRoot, path);
   if (repoPath === null) return false;
@@ -356,10 +363,14 @@ export function symbolHistory(
   const symbol = resolution.symbol;
   const limit = normalizePositiveLimit(opts.limit, DEFAULT_LIMIT, MAX_LIMIT);
 
+  // Resolve the work-tree top level once: both the HEAD comparison and the
+  // `git log -L` fetch need it, and they would otherwise each run `rev-parse`.
+  const topLevel = gitTopLevel(repoRoot);
   const fileRow = db.prepare('SELECT hash FROM files WHERE path = ?').get(symbol.path) as
     | { hash: string }
     | undefined;
-  const atHead = fileRow !== undefined && matchesHead(repoRoot, symbol.path, fileRow.hash);
+  const atHead =
+    fileRow !== undefined && matchesHead(topLevel, repoRoot, symbol.path, fileRow.hash);
   // Short-circuit: only ask git about shallowness when the file check passed.
   const exactEligible = atHead && !isShallowRepository(repoRoot);
 
@@ -372,7 +383,8 @@ export function symbolHistory(
         symbol.path,
         symbol.startLine + 1,
         symbol.endLine + 1,
-        AGGREGATE_FETCH_LIMIT
+        AGGREGATE_FETCH_LIMIT,
+        topLevel
       )
     : [];
 

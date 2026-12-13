@@ -508,6 +508,38 @@ describe('symbolHistory / fileHistory', () => {
     expect(history!.commits.every((c) => c.confidence === 'exact')).toBe(true);
   });
 
+  it('returns subdirectory file-level history when the span no longer matches HEAD', async () => {
+    const repo = makeRepo();
+    mkdirSync(join(repo, 'packages/foo/src'), { recursive: true });
+    commitAt(repo, 'packages/foo/src/foo.ts', COMPUTE_V1, 'feat: add compute', D1);
+    commitAt(repo, 'packages/foo/src/foo.ts', COMPUTE_V2, 'fix: tweak compute', D2);
+    commitAt(repo, 'packages/foo/README.md', '# foo\n', 'docs: add foo readme', D3);
+
+    const sub = join(repo, 'packages/foo');
+    const db = await buildIndexed(sub);
+
+    // Dirty the working tree so the indexed hash no longer matches HEAD and history
+    // degrades to the file-level fallback. `git diff --name-only` reports changed
+    // paths relative to the git TOP LEVEL (`packages/foo/src/foo.ts`), so the
+    // indexer must rebase them onto the indexed root (`src/foo.ts`) or the
+    // commit_files join matches nothing and this fallback returns no commits.
+    writeFileSync(join(sub, 'src/foo.ts'), COMPUTE_V2.replace('return 2', 'return 3'));
+    await buildGraph(db, sub);
+
+    const history = symbolHistory(db, sub, 'src/foo.ts:compute');
+    expect(history).not.toBeNull();
+    expect(history!.commits.length).toBeGreaterThan(0);
+    expect(history!.commits.every((c) => c.confidence === 'file-level')).toBe(true);
+    expect(history!.commits.map((c) => c.message)).toEqual([
+      'fix: tweak compute',
+      'feat: add compute',
+    ]);
+
+    const file = fileHistory(db, sub, 'src/foo.ts');
+    expect(file.total).toBe(2);
+    expect(file.items.map((c) => c.message)).toEqual(['fix: tweak compute', 'feat: add compute']);
+  });
+
   it('still matches exact history on a CRLF (autocrlf) checkout', async () => {
     const repo = makeRepo();
     git(repo, ['config', 'core.autocrlf', 'true']);
