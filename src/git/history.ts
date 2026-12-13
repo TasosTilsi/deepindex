@@ -8,6 +8,8 @@
 
 import type Database from 'better-sqlite3';
 import { execFileSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { sha256 } from '../fingerprint.js';
 import { normalizeOffset, normalizePositiveLimit } from '../graph/paging.js';
 import { resolveSymbolTarget } from '../graph/query.js';
@@ -18,7 +20,13 @@ import type {
   SymbolDef,
   SymbolHistory,
 } from '../types.js';
-import { fetchSymbolLog, git, SYMBOL_LOG_DEFAULT_LIMIT } from './walker.js';
+import {
+  fetchSymbolLog,
+  git,
+  gitTopLevel,
+  SYMBOL_LOG_DEFAULT_LIMIT,
+  toTopLevelPath,
+} from './walker.js';
 
 export type { RawSymbolCommit } from './walker.js';
 export { fetchSymbolLog, SYMBOL_LOG_DEFAULT_LIMIT } from './walker.js';
@@ -38,22 +46,66 @@ const RELATED_LIMIT = 20;
 const AGGREGATE_FETCH_LIMIT = 10_000;
 
 /**
- * SHA-256 of the blob at `HEAD:<path>`, or null when git cannot produce it
+ * SHA-256 of the blob at `HEAD:<repoPath>`, or null when git cannot produce it
  * (non-git directory, missing path, unborn HEAD, shallow failure).
  *
- * The `files.hash` column stores the SHA-256 of the file content read at index
- * time, so an equal digest means the indexed symbols' line spans still describe
- * the HEAD blob and `-L` history is trustworthy.
+ * `repoPath` is top-level-relative (git's `HEAD:` syntax ignores the cwd), so
+ * the caller must run this from the top level after rebasing the indexed path.
  */
-function headBlobHash(repoRoot: string, path: string): string | null {
+function headBlobHash(topLevel: string, repoPath: string): string | null {
   try {
-    const blob = execFileSync('git', ['-c', 'core.quotePath=false', 'show', `HEAD:${path}`], {
-      cwd: repoRoot,
-      maxBuffer: 64 * 1024 * 1024,
-    });
+    const blob = execFileSync(
+      'git',
+      ['-c', 'core.quotePath=false', 'show', `HEAD:${repoPath}`],
+      { cwd: topLevel, maxBuffer: 64 * 1024 * 1024 }
+    );
     return sha256(blob);
   } catch {
     return null;
+  }
+}
+
+/**
+ * Whether the working-tree file is identical to `HEAD` after git's clean
+ * filters. This is what makes an autocrlf checkout (CRLF on disk, LF in the
+ * blob) count as unchanged; `git diff --quiet` exits 1 when it differs and
+ * non-zero for any git failure, so both fall through to `false`.
+ */
+function isCleanAtHead(topLevel: string, repoPath: string): boolean {
+  try {
+    execFileSync('git', ['-c', 'core.quotePath=false', 'diff', '--quiet', 'HEAD', '--', repoPath], {
+      cwd: topLevel,
+      stdio: 'ignore',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether the symbol line spans indexed from `files.hash` still describe the
+ * blob at `HEAD:<path>`.
+ *
+ * `path` is `repoRoot`-relative but git's `HEAD:` syntax is top-level-relative,
+ * so the indexed path is rebased onto the resolved top level first. The direct
+ * digest comparison covers the common case. When it fails only because of a
+ * clean filter (e.g. autocrlf turns LF in the blob into CRLF on disk), the file
+ * is accepted if `git diff --quiet HEAD` reports it clean *and* the stored hash
+ * still matches the on-disk bytes — so a stale index (or a dirtied checkout)
+ * still degrades to file-level history.
+ */
+function matchesHead(repoRoot: string, path: string, storedHash: string): boolean {
+  const topLevel = gitTopLevel(repoRoot);
+  if (!topLevel) return false;
+  const repoPath = toTopLevelPath(topLevel, repoRoot, path);
+  if (repoPath === null) return false;
+  if (headBlobHash(topLevel, repoPath) === storedHash) return true;
+  if (!isCleanAtHead(topLevel, repoPath)) return false;
+  try {
+    return sha256(readFileSync(join(repoRoot, path))) === storedHash;
+  } catch {
+    return false;
   }
 }
 
@@ -307,10 +359,9 @@ export function symbolHistory(
   const fileRow = db.prepare('SELECT hash FROM files WHERE path = ?').get(symbol.path) as
     | { hash: string }
     | undefined;
-  const headHash = fileRow ? headBlobHash(repoRoot, symbol.path) : null;
-  const matchesHead = fileRow !== undefined && headHash !== null && headHash === fileRow.hash;
-  // Short-circuit: only ask git about shallowness when the hash comparison passed.
-  const exactEligible = matchesHead && !isShallowRepository(repoRoot);
+  const atHead = fileRow !== undefined && matchesHead(repoRoot, symbol.path, fileRow.hash);
+  // Short-circuit: only ask git about shallowness when the file check passed.
+  const exactEligible = atHead && !isShallowRepository(repoRoot);
 
   // Fetch the full (generous-cap) span so the aggregate fields are not
   // page-local; the returned commits page is sliced below.

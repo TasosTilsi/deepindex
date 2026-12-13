@@ -2,6 +2,8 @@
 // Ports Recall's git_walker.py: oldest-first, skip merges, diff cap 4000.
 
 import { execFileSync } from 'node:child_process';
+import { realpathSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 export const DIFF_MAX_CHARS = 4000;
 
@@ -32,6 +34,45 @@ export function git(repoRoot: string, args: string[]): string {
   } catch {
     return '';
   }
+}
+
+/**
+ * Absolute git top-level enclosing `repoRoot`, or null when it is not inside a
+ * git work tree. `git rev-parse` searches upward from the cwd, so an indexed
+ * monorepo subdirectory still resolves to the repository top level.
+ */
+export function gitTopLevel(repoRoot: string): string | null {
+  const out = git(repoRoot, ['rev-parse', '--show-toplevel']);
+  return out || null;
+}
+
+/** Resolve a path for comparison, tolerating a missing target. */
+function canonical(path: string): string {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+}
+
+/**
+ * Convert a `repoRoot`-relative path into the top-level-relative form git
+ * expects, or null when `repoRoot` lies outside the work tree.
+ *
+ * `git log -L` resolves its path against the cwd (so indexing a subdirectory
+ * would otherwise work by accident), while `HEAD:<path>` is always relative to
+ * the top level. Using one top-level-relative path for both calls keeps them
+ * consistent; callers run both from the top level.
+ */
+export function toTopLevelPath(
+  topLevel: string,
+  repoRoot: string,
+  path: string
+): string | null {
+  const rel = relative(canonical(topLevel), canonical(repoRoot));
+  if (rel === '') return path;
+  if (isAbsolute(rel) || rel.split(sep)[0] === '..') return null;
+  return `${rel.split(sep).join('/')}/${path}`;
 }
 
 /** Parse `git log` porcelain output into raw commit fields. */
@@ -163,6 +204,9 @@ export const SYMBOL_LOG_DEFAULT_LIMIT = 50;
  * instead, because older history exists. Non-finite and non-positive limits fall
  * back to the default; a positive limit caps the result.
  *
+ * `path` is relative to `repoRoot`; it is rebased onto the git top level so an
+ * index rooted at a monorepo subdirectory still tracks the file.
+ *
  * Never throws: missing path, non-git directory, shallow history and rename edge
  * cases all return `[]`.
  */
@@ -175,6 +219,10 @@ export function fetchSymbolLog(
 ): RawSymbolCommit[] {
   if (!Number.isFinite(startLine) || !Number.isFinite(endLine)) return [];
   if (startLine < 1 || endLine < startLine) return [];
+  const topLevel = gitTopLevel(repoRoot);
+  if (!topLevel) return [];
+  const repoPath = toTopLevelPath(topLevel, repoRoot, path);
+  if (repoPath === null) return [];
   const cap =
     Number.isFinite(limit) && limit > 0
       ? Math.max(1, Math.floor(limit))
@@ -182,14 +230,14 @@ export function fetchSymbolLog(
 
   // Ask git for one extra commit so a full page tells us whether older history
   // exists: if it does, the oldest commit we return is not the introduction.
-  const raw = git(repoRoot, [
+  const raw = git(topLevel, [
     'log',
     '-n',
     String(cap + 1),
     '--no-patch',
     '--format=%H%x1f%an%x1f%aI%x1f%s',
     '-L',
-    `${startLine},${endLine}:${path}`,
+    `${startLine},${endLine}:${repoPath}`,
     'HEAD',
   ]);
   if (!raw) return [];

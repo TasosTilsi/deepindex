@@ -39,6 +39,8 @@ function commitFile(root: string, path: string, content: string, message: string
 
 const ADD_V1 = 'export function add(a: number, b: number) { return a + b; }\n';
 const ADD_V2 = 'export function add(a: number, b: number) { return a + b + 0; }\n';
+const COMPUTE_V1 = 'export function compute() { return 1; }\n';
+const COMPUTE_V2 = 'export function compute() { return 2; }\n';
 
 describe('fetchSymbolLog', () => {
   const cleanup: string[] = [];
@@ -481,6 +483,47 @@ describe('symbolHistory / fileHistory', () => {
 
     expect(symbolHistory(db, repo, 'dup')).toBeNull();
     expect(symbolHistory(db, repo, 'missing')).toBeNull();
+  });
+
+  it('finds exact history when the indexed root is a monorepo subdirectory', async () => {
+    const repo = makeRepo();
+    mkdirSync(join(repo, 'packages/foo/src'), { recursive: true });
+    commitAt(repo, 'packages/foo/src/foo.ts', COMPUTE_V1, 'feat: add compute', D1);
+    commitAt(repo, 'packages/foo/src/foo.ts', COMPUTE_V2, 'fix: tweak compute', D2);
+    commitAt(repo, 'packages/foo/README.md', '# foo\n', 'docs: add foo readme', D3);
+
+    // The store is built from the subdirectory, not the git top level: `files`
+    // paths and `repo_root` are subdirectory-relative while git's `HEAD:path`
+    // syntax is top-level-relative.
+    const sub = join(repo, 'packages/foo');
+    const db = await buildIndexed(sub);
+
+    const history = symbolHistory(db, sub, 'src/foo.ts:compute');
+    expect(history).not.toBeNull();
+    expect(history!.symbol.name).toBe('compute');
+    expect(history!.commits.map((c) => c.message)).toEqual([
+      'fix: tweak compute',
+      'feat: add compute',
+    ]);
+    expect(history!.commits.every((c) => c.confidence === 'exact')).toBe(true);
+  });
+
+  it('still matches exact history on a CRLF (autocrlf) checkout', async () => {
+    const repo = makeRepo();
+    git(repo, ['config', 'core.autocrlf', 'true']);
+    // The working tree (and therefore the indexed file/hash) carries CRLF while
+    // the committed blob is LF-normalized, so a raw blob-hash comparison fails
+    // even though the checkout is clean.
+    commitAt(repo, 'src/crlf.ts', COMPUTE_V1.replace(/\n/g, '\r\n'), 'feat: add compute', D1);
+    commitAt(repo, 'src/crlf.ts', COMPUTE_V2.replace(/\n/g, '\r\n'), 'fix: tweak compute', D2);
+    const db = await buildIndexed(repo);
+
+    const history = symbolHistory(db, repo, 'src/crlf.ts:compute');
+    expect(history).not.toBeNull();
+    expect(history!.commits).toHaveLength(2);
+    expect(history!.commits.every((c) => c.confidence === 'exact')).toBe(true);
+    expect(history!.commits[0]!.message).toBe('fix: tweak compute');
+    expect(history!.commits[1]!.message).toBe('feat: add compute');
   });
 
   it('records the indexed root and finds exact history from another cwd', async () => {
