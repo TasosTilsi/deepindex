@@ -290,12 +290,13 @@ function buildSummary(
   const lines = text.split('\n');
   const excerpts: string[] = [];
   for (const s of symbols) {
-    if (s.startLine < 1 || s.endLine < s.startLine) {
+    if (s.startLine < 0 || s.endLine < s.startLine) {
       excerpts.push(s.name);
       continue;
     }
-    const start = s.startLine - 1;
-    const end = Math.min(s.endLine, lines.length);
+    // Symbol rows are 0-based tree-sitter rows; slice end is exclusive.
+    const start = s.startLine;
+    const end = Math.min(s.endLine + 1, lines.length);
     const slice = lines.slice(start, end);
     const found = slice.find(
       (l) => /^\s*([^/\s#*].*)$/.test(l) && !/^\s*(\/\/|\/\*|\*|#)/.test(l)

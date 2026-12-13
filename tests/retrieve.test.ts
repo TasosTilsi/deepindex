@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
@@ -271,20 +271,55 @@ describe('retrieve', () => {
       const dbPath = join(dir, 'test.db');
       const db = initDb(dbPath);
       // The fixture file is at fixtures/sample-repo/src/with-comments.ts.
-      // We register it with startLine=3 (where 'export function auth' begins).
+      // Symbol rows are 0-based tree-sitter rows: 'export function auth' is row 2
+      // and the closing brace is row 4.
       const rel = 'src/with-comments.ts';
       db.exec(
         `INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('${rel}', 'h', 1, 1, 'ts', 1)`
       );
       const fid = (db.prepare(`SELECT id FROM files WHERE path = ?`).get(rel) as { id: number }).id;
       db.prepare(
-        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 3, 5, 1)`
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 2, 4, 1)`
       ).run(fid);
       const r = retrieve(db, 'auth', { repoPath: resolve(process.cwd(), 'fixtures/sample-repo') });
       expect(r.length).toBeGreaterThan(0);
       const hit = r[0];
       expect(hit.summary).not.toMatch(/^\/\/ header comment/);
       expect(hit.summary).toMatch(/export function auth/);
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('treats symbol rows as 0-based: no preceding line, includes the last line', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-summary-rows-'));
+      const dbPath = join(dir, 'test.db');
+      const db = initDb(dbPath);
+      // Row 0 is UNRELATED, the auth symbol spans comment rows 1-2 and its
+      // declaration is the symbol's last line (row 3). Reading a 0-based start
+      // as 1-based would summarize row 0; dropping the +1 end would miss row 3.
+      const rel = 'summary.ts';
+      writeFileSync(
+        join(dir, rel),
+        [
+          `const UNRELATED = 'untouched';`,
+          `// auth function follows`,
+          `// (second comment line)`,
+          `export function auth(): number { return 1; }`,
+        ].join('\n')
+      );
+      db.exec(
+        `INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('${rel}', 'h', 1, 1, 'ts', 1)`
+      );
+      const fid = (db.prepare(`SELECT id FROM files WHERE path = ?`).get(rel) as { id: number }).id;
+      db.prepare(
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 1, 3, 1)`
+      ).run(fid);
+      const r = retrieve(db, 'auth', { repoPath: dir });
+      expect(r.length).toBeGreaterThan(0);
+      const hit = r[0];
+      expect(hit.summary).not.toMatch(/UNRELATED/);
+      expect(hit.summary).toMatch(/export function auth/);
+      expect(hit.summary).toContain('return 1');
       db.close();
       rmSync(dir, { recursive: true, force: true });
     });
