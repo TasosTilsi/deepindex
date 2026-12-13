@@ -40,25 +40,50 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [symbolsPath, setSymbolsPath] = useState('');
   const [overview, setOverview] = useState<Overview | null>(null);
+  // Hold the overview fetch until the project list has resolved, so the first
+  // project selection does not fire a throwaway fetch for `?project=` (no
+  // project) and then a second one.
+  const [projectsLoaded, setProjectsLoaded] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     fetch('/api/projects')
       .then((r) => r.json())
       .then((d) => {
+        if (cancelled) return;
         setProjects(d.projects ?? []);
         if (d.projects?.length > 0) setProject(d.projects[0].name);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setProjectsLoaded(true);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const qs = project ? `?project=${encodeURIComponent(project)}` : '';
 
+  // E-14: a project switch clears the footer counts immediately and ignores
+  // the previous project's in-flight response; a failed fetch leaves them
+  // blank rather than showing another project's data.
   useEffect(() => {
+    if (!projectsLoaded) return;
+    let cancelled = false;
+    setOverview(null);
     fetch(withProject('/api/overview', qs))
       .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setOverview(d))
-      .catch(() => {});
-  }, [qs]);
+      .then((d) => {
+        if (!cancelled) setOverview(d ?? null);
+      })
+      .catch(() => {
+        if (!cancelled) setOverview(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [qs, projectsLoaded]);
 
   const selectEntity = (id: string) => setSelection({ kind: 'entity', id });
   const selectSymbol = (id: number) => setSelection({ kind: 'symbol', id });

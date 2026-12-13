@@ -62,7 +62,16 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
   const [mode, setMode] = useState<SearchMode>(initialMode);
   const [kindFilter, setKindFilter] = useState<HitKind | 'all'>('all');
   const [lastExecuted, setLastExecuted] = useState('');
+  // The mode that produced the rows currently on screen. Mode changes keep the
+  // old rows until the re-run lands, so the label/badges must follow the rows,
+  // not the toggle (E-08).
+  const [resultMode, setResultMode] = useState<SearchMode | null>(null);
   const requestRef = useRef(0);
+  // Latest submitted query — including one whose response is still pending.
+  // A mode change re-runs this, never the last successfully completed query.
+  const latestQueryRef = useRef('');
+  const firstQsRef = useRef(true);
+  const firstModeRef = useRef(true);
 
   const embedStatus = useApi<EmbedStatus>(withProject('/api/embed-status', qs));
   // Only an explicit available:false disables segments — loading/error stay optimistic (UI-SPEC §1.4, E-09).
@@ -70,43 +79,75 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
 
   const run = async (query: string) => {
     if (!query.trim()) return;
+    latestQueryRef.current = query;
     const id = ++requestRef.current; // E-08: superseded responses are discarded
+    const requestMode = mode; // rows are labelled with the mode that produced them
+    const newQuery = query !== lastExecuted;
     setLoading(true);
     setError(null);
-    // A new query invalidates symbol rows from the previous one immediately;
-    // a same-query re-run (mode change) keeps them (the effect below reuses them).
-    if (query !== lastExecuted) setSymbolMatches([]);
+    // A new query never reuses the previous query's rows (or its mode); a
+    // same-query re-run (mode change) keeps them until the new rows land.
+    if (newQuery) {
+      setResults(null);
+      setResultMode(null);
+      setSymbolMatches([]);
+    }
     try {
-      const r = await fetch(withProject(`/api/search?q=${encodeURIComponent(query)}&mode=${mode}&limit=20`, qs));
+      const r = await fetch(withProject(`/api/search?q=${encodeURIComponent(query)}&mode=${requestMode}&limit=20`, qs));
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data = await r.json();
       if (requestRef.current !== id) return;
       setResults(data);
+      setResultMode(requestMode);
       setLastExecuted(query);
     } catch (e) {
       if (requestRef.current !== id) return;
+      // An errored query has no rows to show: never leave another query's or
+      // mode's rows under the error.
+      setResults(null);
+      setResultMode(null);
+      setSymbolMatches([]);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (requestRef.current === id) setLoading(false);
     }
   };
 
-  // R-W4: project switch clears stale results/error before any re-run (E-14).
-  useEffect(() => {
-    setResults(null);
-    setError(null);
-  }, [qs]);
-
-  // Re-run when the topbar submits a new query (initialQuery changes).
+  // Topbar submits a new query (initialQuery changes): adopt and run it.
   useEffect(() => {
     setQ(initialQuery);
     if (initialQuery.trim()) void run(initialQuery);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialQuery, qs]);
+  }, [initialQuery]);
 
-  // R-W3: mode change re-runs the LAST EXECUTED query — drafts (q) are not re-run.
+  // R-W4/E-14: project switch never leaves another project's rows on screen.
+  // Invalidate the in-flight request first so its response cannot land, then
+  // re-run the latest submitted query against the new project.
   useEffect(() => {
-    if (lastExecuted.trim()) void run(lastExecuted);
+    if (firstQsRef.current) {
+      firstQsRef.current = false;
+      return;
+    }
+    requestRef.current++;
+    setResults(null);
+    setResultMode(null);
+    setError(null);
+    setSymbolMatches([]);
+    setLoading(false);
+    const query = latestQueryRef.current;
+    if (query.trim()) void run(query);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qs]);
+
+  // R-W3: mode change re-runs the latest submitted query — pending included —
+  // so a mode switch mid-search cannot discard it. Drafts (q) are not re-run.
+  useEffect(() => {
+    if (firstModeRef.current) {
+      firstModeRef.current = false;
+      return;
+    }
+    const query = latestQueryRef.current;
+    if (query.trim()) void run(query);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
 
@@ -207,7 +248,7 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
               </>
             )}
           </span>
-          <span>MODE: {mode.toUpperCase()}</span>
+          <span>MODE: {(resultMode ?? mode).toUpperCase()}</span>
         </div>
       )}
       {symbolMatches.length > 0 && (kindFilter === 'all' || kindFilter === 'symbol') && (
@@ -296,7 +337,7 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
                       <span className="material-symbols-outlined">account_tree</span> View in Graph
                     </button>
                   )}
-                  <ScoreBadge hit={h} mode={mode} />
+                  <ScoreBadge hit={h} mode={resultMode ?? mode} />
                 </div>
               </div>
             );

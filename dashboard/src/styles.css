@@ -655,6 +655,9 @@ body {
   background-size: 40px 40px;
   position: relative;
 }
+/* vis-network clears the children of the container it is given, so it lives
+   in its own absolutely-filled layer beneath the React-rendered overlays. */
+.graph-canvas { position: absolute; inset: 0; }
 .graph-toolbar {
   position: absolute;
   top: 14px;
