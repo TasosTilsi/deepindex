@@ -14,6 +14,7 @@ import {
   SYMBOL_COLUMNS,
   callVia,
   compareByPathAndId,
+  isWithinSpan,
   mapSymbol,
   type SymbolRow,
 } from './symbol-rows.js';
@@ -217,11 +218,13 @@ function resolveNestedMethod(
   // Two matching classes may be in the same file; dedupe before deciding ambiguity.
   const candidates = new Map<number, SymbolDef>();
   for (const type of types) {
+    // The SQL line bounds are a cheap prefilter; columns then decide the boundary rows so
+    // two sibling classes declared on one line do not each claim the other's methods.
     const methods = selectSymbols(
       db,
       'f.path = ? AND s.name = ? AND s.start_line >= ? AND s.end_line <= ? AND s.id != ?',
       [type.path, methodName, type.startLine, type.endLine, type.id]
-    );
+    ).filter((method) => isWithinSpan(method, type));
     for (const method of methods) candidates.set(method.id, method);
   }
 
@@ -318,6 +321,8 @@ interface UsageSqlRow {
   enclosingPath: string | null;
   enclosingStartLine: number | null;
   enclosingEndLine: number | null;
+  enclosingStartCol: number | null;
+  enclosingEndCol: number | null;
   enclosingExported: number | null;
   enclosingDocstring: string | null;
 }
@@ -338,6 +343,8 @@ function mapUsage(row: UsageSqlRow): UsageHit {
     row.enclosingPath !== null &&
     row.enclosingStartLine !== null &&
     row.enclosingEndLine !== null &&
+    row.enclosingStartCol !== null &&
+    row.enclosingEndCol !== null &&
     row.enclosingExported !== null
   ) {
     hit.enclosing = {
@@ -347,6 +354,8 @@ function mapUsage(row: UsageSqlRow): UsageHit {
       path: row.enclosingPath,
       startLine: row.enclosingStartLine,
       endLine: row.enclosingEndLine,
+      startCol: row.enclosingStartCol,
+      endCol: row.enclosingEndCol,
       exported: row.enclosingExported === 1,
       docstring: row.enclosingDocstring ?? '',
     };
@@ -405,7 +414,8 @@ function queryUsages(
               r.kind AS kind, r.receiver AS receiver, r.confidence AS confidence,
               es.id AS enclosingId, es.name AS enclosingName, es.kind AS enclosingKind,
               ef.path AS enclosingPath, es.start_line AS enclosingStartLine,
-              es.end_line AS enclosingEndLine, es.exported AS enclosingExported,
+              es.end_line AS enclosingEndLine, es.start_col AS enclosingStartCol,
+              es.end_col AS enclosingEndCol, es.exported AS enclosingExported,
               es.docstring AS enclosingDocstring
          FROM symbol_refs r
          JOIN files f ON f.id = r.file_id

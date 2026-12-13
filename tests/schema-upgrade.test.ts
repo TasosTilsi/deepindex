@@ -102,7 +102,7 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
-  it('migrates a v8 store to v9, creates both binding tables, and re-parses', async () => {
+  it('migrates a v8 store through v9 and v10, creating both binding tables and the symbol columns', async () => {
     const repo = repoWithExternalImport();
     const dbPath = join(repo, '.deepindex.db');
     try {
@@ -115,7 +115,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written.close();
 
       const upgraded = initDb(dbPath);
-      expect(upgraded.pragma('user_version', { simple: true })).toBe(9);
+      expect(upgraded.pragma('user_version', { simple: true })).toBe(10);
 
       const tables = (
         upgraded
@@ -138,7 +138,7 @@ describe('upgrading a store written by an older deepindex', () => {
         expect.arrayContaining(['id', 'file_id', 'local_name', 'target_file_id', 'imported_name'])
       );
 
-      // The v9 bump marks the store stale, so the next build re-parapses and refills bindings.
+      // The version bumps mark the store stale, so the next build re-parses and refills bindings.
       const forced = await buildGraph(upgraded, repo);
       expect(forced.fileCount).toBeGreaterThan(0);
       const bindings = upgraded.prepare('SELECT name FROM local_bindings').all() as Array<{
@@ -146,6 +146,42 @@ describe('upgrading a store written by an older deepindex', () => {
       }>;
       expect(bindings).toContainEqual({ name: 'p' });
 
+      upgraded.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('migrates a v9 store to v10 by adding symbol columns and re-parsing once', async () => {
+    const repo = repoWithExternalImport();
+    const dbPath = join(repo, '.deepindex.db');
+    try {
+      const written = initDb(dbPath);
+      await buildGraph(written, repo);
+      // Simulate a store written before v10: no column spans and no v10 values.
+      written.exec('ALTER TABLE symbols DROP COLUMN start_col');
+      written.exec('ALTER TABLE symbols DROP COLUMN end_col');
+      written.pragma('user_version = 9');
+      written.close();
+
+      const upgraded = initDb(dbPath);
+      expect(upgraded.pragma('user_version', { simple: true })).toBe(10);
+      const symbolCols = (
+        upgraded.pragma('table_info(symbols)') as Array<{ name: string }>
+      ).map((column) => column.name);
+      expect(symbolCols).toEqual(expect.arrayContaining(['start_col', 'end_col']));
+
+      // The v10 bump marks the store stale, so the next build re-parses and fills the columns.
+      const forced = await buildGraph(upgraded, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+      const read = upgraded
+        .prepare("SELECT start_col, end_col FROM symbols WHERE name = 'read'")
+        .get() as { start_col: number; end_col: number };
+      expect(read.end_col).toBeGreaterThan(read.start_col);
+
+      // The marker is consumed: the following build is incremental again.
+      const incremental = await buildGraph(upgraded, repo);
+      expect(incremental.fileCount).toBe(0);
       upgraded.close();
     } finally {
       rmSync(repo, { recursive: true, force: true });
@@ -168,13 +204,13 @@ describe('upgrading a store written by an older deepindex', () => {
 
       const written = initDb(dbPath);
       await buildGraph(written, repo);
-      // Simulate a store written at user_version 9 by a build that did not record import
-      // bindings: the table is empty and no backfill marker exists yet.
+      // Simulate a store whose build predated import-binding extraction: the table is
+      // empty and no backfill marker exists yet, without a schema version to signal it.
       written.exec('DELETE FROM import_bindings');
       written
         .prepare("DELETE FROM metadata WHERE key = 'import_bindings_extracted_at'")
         .run();
-      expect(written.pragma('user_version', { simple: true })).toBe(9);
+      expect(written.pragma('user_version', { simple: true })).toBe(10);
       written.close();
 
       const reopened = initDb(dbPath);
@@ -215,11 +251,11 @@ describe('upgrading a store written by an older deepindex', () => {
       written
         .prepare("DELETE FROM metadata WHERE key = 'go_function_kind_reparsed_at'")
         .run();
-      expect(written.pragma('user_version', { simple: true })).toBe(9);
+      expect(written.pragma('user_version', { simple: true })).toBe(10);
       written.close();
 
       const reopened = initDb(dbPath);
-      expect(reopened.pragma('user_version', { simple: true })).toBe(9);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(10);
       const forced = await buildGraph(reopened, repo);
       expect(forced.fileCount).toBeGreaterThan(0);
 

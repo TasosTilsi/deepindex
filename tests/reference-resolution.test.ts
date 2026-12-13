@@ -772,6 +772,59 @@ describe('deterministic reference resolution', () => {
     expect(receiverRef.confidence).toBe('unresolved');
   });
 
+  it('keeps a one-line class local out of receiver resolution', async () => {
+    const repo = await makeRepo({
+      'a.ts':
+        'export class A { m() { const run = () => 1; return run(); } test(a: A) { return a.run(); } }\n',
+    });
+
+    // Every declaration shares row 0, so line-only containment would treat the local
+    // `run` inside `m` as a direct member of `A`. Columns must keep it out.
+    const receiverRef = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence
+           FROM symbol_refs
+          WHERE file_id = ? AND name = 'run' AND receiver IS NOT NULL`
+      )
+      .get(repo.fileId('a.ts')) as { target: number | null; confidence: string };
+
+    expect(receiverRef.target).toBeNull();
+    expect(receiverRef.confidence).toBe('unresolved');
+  });
+
+  it('keeps same-line sibling classes each owning their own direct method', async () => {
+    const repo = await makeRepo({
+      'a.ts':
+        'export class First { run() { return 1; } } export class Second { run() { return 2; } }\n',
+    });
+
+    const runs = repo.db
+      .prepare("SELECT id FROM symbols WHERE file_id = ? AND name = 'run' ORDER BY start_col ASC")
+      .all(repo.fileId('a.ts')) as Array<{ id: number }>;
+    expect(runs).toHaveLength(2);
+
+    // With line-only containment both `run` methods sit inside both class spans, so the
+    // dotted target would be ambiguous. Columns make each class own its own method.
+    const first = resolveSymbolTarget(repo.db, 'First.run');
+    const second = resolveSymbolTarget(repo.db, 'Second.run');
+    expect(first.kind).toBe('symbol');
+    expect(second.kind).toBe('symbol');
+    if (first.kind !== 'symbol' || second.kind !== 'symbol') return;
+    expect(first.symbol.id).toBe(runs[0]!.id);
+    expect(second.symbol.id).toBe(runs[1]!.id);
+  });
+
+  it('still resolves a real direct method on a one-line class', async () => {
+    const repo = await makeRepo({
+      'a.ts': 'export class A { run() { return 1; } test(a: A) { return a.run(); } }\n',
+    });
+
+    const run = repo.symbolId('a.ts', 'run');
+    const ref = repo.ref('a.ts', 'run');
+    expect(ref.target).toBe(run);
+    expect(ref.confidence).toBe('heuristic');
+  });
+
   it('does not grant an exact binding across incompatible kinds', async () => {
     const repo = await makeRepo({
       'a.ts': 'export interface helper { value: number; }\n',

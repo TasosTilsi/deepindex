@@ -11,12 +11,15 @@ export interface SymbolRow {
   path: string;
   startLine: number;
   endLine: number;
+  startCol: number;
+  endCol: number;
   exported: number;
   docstring: string | null;
 }
 
 export const SYMBOL_COLUMNS = `s.id AS id, s.name AS name, s.kind AS kind, f.path AS path,
-       s.start_line AS startLine, s.end_line AS endLine, s.exported AS exported,
+       s.start_line AS startLine, s.end_line AS endLine,
+       s.start_col AS startCol, s.end_col AS endCol, s.exported AS exported,
        s.docstring AS docstring`;
 
 export function mapSymbol(row: SymbolRow): SymbolDef {
@@ -27,9 +30,31 @@ export function mapSymbol(row: SymbolRow): SymbolDef {
     path: row.path,
     startLine: row.startLine,
     endLine: row.endLine,
+    startCol: row.startCol,
+    endCol: row.endCol,
     exported: row.exported === 1,
     docstring: row.docstring ?? '',
   };
+}
+
+/** A symbol's source span: 0-based, end rows inclusive, end columns exclusive. */
+export interface SourceSpan {
+  startLine: number;
+  endLine: number;
+  startCol: number;
+  endCol: number;
+}
+
+/** Whether `inner` sits inside `outer`. Rows decide across lines; columns decide only when
+ *  the boundary rows are shared, which is what tells same-line siblings apart. */
+export function isWithinSpan(inner: SourceSpan, outer: SourceSpan): boolean {
+  const startsAfter =
+    inner.startLine > outer.startLine ||
+    (inner.startLine === outer.startLine && inner.startCol >= outer.startCol);
+  const endsBefore =
+    inner.endLine < outer.endLine ||
+    (inner.endLine === outer.endLine && inner.endCol <= outer.endCol);
+  return startsAfter && endsBefore;
 }
 
 /** Deterministic candidate order shared by every resolution branch. */

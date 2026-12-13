@@ -2,7 +2,7 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SCHEMA_VERSION = 9;
+const SCHEMA_VERSION = 10;
 
 const SCHEMA_V2 = `
 CREATE TABLE IF NOT EXISTS health_signals (
@@ -296,6 +296,10 @@ CREATE TABLE IF NOT EXISTS symbols (
   kind TEXT NOT NULL,
   start_line INTEGER NOT NULL,
   end_line INTEGER NOT NULL,
+  -- V10: 0-based tree-sitter columns. Needed to tell same-line declarations
+  -- apart (a one-line class and its method/local share a row span).
+  start_col INTEGER NOT NULL DEFAULT 0,
+  end_col INTEGER NOT NULL DEFAULT 0,
   exported INTEGER NOT NULL,
   complexity INTEGER DEFAULT 0
 );
@@ -364,6 +368,13 @@ export function initDb(dbPath: string): Database.Database {
   // column up after an interrupted open.
   if (v < 8) db.exec(SCHEMA_V8);
   if (v < 9) db.exec(SCHEMA_V9);
+  // V10: source columns for true span containment. Fresh databases get them from the
+  // base CREATE TABLE above; this idempotent ALTER ladder upgrades existing stores (and
+  // repairs an interrupted open, where user_version is still below 10).
+  if (v < 10) {
+    addColumnIfMissing(db, 'symbols', 'start_col', 'start_col INTEGER NOT NULL DEFAULT 0');
+    addColumnIfMissing(db, 'symbols', 'end_col', 'end_col INTEGER NOT NULL DEFAULT 0');
+  }
   // Idempotent column migration: `complexity` was added to the base CREATE
   // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
   // pre-existing .deepindex.db lacks the column. Add it if missing. This is the

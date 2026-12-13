@@ -4,17 +4,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
 
-describe('schema v8/v9', () => {
+describe('schema v8/v9/v10', () => {
   afterEach(() => closeDb());
-  it('creates reference tables, checked_at, and the unique edge index', () => {
+  it('creates reference tables, symbol columns, checked_at, and the unique edge index', () => {
     const db = initDb(':memory:');
-    expect((db.pragma('user_version', { simple: true }))).toBe(9);
+    expect((db.pragma('user_version', { simple: true }))).toBe(10);
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
       .map((r) => r.name);
     expect(tables).toContain('symbol_refs');
     expect(tables).toContain('symbol_fingerprints');
     const fileCols = db.pragma('table_info(files)') as { name: string }[];
     expect(fileCols.some((c) => c.name === 'checked_at')).toBe(true);
+    const symbolCols = db.pragma('table_info(symbols)') as { name: string }[];
+    expect(symbolCols.some((c) => c.name === 'start_col')).toBe(true);
+    expect(symbolCols.some((c) => c.name === 'end_col')).toBe(true);
     const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as { name: string }[];
     expect(indexes.some((i) => i.name === 'idx_edges_unique')).toBe(true);
   });
@@ -70,7 +73,7 @@ describe('schema v8/v9', () => {
         .prepare("SELECT name FROM sqlite_master WHERE type='index'")
         .all() as { name: string }[];
       expect(indexes.some((i) => i.name === 'idx_edges_unique')).toBe(true);
-      expect(migrated.pragma('user_version', { simple: true })).toBe(9);
+      expect(migrated.pragma('user_version', { simple: true })).toBe(10);
     } finally {
       closeDb();
       rmSync(dir, { recursive: true, force: true });

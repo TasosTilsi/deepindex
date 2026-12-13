@@ -16,6 +16,10 @@ export interface ParsedSymbol {
   kind: string;
   startLine: number;
   endLine: number;
+  /** 0-based tree-sitter column where the declaration's span starts. */
+  startCol: number;
+  /** 0-based tree-sitter column one past where the declaration's span ends. */
+  endCol: number;
   /** 1-based line of the declaration's name token. */
   nameLine: number;
   /** 0-based column of the name token's first character. */
@@ -268,6 +272,8 @@ function elixirDefinitionSymbol(node: SyntaxNode): ParsedSymbol | null {
     kind: target.text === 'defmodule' ? 'class' : 'method',
     startLine: node.startPosition.row,
     endLine: node.endPosition.row,
+    startCol: node.startPosition.column,
+    endCol: node.endPosition.column,
     nameLine: nameNode.startPosition.row + 1,
     nameStartCol: nameNode.startPosition.column,
     nameEndCol: nameNode.endPosition.column,
@@ -305,6 +311,8 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
               kind: 'const',
               startLine: child.startPosition.row,
               endLine: child.endPosition.row,
+              startCol: child.startPosition.column,
+              endCol: child.endPosition.column,
               nameLine: nameNode.startPosition.row + 1,
               nameStartCol: nameNode.startPosition.column,
               nameEndCol: nameNode.endPosition.column,
@@ -361,6 +369,8 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
           kind: 'const',
           startLine: node.startPosition.row,
           endLine: node.endPosition.row,
+          startCol: node.startPosition.column,
+          endCol: node.endPosition.column,
           nameLine: nameNode.startPosition.row + 1,
           nameStartCol: nameNode.startPosition.column,
           nameEndCol: nameNode.endPosition.column,
@@ -572,6 +582,8 @@ function nodeToSymbol(
     kind: config.nodeMap[node.type] || 'unknown',
     startLine: node.startPosition.row,
     endLine: node.endPosition.row,
+    startCol: node.startPosition.column,
+    endCol: node.endPosition.column,
     nameLine: nameNode.startPosition.row + 1,
     nameStartCol: nameNode.startPosition.column,
     nameEndCol: nameNode.endPosition.column,

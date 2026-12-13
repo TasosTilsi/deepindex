@@ -358,6 +358,8 @@ interface ResolvedSymbolRow {
   exported: number;
   start_line: number;
   end_line: number;
+  start_col: number;
+  end_col: number;
   /** Repo-relative file path; part of the deterministic candidate tie-break. */
   path: string;
 }
@@ -365,26 +367,40 @@ interface ResolvedSymbolRow {
 /** Symbol kinds that declare a type whose methods can be receiver-resolved. */
 const TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'type', 'enum']);
 
-/** A symbol's 0-based, end-inclusive row span. The symbol table stores no columns. */
-interface LineSpan {
+/** A symbol's 0-based span. End rows are inclusive; end columns are exclusive on that row. */
+interface Span {
   start_line: number;
   end_line: number;
-}
-
-/** Whether `inner`'s row span sits inside `outer`'s. */
-function isWithinSpan(inner: LineSpan, outer: LineSpan): boolean {
-  return inner.start_line >= outer.start_line && inner.end_line <= outer.end_line;
+  start_col: number;
+  end_col: number;
 }
 
 /**
- * Strict row-span containment, used to tell a local function from a member declared
- * on the same row as its container. Without columns, two siblings declared on one line
- * share the type's line span and must not be treated as containing each other.
+ * Whether `inner`'s span sits inside `outer`'s. Rows decide across lines; on a shared
+ * boundary row the columns decide. That is what tells two declarations on one line apart.
  */
-function strictlyWithinSpan(inner: LineSpan, outer: LineSpan): boolean {
+function isWithinSpan(inner: Span, outer: Span): boolean {
+  const startsAfter =
+    inner.start_line > outer.start_line ||
+    (inner.start_line === outer.start_line && inner.start_col >= outer.start_col);
+  const endsBefore =
+    inner.end_line < outer.end_line ||
+    (inner.end_line === outer.end_line && inner.end_col <= outer.end_col);
+  return startsAfter && endsBefore;
+}
+
+/**
+ * Strict span containment, used to tell a local function from a member declared on the
+ * same row as its container. It needs one boundary strictly outside the inner span — a
+ * shared row alone is not enough, because a column range can separate siblings.
+ */
+function strictlyWithinSpan(inner: Span, outer: Span): boolean {
   return (
     isWithinSpan(inner, outer) &&
-    (outer.start_line < inner.start_line || outer.end_line > inner.end_line)
+    (outer.start_line < inner.start_line ||
+      (outer.start_line === inner.start_line && outer.start_col < inner.start_col) ||
+      outer.end_line > inner.end_line ||
+      (outer.end_line === inner.end_line && outer.end_col > inner.end_col))
   );
 }
 
@@ -458,7 +474,10 @@ function enclosingContainer(
     if (
       best === undefined ||
       span < bestSpan ||
-      (span === bestSpan && container.start_line > best.start_line)
+      (span === bestSpan && container.start_line > best.start_line) ||
+      (span === bestSpan &&
+        container.start_line === best.start_line &&
+        container.start_col > best.start_col)
     ) {
       best = container;
     }
@@ -622,7 +641,8 @@ function importBindingKey(fileId: number, localName: string): string {
 export function resolveReferences(db: Database.Database): ResolutionCounts {
   const symbols = db
     .prepare(
-      `SELECT s.id, s.file_id, s.name, s.kind, s.exported, s.start_line, s.end_line, f.path
+      `SELECT s.id, s.file_id, s.name, s.kind, s.exported,
+              s.start_line, s.end_line, s.start_col, s.end_col, f.path
          FROM symbols s
          JOIN files f ON f.id = s.file_id
         ORDER BY s.id`

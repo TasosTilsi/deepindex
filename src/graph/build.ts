@@ -114,8 +114,9 @@ export async function buildGraph(
        parsed_at = excluded.parsed_at`
   );
   const insertSymbol = db.prepare(
-    `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported, complexity, docstring)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO symbols
+       (file_id, name, kind, start_line, end_line, start_col, end_col, exported, complexity, docstring)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const insertImport = db.prepare(
     `INSERT INTO imports (file_id, source, resolved_file_id, resolved, external)
@@ -283,7 +284,16 @@ export async function buildGraph(
     }[] = [];
     for (const s of symbols) {
       const info = insertSymbol.run(
-        fileId, s.name, s.kind, s.startLine, s.endLine, s.exported ? 1 : 0, s.complexity, s.docstring ?? '',
+        fileId,
+        s.name,
+        s.kind,
+        s.startLine,
+        s.endLine,
+        s.startCol,
+        s.endCol,
+        s.exported ? 1 : 0,
+        s.complexity,
+        s.docstring ?? '',
       );
       insertedSymbols.push({
         id: Number(info.lastInsertRowid),

@@ -177,6 +177,10 @@ export interface SymbolDef {
   startLine: number;
   /** 0-based tree-sitter end row (inclusive). */
   endLine: number;
+  /** 0-based tree-sitter start column. */
+  startCol: number;
+  /** 0-based tree-sitter end column (exclusive on `endLine`). */
+  endCol: number;
   exported: boolean;
   docstring?: string;
 }
