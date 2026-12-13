@@ -886,3 +886,69 @@ describe('parameter and local binding collection', () => {
     expect(bindings.map((binding) => binding.name)).not.toContain('MyType');
   });
 });
+
+describe('import binding extraction', () => {
+  const summary = (imports: Array<{ source: string; bindings?: Array<{ localName: string; importedName: string | null }> }>) =>
+    imports.map((imp) => ({ source: imp.source, bindings: imp.bindings ?? [] }));
+
+  it('extracts TS namespace and default aliases but not named imports', async () => {
+    const { imports } = await parseFile(
+      'a.ts',
+      [
+        "import * as ns from './ns.js';",
+        "import def from './def.js';",
+        "import { helper, other as h } from './named.js';",
+        "import './side.js';",
+      ].join('\n'),
+      '.ts'
+    );
+
+    expect(summary(imports)).toEqual([
+      { source: './ns.js', bindings: [{ localName: 'ns', importedName: null }] },
+      { source: './def.js', bindings: [{ localName: 'def', importedName: 'default' }] },
+      { source: './named.js', bindings: [] },
+      { source: './side.js', bindings: [] },
+    ]);
+  });
+
+  it('extracts Python module aliases and skips dotted bare and from imports', async () => {
+    const { imports } = await parseFile(
+      'use.py',
+      ['import lib', 'import pkg.mod', 'import pkg.mod as m', 'from lib import helper'].join('\n'),
+      '.py'
+    );
+
+    expect(summary(imports)).toEqual([
+      { source: 'lib', bindings: [{ localName: 'lib', importedName: null }] },
+      { source: 'pkg.mod', bindings: [] },
+      { source: 'pkg.mod', bindings: [{ localName: 'm', importedName: null }] },
+      { source: 'lib', bindings: [] },
+    ]);
+  });
+
+  it('extracts Rust module aliases and records no binding for lists or wildcards', async () => {
+    const { imports } = await parseFile(
+      'use.rs',
+      [
+        'use self::lib;',
+        'use self::lib as l;',
+        'use self::lib::Thing;',
+        'use self::lib::{helper};',
+        'use self::lib::*;',
+        'mod other;',
+      ].join('\n'),
+      '.rs'
+    );
+
+    expect(summary(imports)).toEqual([
+      { source: 'self::lib', bindings: [{ localName: 'lib', importedName: null }] },
+      { source: 'self::lib', bindings: [{ localName: 'l', importedName: null }] },
+      // The parser records the last path segment; the build drops it when the path names
+      // an item rather than a module (see rustSourceNamesModule).
+      { source: 'self::lib::Thing', bindings: [{ localName: 'Thing', importedName: null }] },
+      { source: 'self::lib', bindings: [] },
+      { source: 'self::lib', bindings: [] },
+      { source: 'self::other', bindings: [{ localName: 'other', importedName: null }] },
+    ]);
+  });
+});

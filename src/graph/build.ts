@@ -12,7 +12,7 @@ import {
   missesInPackageTree,
   isPackageLanguage,
 } from './package-resolve.js';
-import { rustMissesInCrate } from './rust-resolve.js';
+import { rustMissesInCrate, rustSourceNamesModule } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
 import { REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
 import {
@@ -311,9 +311,16 @@ export async function buildGraph(
         if (targetRow) {
           insertImport.run(fileId, imp.source, targetRow.id, 1, 0);
           // Store the local names this import introduces (namespace/default/module aliases)
-          // so the resolver can turn `lib.helper()` into an exact member edge.
-          if (imp.bindings && imp.bindings.length > 0) {
-            insertImportBindings(db, fileId, targetRow.id, imp.bindings);
+          // so the resolver can turn `lib.helper()` into an exact member edge. A Rust `use`
+          // of an ITEM (`use crate::models::User;`) binds a type, not a module alias, so it
+          // must not qualify `User::new()` — only paths naming a module are recorded.
+          const recordsBindings =
+            imp.bindings !== undefined &&
+            imp.bindings.length > 0 &&
+            (langForExt(extname(relPath)) !== 'rust' ||
+              rustSourceNamesModule(absRoot, relPath, imp.source));
+          if (recordsBindings) {
+            insertImportBindings(db, fileId, targetRow.id, imp.bindings!);
           }
         } else {
           // Resolved to a path the walk did not index: we cannot link it, so it counts
@@ -623,26 +630,23 @@ function markReferencesExtracted(db: Database.Database): void {
   }
 }
 
-/** Whether a store needs the one-time import-binding backfill: it has files but no binding
- *  rows and no marker recording that extraction ran. A fresh store has no files yet, and a
- *  repository with no namespace imports legitimately keeps the table empty — the marker is
- *  what stops either case from re-parsing on every build. */
+/** Whether a store needs the one-time import-binding backfill: it has files but no marker
+ *  recording that extraction ran. The marker — not the row count — is authoritative: an
+ *  interrupted backfill can leave some rows behind, and a repository with no namespace
+ *  imports legitimately keeps the table empty. A fresh store has no files yet, so nothing
+ *  is forced. */
 function needsImportBindingBackfill(db: Database.Database): boolean {
-  const hasMarker = (): boolean => {
-    try {
-      return Boolean(
-        db.prepare('SELECT value FROM metadata WHERE key = ?').get(IMPORT_BINDINGS_EXTRACTED_KEY)
-      );
-    } catch {
-      // No metadata table: no marker can be read, so treat it as absent.
+  try {
+    if (
+      db.prepare('SELECT value FROM metadata WHERE key = ?').get(IMPORT_BINDINGS_EXTRACTED_KEY)
+    ) {
       return false;
     }
-  };
-  if (hasMarker()) return false;
+  } catch {
+    // No metadata table: no marker can be read, so treat it as absent.
+  }
   const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
-  if (files.c === 0) return false;
-  const bindings = db.prepare('SELECT COUNT(*) AS c FROM import_bindings').get() as { c: number };
-  return bindings.c === 0;
+  return files.c > 0;
 }
 
 /** Record that import bindings were extracted. Best-effort, like the reference marker. */

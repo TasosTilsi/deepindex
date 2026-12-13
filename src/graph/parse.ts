@@ -765,8 +765,9 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     langKey === 'python' &&
     (node.type === 'import_statement' || node.type === 'import_from_statement')
   ) {
-    // Python module bindings: `import lib` binds `lib`; `import pkg.mod` binds `pkg` (the
-    // first component, unlike the dotted path); `import pkg.mod as m` binds `m`. A
+    // Python module bindings: `import lib` binds `lib` to the resolved module file, and
+    // `import pkg.mod as m` binds `m` to `pkg/mod.py`. A bare `import pkg.mod` binds the
+    // PACKAGE `pkg`, not the resolved `pkg/mod.py`, so it records no binding; a
     // `from lib import helper` imports a member, not a module alias, so it records none.
     if (node.type === 'import_statement') {
       for (const child of node.namedChildren) {

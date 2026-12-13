@@ -195,6 +195,101 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
+  it('re-parses when the backfill marker is absent even though some bindings exist', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
+    const dbPath = join(repo, '.deepindex.db');
+    try {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'lib.ts'), 'export function helper() { return 1; }\n');
+      writeFileSync(
+        join(repo, 'src', 'use.ts'),
+        "import * as lib from './lib.js';\nexport function caller() { return lib.helper(); }\n"
+      );
+
+      const written = initDb(dbPath);
+      await buildGraph(written, repo);
+      const rows = (db: Database.Database): number =>
+        (db.prepare('SELECT COUNT(*) AS c FROM import_bindings').get() as { c: number }).c;
+      expect(rows(written)).toBeGreaterThan(0);
+
+      // An interrupted backfill can leave rows behind. The marker, not the row count, is the
+      // completion signal, so the next build must re-parse even with rows present.
+      written.prepare("DELETE FROM metadata WHERE key = 'import_bindings_extracted_at'").run();
+      written.close();
+
+      const reopened = initDb(dbPath);
+      const forced = await buildGraph(reopened, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+      expect(rows(reopened)).toBeGreaterThan(0);
+
+      const incremental = await buildGraph(reopened, repo);
+      expect(incremental.fileCount).toBe(0);
+      reopened.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('marks extraction complete for a repository with no namespace imports', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
+    try {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'lib.ts'), 'export function helper() { return 1; }\n');
+      writeFileSync(
+        join(repo, 'src', 'use.ts'),
+        "import { helper } from './lib.js';\nexport function caller() { return helper(); }\n"
+      );
+
+      const db = initDb(join(repo, '.deepindex.db'));
+      await buildGraph(db, repo);
+      await buildGraph(db, repo);
+      // No rows are expected, but the marker records that extraction ran, so the empty table
+      // must not force a re-parse on every subsequent build.
+      const marker = db
+        .prepare("SELECT value FROM metadata WHERE key = 'import_bindings_extracted_at'")
+        .get();
+      expect(marker).toBeDefined();
+      expect(
+        (db.prepare('SELECT COUNT(*) AS c FROM import_bindings').get() as { c: number }).c
+      ).toBe(0);
+      const third = await buildGraph(db, repo);
+      expect(third.fileCount).toBe(0);
+      db.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('cascades import bindings when their source or target file is deleted', () => {
+    const db = initDb(':memory:');
+    try {
+      const insertFile = db.prepare(
+        "INSERT INTO files (path, hash, mtime, size) VALUES (?, 'h', 1, 1)"
+      );
+      const sourceId = Number(insertFile.run('source.ts').lastInsertRowid);
+      const targetId = Number(insertFile.run('target.ts').lastInsertRowid);
+      const insertBinding = db.prepare(
+        `INSERT INTO import_bindings (file_id, local_name, target_file_id, imported_name)
+         VALUES (?, 'lib', ?, NULL)`
+      );
+      const bindingCount = (): number =>
+        (db.prepare('SELECT COUNT(*) AS c FROM import_bindings').get() as { c: number }).c;
+
+      insertBinding.run(sourceId, targetId);
+      expect(bindingCount()).toBe(1);
+      db.prepare('DELETE FROM files WHERE id = ?').run(targetId);
+      expect(bindingCount()).toBe(0);
+
+      const newTarget = Number(insertFile.run('target2.ts').lastInsertRowid);
+      insertBinding.run(sourceId, newTarget);
+      expect(bindingCount()).toBe(1);
+      db.prepare('DELETE FROM files WHERE id = ?').run(sourceId);
+      expect(bindingCount()).toBe(0);
+    } finally {
+      db.close();
+    }
+  });
+
   it('cascades local bindings when their symbol or file is deleted', () => {
     const db = initDb(':memory:');
     try {

@@ -426,7 +426,9 @@ describe('deterministic reference resolution', () => {
       'lib.ts': 'export function helper() { return 1; }\n',
       'use.ts':
         "import * as lib from './lib.js';\n" +
-        'export function caller(lib: any) { return lib.helper(); }\n',
+        // Intentionally untyped: an annotation would set receiverType and take the
+        // type-receiver branch, leaving the alias/shadow guard untested.
+        'export function caller(lib) { return lib.helper(); }\n',
     });
 
     expect(repo.ref('use.ts', 'helper')).toMatchObject({
@@ -435,6 +437,90 @@ describe('deterministic reference resolution', () => {
     });
     const caller = repo.symbolId('use.ts', 'caller');
     expect(repo.callEdges(caller).filter((edge) => edge.kind === 'calls')).toHaveLength(0);
+  });
+
+  it('leaves a default-import member unresolved', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export function helper() { return 1; }\n',
+      'use.ts':
+        "import def from './lib.js';\n" +
+        'export function caller() { return def.helper(); }\n',
+    });
+
+    // A default import binds one export, not the module; member lookup through it must not
+    // bind to an unrelated named export of the target file.
+    expect(repo.ref('use.ts', 'helper')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
+  it('resolves a Python aliased module import exactly', async () => {
+    const repo = await makeRepo({
+      'pkg/mod.py': 'def helper():\n    return 1\n',
+      'use.py': 'import pkg.mod as m\n\n\ndef caller():\n    return m.helper()\n',
+    });
+
+    const helper = repo.symbolId('pkg/mod.py', 'helper');
+    expect(repo.ref('use.py', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+  });
+
+  it('leaves a namespace call unresolved when one alias names two targets', async () => {
+    const repo = await makeRepo({
+      'a.ts': 'export function helper() { return 1; }\n',
+      'b.ts': 'export function helper() { return 2; }\n',
+      'use.ts': [
+        "import * as lib from './a.js';",
+        "import * as lib from './b.js';",
+        'export function caller() { return lib.helper(); }',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('use.ts', 'helper')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
+  it('leaves a Rust item import unresolved as a module alias', async () => {
+    const repo = await makeRepo({
+      'src/models.rs': [
+        'pub struct User;',
+        'pub fn new() -> i32 { 0 }',
+      ].join('\n'),
+      'src/use.rs': [
+        'use crate::models::User;',
+        'use crate::models::User as U;',
+        'fn caller() -> i32 { User::new() + U::new() }',
+      ].join('\n'),
+    });
+
+    // `User`/`U` name an item inside models.rs, not the module itself; binding them as a
+    // module alias would turn `User::new()` into an exact call to models.rs's free `new`.
+    const refs = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence
+           FROM symbol_refs WHERE file_id = ? AND name = 'new'`
+      )
+      .all(repo.fileId('src/use.rs')) as Array<{ target: number | null; confidence: string }>;
+    expect(refs.length).toBeGreaterThan(0);
+    expect(refs.every((ref) => ref.target === null && ref.confidence === 'unresolved')).toBe(true);
+  });
+
+  it('resolves an unaliased Rust module use exactly', async () => {
+    const repo = await makeRepo({
+      'src/use/lib.rs': 'pub fn helper() -> i32 { 1 }\n',
+      'src/use.rs': 'use self::lib;\n\nfn caller() -> i32 { lib::helper() }\n',
+    });
+
+    const helper = repo.symbolId('src/use/lib.rs', 'helper');
+    expect(repo.ref('src/use.rs', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
   });
 
   it('records import bindings for namespace, default, Python and Rust aliases', async () => {

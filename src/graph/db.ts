@@ -179,8 +179,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
  * declaration name with the symbol whose body owns it, so the resolver can leave a
  * bare call unresolved when the name is shadowed by a parameter/local instead of
  * binding it to a same-named function. `import_bindings` records the local name an
- * import binds (`import { a as b }`, `import * as ns`); the import resolver fills it
- * without another schema bump. Both cascade with the rows they describe. Plain SQL
+ * import binds to a module (`import * as ns`, a default import, Python `import mod`,
+ * Rust `use ... as ns` / `mod x`); the resolver uses the namespace forms (schema v9
+ * is created here, populated by the build, and needs no further version bump). Both
+ * cascade with the rows they describe. Plain SQL
  * only: initDb must never need the sqlite-vec extension.
  */
 const SCHEMA_V9 = `

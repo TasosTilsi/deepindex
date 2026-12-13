@@ -627,11 +627,13 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     .all() as Array<{ file_id: number; resolved_file_id: number }>;
   // Namespace/module aliases per importing file (schema v9). A receiver with no derivable
   // type is looked up here: `lib` in `lib.helper()` is the local name an import bound.
+  // `imported_name IS NULL` excludes default imports: `import def from './x'` binds one
+  // export, not the module, so `def.helper()` must not resolve to a same-named export.
   const importBindingRows = db
     .prepare(
       `SELECT file_id, local_name, target_file_id
          FROM import_bindings
-        WHERE target_file_id IS NOT NULL`
+        WHERE target_file_id IS NOT NULL AND imported_name IS NULL`
     )
     .all() as Array<{ file_id: number; local_name: string; target_file_id: number }>;
   // Ref files need not own a symbol (top-level calls), so read languages from `files`
