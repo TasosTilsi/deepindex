@@ -591,8 +591,14 @@ describe('findCycles (task 3.2)', () => {
 
     const page = findCycles(db, { limit: 20, offset: 200 });
 
-    expect(page).toHaveLength(20);
-    expect(page[0]!.files).toEqual(['src/c200/a.ts', 'src/c200/b.ts']);
+    // The loop inserts c000..c249 in path order, so the sorted cycle list is
+    // deterministic: offset 200 starts at c200, and the page is contiguous
+    // through its last element c219.
+    const expected = Array.from({ length: 20 }, (_, i) => {
+      const dir = `src/c${String(200 + i).padStart(3, '0')}`;
+      return [`${dir}/a.ts`, `${dir}/b.ts`];
+    });
+    expect(page.map((cycle) => cycle.files)).toEqual(expected);
   });
 
   it('returns a short final page when the offset window runs past the end', () => {
@@ -606,8 +612,14 @@ describe('findCycles (task 3.2)', () => {
 
     const page = findCycles(db, { limit: 20, offset: 190 });
 
-    expect(page).toHaveLength(10);
-    expect(page[0]!.files[0]).toBe('src/c190/a.ts');
+    // c190..c199 are the final 10 cycles; assert the contiguous window and
+    // that the last element is c199, not a truncated or duplicated one.
+    const expected = Array.from({ length: 10 }, (_, i) => {
+      const dir = `src/c${String(190 + i).padStart(3, '0')}`;
+      return [`${dir}/a.ts`, `${dir}/b.ts`];
+    });
+    expect(page.map((cycle) => cycle.files)).toEqual(expected);
+    expect(page[page.length - 1]!.files[0]).toBe('src/c199/a.ts');
   });
 });
 

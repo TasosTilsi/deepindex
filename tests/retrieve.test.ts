@@ -324,6 +324,41 @@ describe('retrieve', () => {
       rmSync(dir, { recursive: true, force: true });
     });
 
+    it('summarizes a parser-realistic span that starts at the declaration row', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-summary-decl-'));
+      const dbPath = join(dir, 'test.db');
+      const db = initDb(dbPath);
+      // A real parser starts a symbol's span at its declaration, not at any
+      // preceding line. With the declaration at row 1, treating 0-based rows
+      // as 1-based would summarize the unrelated row 0 instead.
+      const rel = 'decl.ts';
+      writeFileSync(
+        join(dir, rel),
+        [
+          `const UNRELATED = 'untouched';`,
+          `export function auth(): number {`,
+          `  return 1;`,
+          `}`,
+          `const TRAILING = 'untouched';`,
+        ].join('\n')
+      );
+      db.exec(
+        `INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('${rel}', 'h', 1, 1, 'ts', 1)`
+      );
+      const fid = (db.prepare(`SELECT id FROM files WHERE path = ?`).get(rel) as { id: number }).id;
+      // tree-sitter span: declaration row 1 through closing brace row 3.
+      db.prepare(
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 1, 3, 1)`
+      ).run(fid);
+      const r = retrieve(db, 'auth', { repoPath: dir });
+      expect(r.length).toBeGreaterThan(0);
+      const hit = r[0];
+      expect(hit.summary).toMatch(/^export function auth/);
+      expect(hit.summary).not.toMatch(/UNRELATED|TRAILING/);
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
     it('payload keys are exactly the original four plus the additive counts', () => {
       const dir = mkdtempSync(join(tmpdir(), 'deepindex-payload-'));
       const db = initDb(join(dir, 'test.db'));

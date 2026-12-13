@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { createWatcher } from '../src/watcher.js';
+import { initDb } from '../src/graph/db.js';
 import { sha256 } from '../src/fingerprint.js';
 
 describe('watcher', () => {
@@ -50,22 +51,10 @@ describe('watcher', () => {
     const target = resolve(join(dir, 'a.ts'));
     writeFileSync(target, 'export const x = 1;\n');
 
-    // Build the store with the real `cache` schema and seed the summary row
-    // the watcher should invalidate.
+    // Build the store with the real schema via initDb (no duplicate DDL) and
+    // seed the summary row the watcher should invalidate.
     const dbPath = join(dir, 'test.db');
-    const seed = new Database(dbPath);
-    seed.exec(`
-      CREATE TABLE cache (
-        key TEXT PRIMARY KEY,
-        content TEXT NOT NULL,
-        hash TEXT NOT NULL,
-        version INTEGER NOT NULL,
-        confidence REAL NOT NULL,
-        size INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL,
-        last_access INTEGER NOT NULL
-      );
-    `);
+    const seed = initDb(dbPath);
     const key = 'summary:' + sha256(target);
     seed
       .prepare(
