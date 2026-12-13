@@ -229,7 +229,9 @@ describe('deterministic reference resolution', () => {
     });
 
     const rows = repo.db
-      .prepare("SELECT target_symbol_id AS target, confidence FROM symbol_refs WHERE name = 'render' ORDER BY id")
+      .prepare(
+        "SELECT target_symbol_id AS target, confidence FROM symbol_refs WHERE name = 'render' AND kind = 'call' ORDER BY id"
+      )
       .all() as Array<{ target: number | null; confidence: string }>;
 
     expect(rows).toHaveLength(4);

@@ -3,7 +3,6 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type Database from 'better-sqlite3';
 import { readVersion } from '../version.js';
 import {
@@ -44,13 +43,19 @@ const DEFAULT_DB = '.deepindex.db';
  * property is a failed lookup, so the protocol result must set `isError` —
  * otherwise clients treat `{ error: ... }` text as a successful call.
  */
-function toolResult(value: unknown): CallToolResult {
+type ToolResult = {
+  content: Array<{ type: 'text'; text: string }>;
+  isError?: true;
+};
+
+function toolResult(value: unknown): ToolResult {
   const isError =
     typeof value === 'object' && value !== null && 'error' in value;
-  return {
+  const result: ToolResult = {
     content: [{ type: 'text', text: JSON.stringify(value) }],
-    ...(isError ? { isError: true } : {}),
   };
+  if (isError) result.isError = true;
+  return result;
 }
 
 /** Create the MCP server with 13 read-only tools registered. */

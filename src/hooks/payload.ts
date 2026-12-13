@@ -1,6 +1,8 @@
 // Claude Code hook context arrives on stdin as a JSON object. SessionEnd's
 // payload carries the real session id, which the installer's command cannot
 // know in advance; ignoring it made every session write session-unknown.md.
+// UserPromptSubmit delivers the prompt and PostToolUse the tool name the same
+// way, so the installed commands never bake either into argv.
 
 import { basename } from 'node:path';
 

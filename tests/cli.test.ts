@@ -135,7 +135,7 @@ describe('cli', { timeout: 30_000 }, () => {
   it.skipIf(process.env.CTX_TEST_SKIP_SERVE === '1')(
     'serve responds to POST /context with the AdapterResult JSON',
     async () => {
-      await run(['build', FIXTURE, '--db', dbPath]);
+      await run(['index', FIXTURE, '--db', dbPath]);
       const tsxBin = resolve(process.cwd(), 'node_modules/.bin/tsx');
       const child: ChildProcess = spawn(
         tsxBin,
@@ -350,6 +350,16 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     const r = await run(['mcp', 'serve', '--db', join(dir, 'missing.db')]);
     expect(r.code).toBe(2);
     expect(r.stderr).toMatch(/no index/);
+  });
+
+  it('repair and retrieve no-index messages point at the index verb', async () => {
+    const missingDb = join(dir, 'missing.db');
+    for (const args of [['repair', FIXTURE], ['retrieve', 'auth']]) {
+      const r = await run([...args, '--db', missingDb]);
+      expect(r.code).toBe(2);
+      expect(r.stderr).toContain('deepindex index <repo>');
+      expect(r.stderr).not.toContain('deepindex build');
+    }
   });
 
   it('find with an unknown query succeeds with empty output', async () => {

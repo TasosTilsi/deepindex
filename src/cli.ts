@@ -276,7 +276,7 @@ program
     const repoPath = resolve(repo);
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.error(`deepindex repair: no index — run \`deepindex build <repo>\` first`);
+      console.error(`deepindex repair: no index — run \`deepindex index <repo>\` first`);
       process.exit(2);
     }
     if (!existsSync(repoPath)) {
@@ -318,7 +318,7 @@ program
   .action((query: string, opts: { db: string; topK: string; json: boolean }) => {
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.error(`deepindex retrieve: no index — run \`deepindex build <repo>\` first`);
+      console.error(`deepindex retrieve: no index — run \`deepindex index <repo>\` first`);
       process.exit(2);
     }
     const db = initDb(dbPath);
