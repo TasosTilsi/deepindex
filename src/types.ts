@@ -142,8 +142,8 @@ export interface RepairCost {
 // ---------------------------------------------------------------------------
 // v0.4.0: reference graph, code intelligence, history and explain contracts.
 // These are the shared shapes every surface (CLI, MCP, dashboard) uses; the
-// storage counterpart is schema v9+ (`symbol_refs`, `symbol_fingerprints`; v10
-// adds the symbol span columns).
+// storage counterpart is schema v8–v10 (`symbol_refs`/`symbol_fingerprints` are
+// v8 tables; v10 adds the symbol span columns).
 
 /** Occurrence kinds stored in `symbol_refs.kind`. */
 export type ReferenceKind =
