@@ -85,15 +85,15 @@ function isCleanAtHead(topLevel: string, repoPath: string): boolean {
 
 /**
  * Whether the symbol line spans indexed from `files.hash` still describe the
- * blob at `HEAD:<path>`.
+ * bytes on disk AND the bytes at `HEAD:<path>`.
  *
  * `path` is `repoRoot`-relative but git's `HEAD:` syntax is top-level-relative,
- * so the indexed path is rebased onto the resolved top level first. The direct
- * digest comparison covers the common case. When it fails only because of a
- * clean filter (e.g. autocrlf turns LF in the blob into CRLF on disk), the file
- * is accepted if `git diff --quiet HEAD` reports it clean *and* the stored hash
- * still matches the on-disk bytes — so a stale index (or a dirtied checkout)
- * still degrades to file-level history.
+ * so the indexed path is rebased onto the resolved top level first. The working
+ * tree is checked before the digest, so any uncommitted edit to the file degrades
+ * to file-level history even when the HEAD blob still matches the index. After
+ * that, a digest match with HEAD is the common case; when it fails only because of
+ * a clean filter (e.g. autocrlf turns LF in the blob into CRLF on disk), the stored
+ * hash still matching the on-disk bytes is accepted.
  *
  * `topLevel` is resolved once by the caller and threaded through, so a history
  * request does not pay for two `rev-parse --show-toplevel` invocations.
@@ -107,8 +107,12 @@ function matchesHead(
   if (!topLevel) return false;
   const repoPath = toTopLevelPath(topLevel, repoRoot, path);
   if (repoPath === null) return false;
-  if (headBlobHash(topLevel, repoPath) === storedHash) return true;
+  // The working tree is checked FIRST. Comparing only the HEAD blob left a dirty edit
+  // invisible: the blob still matched the stored hash, so an edited span was reported as
+  // `exact` — the opposite of the "a dirty edit degrades to file-level" contract in
+  // docs/USAGE.md (PR #26 review, finding F2).
   if (!isCleanAtHead(topLevel, repoPath)) return false;
+  if (headBlobHash(topLevel, repoPath) === storedHash) return true;
   try {
     return sha256(readFileSync(join(repoRoot, path))) === storedHash;
   } catch {

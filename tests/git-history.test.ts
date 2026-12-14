@@ -331,6 +331,25 @@ describe('symbolHistory / fileHistory', () => {
     expect(history!.commits[0]!.change).toBe('modified');
   });
 
+  it('degrades to file-level when the working tree is dirty but the index still matches HEAD', async () => {
+    // PR #26 review, finding F2. `docs/USAGE.md` lists "a dirty edit to it" as a
+    // file-level trigger, but the gate returned exact as soon as the HEAD blob matched
+    // the stored hash — the working tree was never consulted, so an edit inside the
+    // indexed span was still reported as exact history.
+    const repo = makeRepo();
+    commitAt(repo, 'src/math.ts', ADD_V1, 'feat: add dirty-file', D1);
+    const db = await buildIndexed(repo);
+
+    // Dirty the file and do NOT rebuild: the stored hash still matches HEAD:src/math.ts,
+    // which is exactly the case that used to short-circuit to `exact`.
+    writeFileSync(join(repo, 'src/math.ts'), ADD_V2);
+
+    const history = symbolHistory(db, repo, 'add');
+    expect(history).not.toBeNull();
+    expect(history!.commits.length).toBeGreaterThan(0);
+    expect(history!.commits.every((c) => c.confidence === 'file-level')).toBe(true);
+  });
+
   it('returns an empty file-level history for a non-git directory without throwing', async () => {
     const plain = mkdtempSync(join(tmpdir(), 'deepindex-history-plain-'));
     repos.push(plain);
