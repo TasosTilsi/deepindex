@@ -181,6 +181,11 @@ directory. Stores built before this key fall back to the process cwd.
 - **`Page.omitted`** — every matching row not on the returned page, including rows skipped by
   `offset`; it is `total − items.length`.
 - **Similar symbols** — `similarity = 1 − hamming64(hashA, hashB) / 64`, default threshold 0.7.
+  The fingerprint is a SimHash over 4-gram shingles of a canonicalized token stream
+  (identifiers replaced by their order of first appearance, numbers by `L`), so it is
+  order-sensitive and unchanged by a consistent rename. It measures **structure**, not intent:
+  short bodies with the same shape (a one-line export, a single `db.prepare(...)` call) collide
+  by design, so treat similarity 1.0 as "same shape", not "same code".
 - **Co-change** — shared-commit count and support; needs at least 3 shared commits by default.
 
 ### Pruning guard

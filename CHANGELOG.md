@@ -10,7 +10,7 @@ from a recorded run in the repository named in the entry; nothing is estimated.
 
 ## [0.4.0] — 2026-12-12
 
-Reference graph & code intelligence. The schema reaches **v10**: raw symbol occurrences,
+Reference graph & code intelligence. The schema reaches **v11**: raw symbol occurrences,
 resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
 columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
 them. Also ships the post-0.3.4 fixes (#3–#17), the
@@ -131,6 +131,30 @@ endpoints — stays backward compatible. New fields and surfaces are additive.
 - **`check-req-coverage` printed a literal `\n`**, `docs/DESIGN.md` listed a verb group that
   does not exist and the wrong MCP tool count, and `docs/adr/README.md` was missing its
   ADR-0010 row. (#15)
+- **`analyze similar` returned the whole repository.** `symbol_fingerprints` replaced every
+  identifier with the literal token `I` before hashing, so any identifier-majority body — which
+  is every real function — voted exactly `fnv1a64('I')`. On a 4,775-symbol index only **178
+  hashes were distinct (3.7%)**, a 3,673-token function and a 3-token symbol shared one hash,
+  and `similarSymbols` returned **4,772 of 4,775 symbols at similarity 1.0**. Identifiers are
+  now canonicalized by order of first appearance and the fingerprint is a SimHash over
+  **4-gram shingles** of that stream: rename invariance (the documented contract) is preserved
+  exactly, order now counts, and the same index measures **51.4% distinct hashes** with
+  `analyze similar buildGraph` returning **11** structurally close symbols instead of 4,772.
+  Schema **v11**, because the stored hashes changed meaning; the bump forces the one-time
+  re-parse, so no `--rebuild` is needed.
+- **`history` reported `exact` history through an uncommitted edit.** The gate returned true as
+  soon as the `HEAD:<path>` blob matched the stored hash, and only consulted the working tree
+  when that comparison had already failed — so editing a line inside the indexed span, the case
+  `docs/USAGE.md` lists as a file-level trigger, still produced `confidence: 'exact'` rows. The
+  working tree is now checked first, and a dirty file degrades to file-level history.
+- **`index` claimed the git layer was skipped when it was not.** The warning keyed on
+  `existsSync(<repo>/.git)`, which is false for a subdirectory of a repository — a monorepo
+  package, or `fixtures/sample-repo` inside this repository — so indexing those paths announced
+  "not a git repository — knowledge-graph layer skipped" and then wrote the git entities anyway
+  (217 rows on the fixture). The check is now `git rev-parse --is-inside-work-tree`, and the
+  helper that reports git failure by returning `''` no longer leaks git's own
+  `fatal: not a git repository` onto stderr, which used to appear twice per non-git index and
+  once more inside hook output.
 
 ### Added
 

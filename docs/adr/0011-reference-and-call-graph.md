@@ -21,7 +21,7 @@ outputs.
 Extract raw symbol occurrences once at index time and resolve them against the symbol/import
 graph that already exists.
 
-- **Schema v8, extended by v9 and v10.** `symbol_refs` stores one row per identifier
+- **Schema v8, extended by v9, v10 and v11.** `symbol_refs` stores one row per identifier
   occurrence of an indexed name (`file_id`, optional enclosing `from_symbol_id`, name, kind,
   span, `receiver`, `receiver_type`, `target_symbol_id`, `confidence`).
   `symbol_fingerprints` stores only a 64-bit SimHash and token count — never source bodies.
@@ -29,8 +29,18 @@ graph that already exists.
   `(from_symbol_id, to_symbol_id, kind)` makes edge writes idempotent. Schema v9 adds
   `local_bindings`/`import_bindings` for scope-aware shadowing and namespace aliases; v10 adds
   `symbols.start_col`/`end_col` so span containment is exact on one-line and same-line sibling
-  declarations. Each migration is gated on `user_version`; existing stores are marked stale
-  and re-parse once on the next build, so the store self-heals — `--rebuild` is not required.
+  declarations. v11 changes what `symbol_fingerprints.hash` means (see the SimHash bullet).
+  Each migration is gated on `user_version`; existing stores are marked stale and re-parse
+  once on the next build, so the store self-heals — `--rebuild` is not required.
+- **Similarity is structural, and rename-invariant by construction.** The fingerprint
+  canonicalizes the token stream (identifiers become their order of first appearance, numeric
+  literals become `L`, punctuation is kept) and hashes **4-gram shingles** of it with FNV-1a
+  into a 64-bit SimHash. Canonicalizing to a single identifier token — the first
+  implementation — was wrong: real bodies are identifier-majority, so the bit vote was decided
+  by one bucket and every function hashed to `fnv1a64('I')` (measured: 178 distinct hashes in
+  4,775 symbols, `analyze similar` returning 4,772 of 4,775). The shingle stream keeps the
+  documented rename invariance while restoring entropy (51.4% distinct on the same index), and
+  ties are broken from the feature stream so the hash stays a pure function of the body.
 - **Extraction reuses the existing per-language config.** `LANGUAGE_CONFIGS` gains optional
   `callNodes`, `referenceNodes`, and `importNodes`. Call/construction/inheritance occurrences
   are collected regardless of the current symbol-name set (so incremental builds can resolve
