@@ -2,7 +2,10 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SCHEMA_VERSION = 10;
+// v11: `symbol_fingerprints.hash` changed meaning. The v8-v10 SimHash collapsed every
+// identifier-majority body onto fnv1a64('I'), so pre-v11 hashes are not comparable with
+// post-v11 ones; the version bump forces the one-time re-parse that rewrites them.
+const SCHEMA_VERSION = 11;
 
 const SCHEMA_V2 = `
 CREATE TABLE IF NOT EXISTS health_signals (

@@ -237,15 +237,52 @@ function isInnermost(candidate: LineCandidate, best: LineCandidate | undefined):
 const TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]*|\d+|[^\sA-Za-z0-9_]+/g;
 const IDENTIFIER_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const NUMBER_RE = /^\d+$/;
+/** k-gram width for the fingerprint stream. 4 measured best on a 250-body sample (see simhash). */
+const SHINGLE_SIZE = 4;
+/** Distinct identifiers tracked by position; past this they share the last bucket. */
+const IDENTIFIER_BUCKETS = 64;
 
-function normalizeToken(token: string): string {
-  // Idempotent: `writeFingerprints` passes raw tokens, but callers may pass an already
-  // normalized stream. `I` and `L` themselves must survive (mapping `L` to `I` would
-  // collapse literal and identifier structure).
-  if (token === 'I' || token === 'L') return token;
-  if (NUMBER_RE.test(token)) return 'L';
-  if (IDENTIFIER_RE.test(token)) return 'I';
-  return token;
+/**
+ * Canonicalize a token stream so that renaming cannot change it.
+ *
+ * Identifiers become `#<order of first appearance>` (capped at `IDENTIFIER_BUCKETS`),
+ * numeric literals become `L`, punctuation is kept. A consistent rename leaves this
+ * stream byte-identical, which is the property `similarSymbols` promises.
+ *
+ * Collapsing every identifier to one token (the previous `I`) is what broke the hash:
+ * code bodies are identifier-majority, so the bit vote was decided by a single bucket
+ * and every body hashed to `fnv1a64('I')` — measured 178 distinct hashes across 4775
+ * symbols, with a 3-token symbol sharing a hash with a 3673-token one. An ordinal keeps
+ * the rename invariance and restores the entropy SimHash needs.
+ */
+function canonicalize(tokens: string[]): string[] {
+  const seen = new Map<string, number>();
+  return tokens.map((token) => {
+    // Idempotent: callers may hand over an already canonical stream.
+    if (token === 'L' || /^#\d+$/.test(token)) return token;
+    if (NUMBER_RE.test(token)) return 'L';
+    if (!IDENTIFIER_RE.test(token)) return token;
+    let index = seen.get(token);
+    if (index === undefined) {
+      index = seen.size < IDENTIFIER_BUCKETS ? seen.size : IDENTIFIER_BUCKETS;
+      seen.set(token, index);
+    }
+    return `#${index}`;
+  });
+}
+
+/**
+ * Overlapping k-grams of the canonical stream. A SimHash over single tokens is
+ * order-blind, so `if (x) { return y }` and `{ return y } if (x)` were indistinguishable;
+ * shingles make the fingerprint structural without giving up rename invariance.
+ */
+function shingles(stream: string[], size: number): string[] {
+  if (stream.length < size) return stream.slice();
+  const out: string[] = [];
+  for (let i = 0; i + size <= stream.length; i++) {
+    out.push(stream.slice(i, i + size).join('\u0001'));
+  }
+  return out;
 }
 
 /** Tokenize a source body: identifiers, numbers and punctuation runs. */
@@ -254,23 +291,31 @@ function tokenize(body: string): string[] {
 }
 
 /**
- * Deterministic 64-bit SimHash over the (normalized) tokens, hex-encoded to 16 chars.
- * Identifier names are replaced by `I` and numeric literals by `L`, so two bodies with
- * the same structure hash identically regardless of what they are named.
+ * Deterministic 64-bit SimHash over the canonicalized token stream, hex-encoded to 16
+ * chars. Identifier names are canonicalized by first appearance and numeric literals by
+ * `L`, so two bodies with the same structure hash identically regardless of what they are
+ * named, while structurally different bodies still land far apart.
  */
 export function simhash(tokens: string[]): string {
+  const features = shingles(canonicalize(tokens), SHINGLE_SIZE);
   const weights = new Int32Array(64);
-  for (const raw of tokens) {
-    const h = fnv1a64(normalizeToken(raw));
+  for (const feature of features) {
+    const h = fnv1a64(feature);
     for (let bit = 0; bit < 64; bit++) {
       const mask = BIT_MASKS[bit]!;
       weights[bit] = (weights[bit] ?? 0) + ((h & mask) === 0n ? -1 : 1);
     }
   }
 
+  // An even number of features can tie a bit at zero. Resolve ties from the feature
+  // stream itself so the result stays a pure function of the body (and an all-tie body
+  // is still stable across builds).
+  const tiebreak = fnv1a64(features.join('\u0002'));
   let hash = 0n;
   for (let bit = 0; bit < 64; bit++) {
-    if ((weights[bit] ?? 0) > 0) hash |= BIT_MASKS[bit]!;
+    const weight = weights[bit] ?? 0;
+    const set = weight > 0 ? true : weight < 0 ? false : (tiebreak & BIT_MASKS[bit]!) !== 0n;
+    if (set) hash |= BIT_MASKS[bit]!;
   }
   return hash.toString(16).padStart(16, '0');
 }

@@ -102,7 +102,7 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
-  it('migrates a v8 store through v9 and v10, creating both binding tables and the symbol columns', async () => {
+  it('migrates a v8 store through v9, v10 and v11, creating both binding tables and the symbol columns', async () => {
     const repo = repoWithExternalImport();
     const dbPath = join(repo, '.deepindex.db');
     try {
@@ -115,7 +115,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written.close();
 
       const upgraded = initDb(dbPath);
-      expect(upgraded.pragma('user_version', { simple: true })).toBe(10);
+      expect(upgraded.pragma('user_version', { simple: true })).toBe(11);
 
       const tables = (
         upgraded
@@ -152,7 +152,7 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
-  it('migrates a v9 store to v10 by adding symbol columns and re-parsing once', async () => {
+  it('migrates a v9 store through v10 and v11, adding symbol columns and re-parsing once', async () => {
     const repo = repoWithExternalImport();
     const dbPath = join(repo, '.deepindex.db');
     try {
@@ -165,7 +165,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written.close();
 
       const upgraded = initDb(dbPath);
-      expect(upgraded.pragma('user_version', { simple: true })).toBe(10);
+      expect(upgraded.pragma('user_version', { simple: true })).toBe(11);
       const symbolCols = (
         upgraded.pragma('table_info(symbols)') as Array<{ name: string }>
       ).map((column) => column.name);
@@ -186,7 +186,7 @@ describe('upgrading a store written by an older deepindex', () => {
       // Reopening an already-migrated store changes nothing and forces no extra pass.
       upgraded.close();
       const reopened = initDb(dbPath);
-      expect(reopened.pragma('user_version', { simple: true })).toBe(10);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(11);
       const stillIncremental = await buildGraph(reopened, repo);
       expect(stillIncremental.fileCount).toBe(0);
       const reopenedCols = (
@@ -222,7 +222,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written
         .prepare("DELETE FROM metadata WHERE key = 'import_bindings_extracted_at'")
         .run();
-      expect(written.pragma('user_version', { simple: true })).toBe(10);
+      expect(written.pragma('user_version', { simple: true })).toBe(11);
       written.close();
 
       const reopened = initDb(dbPath);
@@ -263,11 +263,11 @@ describe('upgrading a store written by an older deepindex', () => {
       written
         .prepare("DELETE FROM metadata WHERE key = 'go_function_kind_reparsed_at'")
         .run();
-      expect(written.pragma('user_version', { simple: true })).toBe(10);
+      expect(written.pragma('user_version', { simple: true })).toBe(11);
       written.close();
 
       const reopened = initDb(dbPath);
-      expect(reopened.pragma('user_version', { simple: true })).toBe(10);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(11);
       const forced = await buildGraph(reopened, repo);
       expect(forced.fileCount).toBeGreaterThan(0);
 
