@@ -30,6 +30,11 @@ export function git(repoRoot: string, args: string[]): string {
       cwd: repoRoot,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
+      // A non-repository target is a supported input, and this helper reports failure by
+      // returning ''. With inherited stdio, git's own `fatal: not a git repository` leaked
+      // into the caller's stderr twice per index (and into hook output), on top of the
+      // CLI's deliberate warning.
+      stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
   } catch {
     return '';

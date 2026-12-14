@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, existsSync, writeFileSync, readFileSync, mkdirSync
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { waitFor } from './helpers/wait.js';
 
 const FIXTURE = resolve(process.cwd(), 'fixtures/sample-repo');
@@ -82,6 +82,23 @@ describe('cli', { timeout: 30_000 }, () => {
     expect(r.code).toBe(0);
     expect(r.stderr).toMatch(/not a git repository/i);
     expect(r.stderr).toMatch(/knowledge[- ]graph/i);
+  });
+
+  // PR #26 review, finding F3: the warning was keyed on `existsSync(<repo>/.git)`, so
+  // indexing a subdirectory of a git repository claimed the git layer was skipped while
+  // the git indexer ran normally (217 entities written on the fixture). The check must ask
+  // git, not look for a `.git` entry.
+  it('indexing a subdirectory of a git repository does not claim the git layer is skipped', async () => {
+    const repo = join(dir, 'git-parent');
+    const sub = join(repo, 'packages', 'app');
+    mkdirSync(sub, { recursive: true });
+    writeFileSync(join(sub, 'a.ts'), 'export const a = 1;\n');
+    execFileSync('git', ['init', '-q'], { cwd: repo, stdio: 'ignore' });
+
+    const r = await run(['index', sub, '--db', join(dir, 'sub.db')]);
+    expect(r.code).toBe(0);
+    expect(r.stderr).not.toMatch(/not a git repository/i);
+    expect(r.stderr).not.toMatch(/knowledge[- ]graph layer skipped/i);
   });
 
   it('bare invocation prints help to stdout and exits 0', async () => {

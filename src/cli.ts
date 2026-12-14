@@ -54,6 +54,7 @@ import {
 } from './requirements/sources.js';
 import { calculateReqCoverage } from './requirements/coverage.js';
 import { gitIndex, gitSync, type IndexResult } from './git/indexer.js';
+import { git } from './git/walker.js';
 import { serveMcp } from './mcp/server.js';
 import { installClaudeSettings } from './mcp/install.js';
 import { installInteractive, installHarness, type Harness } from './install.js';
@@ -142,7 +143,12 @@ program
       // DI-07: degrade LOUDLY — a silently missing knowledge graph reads as a
       // broken install to scripted consumers.
       let gitStats: IndexResult | null = null;
-      if (!existsSync(join(repoPath, '.git'))) {
+      // Ask git whether the target is inside a work tree. Looking for `<repo>/.git` was
+      // wrong twice over: a subdirectory of a repository has no `.git` of its own, so the
+      // warning fired on monorepo packages and on the fixture inside this repository,
+      // and it claimed the git layer was "skipped" while `gitIndex` ran and wrote rows
+      // (PR #26 review, finding F3).
+      if (git(repoPath, ['rev-parse', '--is-inside-work-tree']) !== 'true') {
         console.error(
           `deepindex index: not a git repository — knowledge-graph layer skipped (git-sync, search, and MCP entity tools will be empty for ${repoPath})`
         );
