@@ -3,11 +3,12 @@
 // last_indexed_sha cursor (D-13).
 
 import type Database from 'better-sqlite3';
-import { walkCommits, type CommitRecord } from './walker.js';
+import { fromTopLevelPaths, gitTopLevel, walkCommits, type CommitRecord } from './walker.js';
 import {
   extractDeterministic,
   deriveRelationships,
   entityId,
+  DEFAULT_MAX_RELATIONSHIPS_PER_FILE,
   type EntityRecord,
   type RelationshipRecord,
 } from './extract.js';
@@ -115,6 +116,28 @@ function writeLastSha(db: Database.Database, sha: string): void {
   db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(LAST_SHA_KEY, sha);
 }
 
+/**
+ * Rebase each commit's changed paths from the git top level onto `repoRoot`.
+ *
+ * `git diff --name-only` prints work-tree-top-level paths even when run from a
+ * subdirectory, while `files.path` is `repoRoot`-relative. Without this, a store
+ * indexed at `packages/foo` records `packages/foo/src/a.ts` in `commit_files`
+ * and every join against `files.path = 'src/a.ts'` misses — so file-level
+ * history silently returns nothing. Paths outside the indexed root (other
+ * packages in the same monorepo) are dropped rather than mis-joined.
+ *
+ * The relation is resolved once by the batch helper: rebasing the full history
+ * per path paid two realpath calls each, so `gitSync` also narrows the list to
+ * the new commits before calling this.
+ */
+function rebaseChangedPaths(commits: CommitRecord[], repoRoot: string): void {
+  const topLevel = gitTopLevel(repoRoot);
+  if (!topLevel) return;
+  for (const commit of commits) {
+    commit.filesChanged = fromTopLevelPaths(topLevel, repoRoot, commit.filesChanged);
+  }
+}
+
 /** Commits after a given sha (oldest-first list). Falls back to all if sha not found. */
 function commitsAfter(commits: CommitRecord[], sha: string | null): CommitRecord[] {
   if (!sha) return commits;
@@ -145,7 +168,11 @@ function processCommits(
       commitFilesByEntity.set(entityId(e), c.filesChanged);
     }
   }
-  const rels = deriveRelationships(allEntities, commitFilesByEntity);
+  // Thread the shared default explicitly so production `git-index`/`git-sync`
+  // stay bounded on a large history by the same cap direct callers get.
+  const rels = deriveRelationships(allEntities, commitFilesByEntity, {
+    maxPerFile: DEFAULT_MAX_RELATIONSHIPS_PER_FILE,
+  });
   writeBacklinks(db, rels);
   return { inserted, updated, relationships: rels.length * 2 };
 }
@@ -153,6 +180,7 @@ function processCommits(
 /** Full rebuild: walk all commits, extract, index. */
 export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
   const commits = walkCommits(repoRoot);
+  rebaseChangedPaths(commits, repoRoot);
   const tx = db.transaction(() => {
     db.prepare('DELETE FROM metadata WHERE key = ?').run(LAST_SHA_KEY);
     const r = processCommits(db, commits);
@@ -172,7 +200,9 @@ export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
 export function gitSync(db: Database.Database, repoRoot: string): IndexResult {
   const lastSha = readLastSha(db);
   const all = walkCommits(repoRoot);
+  // Filter first: only the commits that will be processed need their paths rebased.
   const newCommits = commitsAfter(all, lastSha);
+  rebaseChangedPaths(newCommits, repoRoot);
   if (newCommits.length === 0) {
     return { commitsProcessed: 0, entitiesInserted: 0, entitiesUpdated: 0, relationshipsWritten: 0 };
   }

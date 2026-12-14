@@ -16,6 +16,8 @@ export interface InstallResult {
   path: string;
   ok: boolean;
   message: string;
+  /** Claude Code reads hooks at startup; set when this run added or rewrote them. */
+  restartRequired?: boolean;
 }
 
 // --- Codex ---
@@ -178,13 +180,31 @@ export function installDsh(configPath = defaultDshConfigPath()): InstallResult {
   const dir = join(configPath, '..');
   mkdirSync(dir, { recursive: true });
   let entries: unknown[] = [];
-  if (existsSync(configPath)) {
+  const existing = existsSync(configPath) ? readFileSync(configPath, 'utf8') : '';
+  if (existing.trim() !== '') {
+    let parsed: unknown;
     try {
-      const parsed = yamlLoad(readFileSync(configPath, 'utf8'));
-      if (Array.isArray(parsed)) entries = parsed;
-    } catch {
-      entries = [];
+      parsed = yamlLoad(existing);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      // A config this command cannot read is not an empty config: replacing it
+      // would destroy every entry the user had.
+      return {
+        harness: 'deepseek-harness',
+        path: configPath,
+        ok: false,
+        message: `${configPath} could not be parsed as YAML (${detail}) — refusing to replace it.`,
+      };
     }
+    if (!Array.isArray(parsed)) {
+      return {
+        harness: 'deepseek-harness',
+        path: configPath,
+        ok: false,
+        message: `${configPath} is not a YAML list — refusing to replace it.`,
+      };
+    }
+    entries = parsed;
   }
   const exists = entries.some(
     (e) => typeof e === 'object' && e !== null && (e as { id?: string }).id === 'mcp-deepindex'
@@ -225,7 +245,7 @@ export function installHarness(
 ): InstallResult {
   const targets = HARNESS_TARGETS[harness];
   for (const rel of targets) {
-    const refusal = refuseSymlinkedTarget(join(projectRoot, rel));
+    const refusal = refuseSymlinkedTarget(join(projectRoot, rel), projectRoot);
     if (refusal) return { harness, path: join(projectRoot, rel), ok: false, message: refusal };
   }
   // `deepindex install` backs these up itself before calling in (it covers the repository config
@@ -241,7 +261,13 @@ export function installHarness(
     case 'claude-code': {
       const r = installClaudeSettings(projectRoot);
       if (r.refused) return { harness, path: r.path, ok: false, message: r.refused };
-      return { harness, path: r.path, ok: true, message: `installed Claude Code MCP + hooks into ${r.path}` };
+      return {
+        harness,
+        path: r.path,
+        ok: true,
+        message: `installed Claude Code MCP + hooks into ${r.path}`,
+        restartRequired: r.restartRequired,
+      };
     }
     case 'codex':
       return installCodex(projectRoot);
@@ -254,6 +280,14 @@ export function installHarness(
 
 /** Interactive install: prompt the user to choose harness(es). */
 export async function installInteractive(projectRoot: string): Promise<InstallResult[]> {
+  // A pipe is not a terminal: readline would block forever waiting for input
+  // that cannot arrive. Mirror askGuidance — say how to choose, install nothing.
+  if (!process.stdin.isTTY) {
+    console.log(
+      'deepindex install: no terminal to choose a harness — re-run with --harness <name>'
+    );
+    return [];
+  }
   const { createInterface } = await import('node:readline/promises');
   const rl = createInterface({ input: process.stdin, output: process.stdout });
   const results: InstallResult[] = [];

@@ -2,13 +2,31 @@ import { Parser, Language, type Node as SyntaxNode } from 'web-tree-sitter';
 import { readFileSync, existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { LANGUAGE_CONFIGS, langForExt, type LanguageConfig, type NormalizedKind } from '../parser/languages.js';
+import {
+  LANGUAGE_CONFIGS,
+  langForExt,
+  COMMON_CALL_NODES,
+  type LanguageConfig,
+  type NormalizedKind,
+} from '../parser/languages.js';
+import type { ReferenceKind } from '../types.js';
+import { INTERNAL_SYMBOL_KINDS } from './taxonomy.js';
 
 export interface ParsedSymbol {
   name: string;
   kind: string;
   startLine: number;
   endLine: number;
+  /** 0-based tree-sitter column where the declaration's span starts. */
+  startCol: number;
+  /** 0-based tree-sitter column one past where the declaration's span ends. */
+  endCol: number;
+  /** 1-based line of the declaration's name token. */
+  nameLine: number;
+  /** 0-based column of the name token's first character. */
+  nameStartCol: number;
+  /** 0-based column one past the name token's final character. */
+  nameEndCol: number;
   exported: boolean;
   complexity: number;
   /** Comment block immediately preceding the declaration (D-27c), stripped
@@ -17,15 +35,91 @@ export interface ParsedSymbol {
   docstring: string;
 }
 
+/** A local name an import binds to a module. `importedName` is `default` for a default
+ *  import and null for a namespace/module binding (`import * as ns`, Python `import mod`,
+ *  Rust `use ... as ns`). These feed `import_bindings`, so a qualified call such as
+ *  `ns.helper()` can find the imported file's unique exported member. */
+export interface ParsedImportBinding {
+  localName: string;
+  importedName: string | null;
+}
+
 export interface ParsedImport {
   source: string;
   /** Java only: `import static a.b.C.member;` — the last segment is a member. */
   isStatic?: boolean;
+  /** Local namespace/module aliases this import introduces, when the grammar exposes them. */
+  bindings?: ParsedImportBinding[];
+}
+
+/** One identifier occurrence found in a parsed file (Task 1.2). */
+export interface ParsedReference {
+  name: string;
+  kind: ReferenceKind;
+  /** 1-based line of the identifier, matching `ParsedSymbol.nameLine`. */
+  startLine: number;
+  /** 0-based column of the identifier's first character. */
+  startCol: number;
+  /** 1-based line one past the identifier. */
+  endLine: number;
+  /** 0-based column one past the identifier. */
+  endCol: number;
+  /** For member/field calls: the text before the final separator (`obj` in `obj.run()`). */
+  receiver?: string;
+  /** Best-effort type of `receiver` from an enclosing parameter/local annotation. */
+  receiverType?: string;
+}
+
+export interface ParseOptions {
+  /** Hard cap on emitted occurrences; truncation is reported. Defaults to 20_000. */
+  maxReferences?: number;
+  /** Hard cap on emitted parameter/local bindings; truncation is reported. Defaults to 20_000. */
+  maxBindings?: number;
+  /**
+   * Names to keep for plain `reference`/`type` occurrences. Calls, constructions, JSX,
+   * extends and implements are always kept so an incremental build retains unchanged
+   * callers.
+   */
+  nameFilter?: ReadonlySet<string>;
+  /** Rethrow missing grammars and parse errors instead of returning an empty result. */
+  strict?: boolean;
 }
 
 export interface ParseResult {
   symbols: ParsedSymbol[];
   imports: ParsedImport[];
+  references: ParsedReference[];
+  referencesTruncated: boolean;
+  /** Parameter/local binding names, owned by the symbol whose body declares them (v9). */
+  bindings: ParsedBinding[];
+  /** Whether the per-file binding cap was hit. */
+  bindingsTruncated: boolean;
+}
+
+/**
+ * A parameter or local binding name. `symbolIndex` points into `ParseResult.symbols`
+ * (the same order `build.ts` inserts them), so the builder can translate it to the
+ * persisted symbol id without a second lookup.
+ */
+export interface ParsedBinding {
+  name: string;
+  /** 0-based tree-sitter row of the binding name. */
+  startLine: number;
+  /** 0-based tree-sitter row where the binding name ends. */
+  endLine: number;
+  /** Index into `ParseResult.symbols` of the innermost enclosing declaration. */
+  symbolIndex: number;
+}
+
+function emptyParseResult(): ParseResult {
+  return {
+    symbols: [],
+    imports: [],
+    references: [],
+    referencesTruncated: false,
+    bindings: [],
+    bindingsTruncated: false,
+  };
 }
 
 let _initPromise: Promise<void> | null = null;
@@ -78,18 +172,25 @@ async function getParser(lang: Language): Promise<Parser> {
 export async function parseFile(
   filePath: string,
   content: string,
-  extHint?: string
+  extHint?: string,
+  opts: ParseOptions = {}
 ): Promise<ParseResult> {
   const ext = extHint ?? filePath.slice(filePath.lastIndexOf('.'));
 
   const langKey = langForExt(ext);
-  if (!langKey) return { symbols: [], imports: [] };
+  if (!langKey) return emptyParseResult();
 
   try {
     const lang = await getLanguage(langKey);
     const parser = await getParser(lang);
     const tree = parser.parse(content);
-    if (!tree) return { symbols: [], imports: [] };
+    if (!tree) {
+      if (opts.strict) throw new Error(`No parse tree for ${filePath} (${langKey})`);
+      return emptyParseResult();
+    }
+    if (opts.strict && tree.rootNode.hasError) {
+      throw new Error(`Parse error for ${filePath} (${langKey})`);
+    }
 
     const symbols: ParsedSymbol[] = [];
     const imports: ParsedImport[] = [];
@@ -97,13 +198,37 @@ export async function parseFile(
     collectSymbols(tree.rootNode, symbols, langKey);
     collectImports(tree.rootNode, imports, langKey);
 
-    return { symbols, imports };
+    const config = LANGUAGE_CONFIGS[langKey];
+    const references: ParsedReference[] = [];
+    let referencesTruncated = false;
+    if (config) {
+      referencesTruncated = collectReferences(
+        tree.rootNode,
+        references,
+        symbols,
+        config,
+        langKey,
+        opts
+      );
+    }
+
+    const bindings: ParsedBinding[] = [];
+    const bindingsTruncated = collectBindings(
+      tree.rootNode,
+      symbols,
+      bindings,
+      opts.maxBindings ?? 20_000
+    );
+
+    return { symbols, imports, references, referencesTruncated, bindings, bindingsTruncated };
   } catch (e) {
     // Missing grammar (e.g. a language whose .wasm isn't vendored) is not an
-    // error — skip the file silently. Real parse errors are logged.
-    if (e instanceof GrammarUnavailableError) return { symbols: [], imports: [] };
+    // error — skip the file silently. Real parse errors are logged. `strict`
+    // callers (tests, one-shot analysis) get the failure instead.
+    if (opts.strict) throw e;
+    if (e instanceof GrammarUnavailableError) return emptyParseResult();
     console.error(`Parsing error for ${filePath} (${langKey}):`, e);
-    return { symbols: [], imports: [] };
+    return emptyParseResult();
   }
 }
 
@@ -113,6 +238,51 @@ class GrammarUnavailableError extends Error {
     super(`Grammar not available for ${langKey}: ${wasmPath}`);
     this.name = 'GrammarUnavailableError';
   }
+}
+
+/** Elixir defines a module or function with a `call` whose target is the keyword. */
+const ELIXIR_DEFINITION_KEYWORDS: ReadonlySet<string> = new Set([
+  'defmodule',
+  'def',
+  'defp',
+  'defmacro',
+]);
+
+/**
+ * Elixir's `defmodule`/`def`/`defp`/`defmacro` are `call` nodes, not declaration node
+ * types, so the generic nodeMap cannot express them. The called keyword decides the
+ * kind; the first argument carries the name (a bare identifier, an `alias`, or the
+ * callee of a parameterised `def run(x)`).
+ */
+function elixirDefinitionSymbol(node: SyntaxNode): ParsedSymbol | null {
+  const target = node.childForFieldName('target');
+  if (!target || !ELIXIR_DEFINITION_KEYWORDS.has(target.text)) return null;
+  // The argument list is an `arguments` node but not a named field in this grammar.
+  const args = node.namedChildren.find((child) => child.type === 'arguments');
+  const first = args?.namedChildren[0];
+  if (!first) return null;
+  const nameNode =
+    first.type === 'call'
+      ? first.childForFieldName('target') ??
+        first.namedChildren.find((child) => child.type === 'identifier')
+      : first;
+  if (!nameNode) return null;
+
+  return {
+    name: nameNode.text,
+    kind: target.text === 'defmodule' ? 'class' : 'method',
+    startLine: node.startPosition.row,
+    endLine: node.endPosition.row,
+    startCol: node.startPosition.column,
+    endCol: node.endPosition.column,
+    nameLine: nameNode.startPosition.row + 1,
+    nameStartCol: nameNode.startPosition.column,
+    nameEndCol: nameNode.endPosition.column,
+    // `defp` is the module-private form; every other definition is importable.
+    exported: target.text !== 'defp',
+    complexity: calculateComplexity(node),
+    docstring: extractDocstring(node),
+  };
 }
 
 function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string): void {
@@ -142,6 +312,11 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
               kind: 'const',
               startLine: child.startPosition.row,
               endLine: child.endPosition.row,
+              startCol: child.startPosition.column,
+              endCol: child.endPosition.column,
+              nameLine: nameNode.startPosition.row + 1,
+              nameStartCol: nameNode.startPosition.column,
+              nameEndCol: nameNode.endPosition.column,
               exported: true,
               complexity: 0,
               docstring: extractDocstring(node),
@@ -149,12 +324,40 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
           }
         }
       }
+      // The declaration itself was handled above; descend into a class body so
+      // its methods are captured too (they are exported with the class). This
+      // also covers anonymous `export default class {}` bodies, which have no
+      // symbol of their own.
+      if (
+        child.type === 'class_declaration' ||
+        child.type === 'abstract_class_declaration' ||
+        child.type === 'class'
+      ) {
+        for (let i = 0; i < child.childCount; i++) {
+          const c = child.child(i);
+          if (c) collectSymbols(c, out, langKey);
+        }
+      }
     }
     return;
   }
 
+  if (langKey === 'elixir' && kind === 'call') {
+    const sym = elixirDefinitionSymbol(node);
+    if (sym) out.push(sym);
+    // Deliberately no return: a `defmodule` body nests further `def` calls, and this
+    // function descends at its END.
+  }
+
   const normalized = config.nodeMap[kind];
-  if (normalized) {
+  // TS/JS `method_definition` also matches object-literal members (`{ m() {} }`).
+  // Those are values, not declarations: emitting one would create a phantom
+  // method carrying the surrounding object's exported state.
+  const objectLiteralMethod =
+    kind === 'method_definition' &&
+    (langKey === 'typescript' || langKey === 'javascript') &&
+    !isClassBodyMethod(node);
+  if (normalized && !objectLiteralMethod) {
     const sym = nodeToSymbol(node, langKey);
     if (sym) out.push(sym);
   } else if (kind === 'lexical_declaration') {
@@ -167,6 +370,11 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
           kind: 'const',
           startLine: node.startPosition.row,
           endLine: node.endPosition.row,
+          startCol: node.startPosition.column,
+          endCol: node.endPosition.column,
+          nameLine: nameNode.startPosition.row + 1,
+          nameStartCol: nameNode.startPosition.column,
+          nameEndCol: nameNode.endPosition.column,
           exported: false,
           complexity: 0,
           docstring: extractDocstring(node),
@@ -249,6 +457,50 @@ function isExportedByDefault(node: SyntaxNode, config: LanguageConfig, name: str
   return true;
 }
 
+function isClassLike(node: SyntaxNode): boolean {
+  return (
+    node.type === 'class_declaration' ||
+    node.type === 'abstract_class_declaration' ||
+    node.type === 'class' ||
+    // Still a visibility boundary for a class expression nested inside an object literal.
+    node.type === 'object'
+  );
+}
+
+/**
+ * TS/JS `method_definition` is used for both class members and object-literal
+ * members. A method is a declaration only when a `class_body` is reached before
+ * any object literal/pattern.
+ */
+function isClassBodyMethod(node: SyntaxNode): boolean {
+  let cur: SyntaxNode | null = node.parent;
+  while (cur) {
+    if (cur.type === 'class_body') return true;
+    if (cur.type === 'object' || cur.type === 'object_pattern') return false;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+/**
+ * TS/JS methods carry no `export` keyword of their own: a method is importable when its enclosing
+ * class (or object literal) is exported. Walk to the nearest class-like ancestor, then look for
+ * the export_statement that wraps IT. Stopping at a nested class matters: a class declared inside
+ * a method of an exported class is local, not exported.
+ */
+function isExportedMethod(node: SyntaxNode): boolean {
+  let owner: SyntaxNode | null = node.parent;
+  while (owner && !isClassLike(owner)) owner = owner.parent;
+  if (!owner) return false;
+  let ancestor: SyntaxNode | null = owner.parent;
+  while (ancestor) {
+    if (ancestor.type === 'export_statement') return true;
+    if (isClassLike(ancestor)) return false;
+    ancestor = ancestor.parent;
+  }
+  return false;
+}
+
 function nodeToSymbol(
   node: SyntaxNode,
   langKey: string,
@@ -257,6 +509,31 @@ function nodeToSymbol(
   const config = LANGUAGE_CONFIGS[langKey];
   if (!config) return null;
   let name: string | null = null;
+  let nameNode: SyntaxNode | null = null;
+
+  // Rust's `impl` block names the implemented type through its `type` field; the `trait`
+  // field names the trait in `impl Trait for Type`. The container is keyed by the type a
+  // receiver and the struct share, so generics are reduced to their base identifier.
+  if (langKey === 'rust' && node.type === 'impl_item') {
+    const typeNode = node.childForFieldName('type');
+    if (typeNode) {
+      const base =
+        typeNode.type === 'generic_type'
+          ? typeNode.childForFieldName('type') ?? typeNode
+          : typeNode;
+      // `impl crate::models::Service` names the container by the implemented type's final
+      // path segment, the same name a receiver and the struct carry. The final segment node
+      // (when the grammar exposes one) also gives the container an accurate name span.
+      const finalSegment =
+        base.type === 'scoped_type_identifier'
+          ? [...base.namedChildren]
+              .reverse()
+              .find((c) => c.type === 'type_identifier' || c.type === 'identifier')
+          : undefined;
+      name = finalSegment ? finalSegment.text : base.text;
+      nameNode = finalSegment ?? base;
+    }
+  }
 
   for (const field of config.nameFields) {
     const n = node.childForFieldName(field);
@@ -268,10 +545,12 @@ function nodeToSymbol(
         const inner = n.childForFieldName('declarator');
         if (inner) {
           name = inner.text;
+          nameNode = inner;
           break;
         }
       }
       name = n.text;
+      nameNode = n;
       break;
     }
   }
@@ -282,7 +561,10 @@ function nodeToSymbol(
     const id = node.namedChildren.find(
       (c) => c.type === 'type_identifier' || c.type === 'identifier' || c.type === 'simple_identifier'
     );
-    if (id) name = id.text;
+    if (id) {
+      name = id.text;
+      nameNode = id;
+    }
   }
 
   if (!name) {
@@ -290,19 +572,32 @@ function nodeToSymbol(
       const c = node.child(i);
       if (c && c.type === 'identifier') {
         name = c.text;
+        nameNode = c;
         break;
       }
     }
   }
 
   if (!name) return null;
+  nameNode ??= node;
+
+  const exportedByDefault = isExportedByDefault(node, config, name);
+  const exported =
+    node.type === 'method_definition' && (langKey === 'typescript' || langKey === 'javascript')
+      ? exportedByDefault || isExportedMethod(node)
+      : exportedByDefault;
 
   return {
     name,
     kind: config.nodeMap[node.type] || 'unknown',
     startLine: node.startPosition.row,
     endLine: node.endPosition.row,
-    exported: isExportedByDefault(node, config, name),
+    startCol: node.startPosition.column,
+    endCol: node.endPosition.column,
+    nameLine: nameNode.startPosition.row + 1,
+    nameStartCol: nameNode.startPosition.column,
+    nameEndCol: nameNode.endPosition.column,
+    exported,
     complexity: calculateComplexity(node),
     docstring: extractDocstring(docNode),
   };
@@ -477,7 +772,11 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
       const name = node.childForFieldName('name');
       const inline = node.namedChildren.some((child) => child.type === 'declaration_list');
       if (name && !inline) {
-        out.push({ source: `self::${name.text}` });
+        out.push({
+          source: `self::${name.text}`,
+          // `mod lib;` introduces the sibling module under its own name.
+          bindings: [{ localName: name.text, importedName: null }],
+        });
         return;
       }
       // An INLINE `mod tests { use crate::x; }` declares no file, but it CONTAINS real imports.
@@ -491,7 +790,10 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
           .replace(/\s*::\s*\*$/, '') // use a::b::*;
           .replace(/\s+as\s+[\s\S]*$/, '') // use a::b as c;
           .trim();
-        if (source) out.push({ source });
+        if (source) {
+          const binding = rustUseBinding(argument, source);
+          out.push({ source, ...(binding ? { bindings: [binding] } : {}) });
+        }
       }
       return;
     }
@@ -501,12 +803,28 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     langKey === 'python' &&
     (node.type === 'import_statement' || node.type === 'import_from_statement')
   ) {
+    // Python module bindings: `import lib` binds `lib` to the resolved module file, and
+    // `import pkg.mod as m` binds `m` to `pkg/mod.py`. A bare `import pkg.mod` binds the
+    // PACKAGE `pkg`, not the resolved `pkg/mod.py`, so it records no binding; a
+    // `from lib import helper` imports a member, not a module alias, so it records none.
     if (node.type === 'import_statement') {
       for (const child of node.namedChildren) {
-        if (child.type === 'dotted_name') out.push({ source: child.text });
-        else if (child.type === 'aliased_import') {
+        if (child.type === 'dotted_name') {
+          // `import lib` binds `lib` to the module file. `import pkg.mod` binds the PACKAGE
+          // `pkg`, not the module file `pkg/mod.py`, so a namespace call through it cannot be
+          // attributed to that file; it records no binding rather than guessing.
+          const simple = !child.text.includes('.');
+          out.push({
+            source: child.text,
+            bindings: simple ? [{ localName: child.text, importedName: null }] : [],
+          });
+        } else if (child.type === 'aliased_import') {
           // `import pkg.mod as m` names pkg.mod; the alias is not part of the path.
-          out.push({ source: child.text.replace(/\s+as\s+[\s\S]*$/, '') });
+          const alias = child.namedChildren.filter((c) => c.type === 'identifier').pop();
+          out.push({
+            source: child.text.replace(/\s+as\s+[\s\S]*$/, ''),
+            bindings: alias ? [{ localName: alias.text, importedName: null }] : [],
+          });
         }
       }
       return;
@@ -520,7 +838,8 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     const src = node.childForFieldName('source');
     if (src) {
       const s = src.text.replace(/^['"]|['"]$/g, '');
-      out.push({ source: s });
+      const bindings = typescriptImportBindings(node);
+      out.push({ source: s, ...(bindings.length > 0 ? { bindings } : {}) });
     }
     return;
   }
@@ -550,4 +869,1158 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     const c = node.child(i);
     if (c) collectImports(c, out, langKey);
   }
+}
+
+/**
+ * TS/JS namespace and default import aliases. `import * as ns` binds `ns` to the whole
+ * module; `import def` binds the default export. Named `{ a as b }` specifiers are not
+ * module aliases (a call through them is already resolved by the imported-name rule), so
+ * they record no binding.
+ */
+function typescriptImportBindings(node: SyntaxNode): ParsedImportBinding[] {
+  const clause = node.namedChildren.find((child) => child.type === 'import_clause');
+  if (!clause) return [];
+  const bindings: ParsedImportBinding[] = [];
+  for (const child of clause.namedChildren) {
+    if (child.type === 'namespace_import') {
+      const identifier = child.namedChildren.find((c) => c.type === 'identifier');
+      if (identifier) bindings.push({ localName: identifier.text, importedName: null });
+    } else if (child.type === 'identifier') {
+      // A bare identifier in the clause is the default import: `import lib from './lib'`.
+      bindings.push({ localName: child.text, importedName: 'default' });
+    }
+  }
+  return bindings;
+}
+
+/**
+ * The local name a Rust `use` binds. `use a::b as c` binds `c`; `use a::b` binds the last
+ * segment `b`; `use a::b::{C, D}` and `use a::*` import members, not a module alias, and
+ * record none (their argument node types are distinguished before the path is normalised).
+ */
+function rustUseBinding(argument: SyntaxNode, source: string): ParsedImportBinding | undefined {
+  if (argument.type === 'scoped_use_list' || argument.type === 'use_wildcard') return undefined;
+  const asClause =
+    argument.type === 'use_as_clause'
+      ? argument
+      : argument.namedChildren.find((child) => child.type === 'use_as_clause');
+  if (asClause) {
+    const alias = asClause.namedChildren.filter((child) => child.type === 'identifier').pop();
+    return alias ? { localName: alias.text, importedName: null } : undefined;
+  }
+  const lastSegment = source.split('::').pop()?.trim();
+  return lastSegment ? { localName: lastSegment, importedName: null } : undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Reference occurrence extraction (Task 1.2).
+
+/** Kinds that incremental builds must retain even when their name is filtered out. */
+const NON_FILTERABLE_KINDS: ReadonlySet<ReferenceKind> = new Set<ReferenceKind>([
+  'call',
+  'new',
+  'jsx',
+  'extends',
+  'implements',
+]);
+
+/** Node types that build a value rather than call one. */
+const CONSTRUCTION_NODES: ReadonlySet<string> = new Set([
+  'new_expression',
+  'object_creation_expression',
+  'explicit_constructor_invocation',
+]);
+
+/**
+ * Callee forms with no statically nameable function: `obj[key]()`, `handlers[name]()`,
+ * `fns[i]()`. Emitting the index identifier as a call would create a false call edge, so
+ * the whole callee is treated as a reference expression.
+ */
+const NON_NAMEABLE_CALLEE_NODES: ReadonlySet<string> = new Set([
+  'subscript_expression',
+  'subscript',
+  'index_expression',
+  'array_access',
+  'element_access',
+  'element_access_expression',
+]);
+
+/** Tag ancestors whose `name` field is the JSX element name. */
+const JSX_ELEMENT_NODES: ReadonlySet<string> = new Set([
+  'jsx_self_closing_element',
+  'jsx_opening_element',
+  'jsx_closing_element',
+]);
+
+const EXTENDS_NODES: ReadonlySet<string> = new Set(['extends_clause', 'superclass', 'extends_type_clause']);
+
+const IMPLEMENTS_NODES: ReadonlySet<string> = new Set(['implements_clause', 'super_interfaces']);
+
+/** Ancestors that put a name in a type position. */
+const TYPE_NODES: ReadonlySet<string> = new Set([
+  'type_annotation',
+  'type',
+  'type_arguments',
+  'generic_type',
+  'type_parameter',
+  'type_list',
+  'type_alias_declaration',
+]);
+
+/**
+ * Import/re-export node types recognised by `collectImports` across the vendored grammars.
+ * Occurrences under these subtrees are never references. `export_statement` is handled
+ * separately: only the re-export form (one carrying a `source` field) is skipped.
+ */
+const KNOWN_IMPORT_NODE_TYPES: ReadonlySet<string> = new Set([
+  'import_statement',
+  'import_from_statement',
+  'import_declaration',
+  'import_header',
+  'use_declaration',
+  'preproc_include',
+  'using_directive',
+  'import_or_export',
+  'require_expression',
+  'require_once_expression',
+  'include_expression',
+  'include_once_expression',
+]);
+
+const CALLEE_FIELDS = ['function', 'name', 'method', 'field', 'callee'] as const;
+const CONSTRUCTED_FIELDS = ['constructor', 'type', 'name', 'class'] as const;
+
+const BINDING_NODE_TYPES: ReadonlySet<string> = new Set([
+  'required_parameter',
+  'optional_parameter',
+  'typed_parameter',
+  'typed_default_parameter',
+  'default_parameter',
+  'formal_parameter',
+  'parameter_declaration',
+  'parameter',
+]);
+
+interface ClassifiedReference {
+  kind: ReferenceKind;
+  receiver?: string;
+}
+
+function sameNode(a: SyntaxNode | null | undefined, b: SyntaxNode | null | undefined): boolean {
+  return !!a && !!b && a.startIndex === b.startIndex && a.endIndex === b.endIndex && a.type === b.type;
+}
+
+function isAncestorOrSelf(ancestor: SyntaxNode, node: SyntaxNode): boolean {
+  for (let cur: SyntaxNode | null = node; cur; cur = cur.parent) {
+    if (sameNode(cur, ancestor)) return true;
+  }
+  return false;
+}
+
+function fieldChild(node: SyntaxNode, fields: readonly string[]): SyntaxNode | null {
+  for (const field of fields) {
+    const child = node.childForFieldName(field);
+    if (child) return child;
+  }
+  return null;
+}
+
+/** Whether `node` sits inside the callee/constructed-type portion of a call-like node. */
+function calleeNode(call: SyntaxNode, fields: readonly string[]): SyntaxNode | null {
+  const callee = fieldChild(call, fields);
+  if (callee) return callee;
+  // Grammar without a useful field: the first non-argument child is the callee
+  // (`new Service(...)` -> the constructed type node).
+  for (const child of call.namedChildren) {
+    if (
+      child.type === 'arguments' ||
+      child.type === 'argument_list' ||
+      child.type === 'type_arguments'
+    ) {
+      continue;
+    }
+    return child;
+  }
+  return null;
+}
+
+function isInCallee(node: SyntaxNode, call: SyntaxNode, fields: readonly string[]): boolean {
+  const callee = calleeNode(call, fields);
+  return callee ? isAncestorOrSelf(callee, node) : false;
+}
+
+/**
+ * The final identifier of a callee/path expression, in document order. `obj.run` -> `run`;
+ * `A\B\foo` -> `foo`; `helper` -> `helper`. Only this node is the call/new/jsx occurrence:
+ * earlier path identifiers are receiver/namespace references and must not create call
+ * edges (no-false-certainty).
+ */
+function finalReferenceNode(
+  root: SyntaxNode,
+  referenceTypes: ReadonlySet<string>
+): SyntaxNode | null {
+  let last: SyntaxNode | null = null;
+  const walk = (node: SyntaxNode): void => {
+    if (referenceTypes.has(node.type)) last = node;
+    for (const child of node.namedChildren) walk(child);
+  };
+  walk(root);
+  return last;
+}
+
+/** Text before the final separator of a member/path callee (`obj` in `obj?.run()`). */
+function receiverBefore(callee: SyntaxNode | null, node: SyntaxNode): string | undefined {
+  if (callee && !sameNode(callee, node) && callee.text.endsWith(node.text)) {
+    const prefix = callee.text.slice(0, callee.text.length - node.text.length);
+    const receiver = prefix.replace(/(?:\\|::|\?\.|->|\.)+\s*$/, '').trim();
+    if (receiver) return receiver;
+  }
+  return undefined;
+}
+
+function extractReceiver(node: SyntaxNode, call: SyntaxNode): string | undefined {
+  const callee = calleeNode(call, CALLEE_FIELDS);
+  const fromCallee = receiverBefore(callee, node);
+  if (fromCallee) return fromCallee;
+  // Java's `method_invocation` keeps the receiver in an `object` field instead of inside
+  // the callee text (`name` is the bare method name). Go selectors have no `object` field
+  // (the callee text covers them), so this is a fallback only.
+  const object =
+    call.childForFieldName('object') ??
+    call.childForFieldName('receiver') ??
+    call.childForFieldName('operand');
+  if (object && !sameNode(object, node) && (!callee || sameNode(callee, node))) {
+    return object.text;
+  }
+  return undefined;
+}
+
+function classifyReference(
+  node: SyntaxNode,
+  callTypes: ReadonlySet<string>,
+  referenceTypes: ReadonlySet<string>
+): ClassifiedReference {
+  const ancestors: SyntaxNode[] = [];
+  for (let cur = node.parent; cur; cur = cur.parent) ancestors.push(cur);
+
+  // A JSX element name: `<Service />`. Only the tag's final name identifier is the element
+  // name — expressions inside attributes/children and earlier path segments are ordinary
+  // references.
+  for (const ancestor of ancestors) {
+    if (!JSX_ELEMENT_NODES.has(ancestor.type)) continue;
+    const name = ancestor.childForFieldName('name');
+    if (name && isAncestorOrSelf(name, node)) {
+      const finalName = finalReferenceNode(name, referenceTypes);
+      return finalName && sameNode(finalName, node)
+        ? { kind: 'jsx', receiver: receiverBefore(name, node) }
+        : { kind: 'reference' };
+    }
+  }
+
+  // Nearest call/construction first. Arguments are not callees, so a name passed to
+  // `helper(other)` keeps climbing (and ends up a plain reference). Within a callee path,
+  // only the FINAL identifier is the call/new: `s` in `s.run()` and `foo` in `foo::bar()`
+  // are receiver/namespace references, not calls (no-false-certainty).
+  for (const ancestor of ancestors) {
+    if (CONSTRUCTION_NODES.has(ancestor.type) && isInCallee(node, ancestor, CONSTRUCTED_FIELDS)) {
+      const constructed = calleeNode(ancestor, CONSTRUCTED_FIELDS);
+      if (constructed && NON_NAMEABLE_CALLEE_NODES.has(constructed.type)) {
+        return { kind: 'reference' };
+      }
+      const finalName = constructed ? finalReferenceNode(constructed, referenceTypes) : null;
+      return finalName && sameNode(finalName, node)
+        ? { kind: 'new', receiver: receiverBefore(constructed, node) }
+        : { kind: 'reference' };
+    }
+    if (callTypes.has(ancestor.type) && isInCallee(node, ancestor, CALLEE_FIELDS)) {
+      const callee = calleeNode(ancestor, CALLEE_FIELDS);
+      if (!callee || NON_NAMEABLE_CALLEE_NODES.has(callee.type)) {
+        // The callee cannot be statically named; its identifiers are receiver/index
+        // references, never a call occurrence.
+        return { kind: 'reference' };
+      }
+      const finalName = finalReferenceNode(callee, referenceTypes);
+      if (finalName && sameNode(finalName, node)) {
+        return { kind: 'call', receiver: extractReceiver(node, ancestor) };
+      }
+      return { kind: 'reference' };
+    }
+  }
+
+  // Generic arguments are type occurrences, even inside a heritage clause:
+  // `extends Base<T>` gives `Base: extends` but `T: type`, not `T: extends`.
+  if (ancestors.some((a) => a.type === 'type_arguments' || a.type === 'type_parameter')) {
+    return { kind: 'type' };
+  }
+
+  for (const ancestor of ancestors) {
+    if (EXTENDS_NODES.has(ancestor.type)) return { kind: 'extends' };
+    if (IMPLEMENTS_NODES.has(ancestor.type)) return { kind: 'implements' };
+    // Python class bases: `class A(Service):` stores them under `superclasses`.
+    if (ancestor.type === 'argument_list' && ancestor.parent?.type === 'class_definition') {
+      const superclasses = ancestor.parent.childForFieldName('superclasses');
+      if (superclasses && sameNode(superclasses, ancestor)) return { kind: 'extends' };
+    }
+  }
+
+  if (node.type.endsWith('type_identifier')) return { kind: 'type' };
+  if (ancestors.some((a) => TYPE_NODES.has(a.type))) return { kind: 'type' };
+
+  return { kind: 'reference' };
+}
+
+/** The final segment of a simple, optionally qualified type name (`pkg.Service` -> `Service`,
+ *  `crate::Service` -> `Service`). Compound types (unions, intersections, generics, arrays,
+ *  functions) are not uniquely identifiable and return undefined, so receiver resolution
+ *  leaves them unresolved. Pointer/reference/nullability wrappers used by Go, Rust, C++ and
+ *  Kotlin are peeled. */
+function normalizeTypeName(text: string): string | undefined {
+  let trimmed = text.trim();
+  if (/[|<>[\]{},()]/.test(trimmed)) return undefined;
+  trimmed = trimmed
+    // A TypeScript/Swift annotation node carries its leading colon (`: Service`); the
+    // `:\s*` alternative also consumes a Rust leading `::` through its `+` repeat.
+    .replace(/^(?::\s*|const\s+|mut\s+|ref\s+|&mut\s+|&\s*|\*\s*)+/, '')
+    .replace(/(?:\s*[&*?!])+$/, '')
+    .trim();
+  if (!/^[A-Za-z_$][\w$]*((?:\.|::)[A-Za-z_$][\w$]*)*$/.test(trimmed)) return undefined;
+  return trimmed.split(/\.|::/).pop();
+}
+
+function bindingType(binding: SyntaxNode, receiver: string): string | undefined {
+  const nameNode =
+    binding.childForFieldName('name') ??
+    binding.namedChildren.find(
+      (c) => (c.type === 'identifier' || c.type === 'simple_identifier') && c.text === receiver
+    );
+  if (!nameNode || nameNode.text !== receiver) return undefined;
+  const typeNode =
+    binding.childForFieldName('type') ??
+    binding.descendantsOfType('type_annotation')[0] ??
+    binding.descendantsOfType('type')[0];
+  return typeNode ? normalizeTypeName(typeNode.text) : undefined;
+}
+
+function typeFromParameters(params: SyntaxNode, receiver: string): string | undefined {
+  for (const binding of params.namedChildren) {
+    if (!BINDING_NODE_TYPES.has(binding.type)) continue;
+    const type = bindingType(binding, receiver);
+    if (type) return type;
+  }
+  return undefined;
+}
+
+/** Direct statements of a body (Go wraps them in a `statement_list`). */
+function bodyStatements(body: SyntaxNode): SyntaxNode[] {
+  const list = body.namedChildren.find((c) => c.type === 'statement_list');
+  return list ? list.namedChildren : body.namedChildren;
+}
+
+interface LocalBinding {
+  name: SyntaxNode | null;
+  typeText?: string;
+}
+
+/** Binding declarations introduced directly by one statement, with their annotation text. */
+function localDeclarations(statement: SyntaxNode): LocalBinding[] {
+  const out: LocalBinding[] = [];
+  const addDeclarators = (container: SyntaxNode, declarationType?: SyntaxNode | null): void => {
+    for (const declarator of container.descendantsOfType('variable_declarator')) {
+      const typeNode =
+        declarator.childForFieldName('type') ??
+        declarator.descendantsOfType('type_annotation')[0] ??
+        declarationType ??
+        undefined;
+      out.push({
+        name: declarator.childForFieldName('name'),
+        typeText: typeNode?.text,
+      });
+    }
+  };
+
+  switch (statement.type) {
+    case 'lexical_declaration':
+    case 'variable_declaration':
+      addDeclarators(statement);
+      break;
+    case 'local_variable_declaration':
+      addDeclarators(statement, statement.childForFieldName('type'));
+      break;
+    case 'var_declaration':
+      // Go: `var x Service`.
+      for (const spec of statement.descendantsOfType('var_spec')) {
+        out.push({
+          name: spec.childForFieldName('name'),
+          typeText: spec.childForFieldName('type')?.text,
+        });
+      }
+      break;
+    case 'expression_statement': {
+      // Python annotates through `s: Service = get()` -> expression_statement > assignment.
+      const inner = statement.namedChildren[0];
+      if (inner?.type === 'assignment') {
+        out.push({
+          name: inner.childForFieldName('left'),
+          typeText: inner.childForFieldName('type')?.text,
+        });
+      }
+      break;
+    }
+    case 'assignment':
+      out.push({
+        name: statement.childForFieldName('left'),
+        typeText: statement.childForFieldName('type')?.text,
+      });
+      break;
+    default:
+      break;
+  }
+  return out;
+}
+
+/** Local declarations strictly before `beforeIndex`, nearest first. */
+function typeFromLocals(body: SyntaxNode, beforeIndex: number, receiver: string): string | undefined {
+  let best: { startIndex: number; type: string } | undefined;
+  for (const statement of bodyStatements(body)) {
+    if (statement.startIndex >= beforeIndex || statement.endIndex > beforeIndex) continue;
+    for (const declaration of localDeclarations(statement)) {
+      if (declaration.name?.text !== receiver || !declaration.typeText) continue;
+      const normalized = normalizeTypeName(declaration.typeText);
+      if (normalized && (!best || statement.startIndex > best.startIndex)) {
+        best = { startIndex: statement.startIndex, type: normalized };
+      }
+    }
+  }
+  return best?.type;
+}
+
+/** Declarations whose name identifies the type enclosing a `this`/`self` member access. */
+const ENCLOSING_TYPE_NODES: ReadonlySet<string> = new Set([
+  'class_declaration',
+  'abstract_class_declaration',
+  'class',
+  'class_definition',
+  'class_specifier',
+  'struct_specifier',
+  'struct_declaration',
+  'interface_declaration',
+  'record_declaration',
+  'enum_declaration',
+  'impl_item',
+  'trait_item',
+]);
+
+/** The name of the nearest enclosing type declaration, for `this`/`self` receivers. */
+function enclosingTypeName(node: SyntaxNode): string | undefined {
+  for (let cur = node.parent; cur; cur = cur.parent) {
+    if (!ENCLOSING_TYPE_NODES.has(cur.type)) continue;
+    const nameNode = cur.childForFieldName('name') ?? cur.childForFieldName('type');
+    const normalized = nameNode ? normalizeTypeName(nameNode.text) : undefined;
+    if (normalized) return normalized;
+  }
+  return undefined;
+}
+
+/**
+ * Best-effort receiver type: the nearest enclosing declaration's parameter or preceding
+ * local annotation for `receiver`. A `this`/`self` receiver with no annotation resolves to
+ * the enclosing type declaration's name. TS/JS, Python, Java, Go, Rust and C++ shapes are
+ * handled; any other receiver with no type evidence returns undefined rather than guessing.
+ */
+function findReceiverType(node: SyntaxNode, receiver: string): string | undefined {
+  let child: SyntaxNode = node;
+  for (let cur = node.parent; cur; child = cur, cur = cur.parent) {
+    const params =
+      cur.childForFieldName('parameters') ??
+      cur.childForFieldName('formal_parameters') ??
+      cur.namedChildren.find(
+        (c) => c.type === 'formal_parameters' || c.type === 'parameters' || c.type === 'parameter_list'
+      );
+    if (params) {
+      const type = typeFromParameters(params, receiver);
+      if (type) return type;
+    }
+    // Go methods declare their receiver before the body rather than as a parameter.
+    const methodReceiver = cur.childForFieldName('receiver');
+    if (methodReceiver) {
+      const type = typeFromParameters(methodReceiver, receiver);
+      if (type) return type;
+    }
+    const body =
+      cur.childForFieldName('body') ??
+      cur.namedChildren.find(
+        (c) => c.type === 'statement_block' || c.type === 'block' || c.type === 'function_body'
+      );
+    if (body && isAncestorOrSelf(body, child)) {
+      // Use the occurrence's own position: `child` has already advanced to `body` and
+      // would make the local-declaration window empty.
+      const type = typeFromLocals(body, node.startIndex, receiver);
+      if (type) return type;
+    }
+  }
+  // `this`/`self` name the enclosing class even though no declaration annotates them.
+  if (receiver === 'this' || receiver === 'self') return enclosingTypeName(node);
+  return undefined;
+}
+
+/** Python target containers whose identifiers can bind (`for a, b in ...`). */
+const PYTHON_TARGET_PATTERNS: ReadonlySet<string> = new Set([
+  'pattern_list',
+  'tuple',
+  'tuple_pattern',
+  'list',
+  'list_pattern',
+]);
+
+/**
+ * Python target containers bind only bare names. An attribute (`obj.attr`) or subscript
+ * (`data[i]`) target writes through an existing object, so its base and index stay
+ * references even when the target is a tuple element or an `as` alias.
+ */
+function pythonTargetBinds(root: SyntaxNode, node: SyntaxNode): boolean {
+  let cur: SyntaxNode | null = node;
+  // Node wrappers are not identity-stable across `parent` access, so compare spans.
+  while (cur && !sameNode(cur, root)) {
+    if (cur.type === 'attribute' || cur.type === 'subscript') return false;
+    cur = cur.parent;
+  }
+  return cur !== null;
+}
+
+/**
+ * Classify an occurrence inside a destructuring pattern: `true` for a bound name,
+ * `false` for ordinary code inside the pattern (a computed key or a default-value
+ * expression), `undefined` when no enclosing pattern decides.
+ *
+ * Only the identifier leaves are bindings. A `pair_pattern`'s non-computed key names
+ * a property and is skipped; a `computed_property_name` wraps an expression, so every
+ * identifier inside it is a usage. `assignment_pattern`/`object_assignment_pattern`
+ * split into a binding left side and an expression right side, which is how a call
+ * in `{ x = helper() }` is recovered instead of swallowing the whole subtree.
+ */
+function patternBinding(node: SyntaxNode): boolean | undefined {
+  for (
+    let child: SyntaxNode = node, parent: SyntaxNode | null = node.parent;
+    parent;
+    child = parent, parent = parent.parent
+  ) {
+    switch (parent.type) {
+      case 'computed_property_name':
+        return false;
+      case 'assignment_pattern':
+      case 'object_assignment_pattern': {
+        const left = parent.childForFieldName('left');
+        return left !== null && isAncestorOrSelf(left, node);
+      }
+      case 'pair_pattern': {
+        const key = parent.childForFieldName('key');
+        if (key && isAncestorOrSelf(key, node)) return key.type !== 'computed_property_name';
+        return true; // the value side is a nested binding pattern
+      }
+      case 'rest_pattern':
+      case 'list_splat_pattern':
+      case 'dictionary_splat_pattern':
+        return true;
+      case 'field_pattern': {
+        // Rust struct patterns: a named field (`Point { y: a }`) names a property and only
+        // its value pattern binds; a shorthand field (`Point { x }`) binds `x` itself.
+        const name = parent.childForFieldName('name');
+        if (name && isAncestorOrSelf(name, node)) {
+          return node.type === 'shorthand_field_identifier' || node.type === 'field_identifier';
+        }
+        break;
+      }
+      case 'object_pattern':
+      case 'array_pattern':
+        // Direct identifier children are bound names; nested patterns decide their own
+        // children above.
+        return sameNode(child, node);
+      default:
+        break;
+    }
+  }
+  return undefined;
+}
+
+/** Parameter binding names, declarations, and destructuring patterns are not usages. */
+function isBindingName(node: SyntaxNode): boolean {
+  const pattern = patternBinding(node);
+  if (pattern !== undefined) return pattern;
+
+  const parent = node.parent;
+  if (!parent) return false;
+
+  // Type-parameter declarations: `function f<T>()`. Uses of `T` elsewhere stay references.
+  if (parent.type === 'type_parameter') {
+    return node.type === 'type_identifier' || sameNode(parent.childForFieldName('name'), node);
+  }
+
+  // Parameter bindings (JS/JSX bare identifiers, Python plain `parameter`, annotated/default
+  // forms; Java/Go forms). A single-parameter arrow function has no parameter-list wrapper:
+  // the grammar exposes the identifier directly as the `parameter` field.
+  if (
+    (parent.type === 'parameters' || parent.type === 'formal_parameters') &&
+    node.type === 'identifier'
+  ) {
+    return true;
+  }
+  if (parent.type === 'arrow_function' && sameNode(parent.childForFieldName('parameter'), node)) {
+    return true;
+  }
+  if (parent.type === 'parameter_declaration' && parent.childForFieldName('declarator') === null) {
+    // Go groups names before one type: `a, b int` exposes only `a` through the `name` field.
+    return isLeadingIdentifierOf(node, parent);
+  }
+  if (
+    parent.type === 'formal_parameter' ||
+    parent.type === 'parameter_declaration' ||
+    parent.type === 'parameter' ||
+    parent.type === 'default_parameter' ||
+    parent.type === 'typed_default_parameter'
+  ) {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'typed_parameter') {
+    // Python wraps the annotated type in a `type` node, so a direct identifier child is
+    // the parameter name.
+    return node.type === 'identifier' && parent.namedChildren.some((c) => sameNode(c, node));
+  }
+  if (parent.type === 'required_parameter' || parent.type === 'optional_parameter') {
+    return node.type === 'identifier' && parent.namedChildren.some((c) => sameNode(c, node));
+  }
+
+  // Control-flow binding targets. JS/TS inline the declaration into the loop node —
+  // `for (const x of items)` has no `variable_declarator`, and the grammar exposes the
+  // target as the left field. Python binds `for`/comprehension targets, `with ... as`
+  // aliases and lambda parameters the same way. Iterables, bodies and default values
+  // stay references (a default inside a destructuring target is already classified as
+  // ordinary code by `patternBinding`).
+  if (parent.type === 'catch_clause') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  if (parent.type === 'lambda_parameters') return node.type === 'identifier';
+  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+    if (cur.type === 'for_in_statement') {
+      // Only the direct target binds; a member/subscript assignment target's own
+      // identifiers and the loop body/iterable stay references.
+      if (sameNode(cur.childForFieldName('left'), node)) return true;
+      continue;
+    }
+    if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
+      const left = cur.childForFieldName('left');
+      if (!left) continue;
+      if (sameNode(left, node)) return true;
+      // Python unpacks tuple/list targets; bare names in them bind, while an
+      // attribute/subscript target's identifiers stay references.
+      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
+      continue;
+    }
+    if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
+  }
+
+  // Go/Rust declarations: struct/interface member and enum-variant names are names,
+  // not usages. Go groups names without a `name` field (`A, B string` has one
+  // `field_identifier` per name); Rust's `name` field is also a direct field_identifier
+  // child. Any other direct child (an embedded Go type, a Rust type) stays a reference.
+  if (parent.type === 'field_declaration') {
+    return parent.namedChildren.some((c) => c.type === 'field_identifier' && sameNode(c, node));
+  }
+  if (parent.type === 'method_elem' || parent.type === 'enum_variant') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+
+  // Local/global declarations. Patterns are handled above.
+  if (parent.type === 'variable_declarator') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'var_spec') {
+    // Go groups names before one type/initializer: `var a, b int`, `var r, s = 1, 2`.
+    return isLeadingIdentifierOf(node, parent);
+  }
+  // Python annotated assignment (`s: Service = ...`) is a declaration.
+  if (parent.type === 'assignment') {
+    return (
+      sameNode(parent.childForFieldName('left'), node) &&
+      parent.childForFieldName('type') !== null
+    );
+  }
+  // Go `x := ...` binds the left-hand identifiers.
+  if (parent.type === 'expression_list' && parent.parent?.type === 'short_var_declaration') {
+    return sameNode(parent.parent.childForFieldName('left'), parent);
+  }
+
+  // Member/property declarations: object keys, interface/class members, enum members, JSX
+  // attribute names. Object-literal methods are deliberately not symbols (no phantom
+  // method), so the position-based symbol check cannot catch their names.
+  if (parent.type === 'pair') return sameNode(parent.childForFieldName('key'), node);
+  if (
+    parent.type === 'property_signature' ||
+    parent.type === 'method_signature' ||
+    parent.type === 'abstract_method_signature' ||
+    parent.type === 'enum_assignment'
+  ) {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'jsx_attribute') return node.type === 'property_identifier';
+  if (
+    parent.type === 'public_field_definition' ||
+    parent.type === 'field_definition' ||
+    parent.type === 'method_definition' ||
+    parent.type === 'enum_body'
+  ) {
+    return node.type === 'property_identifier';
+  }
+  if (parent.type === 'enum_constant') return sameNode(parent.childForFieldName('name'), node);
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Parameter/local binding collection (schema v9). A binding name shadows a
+// same-named function for every reference inside its owning symbol, so the
+// resolver must know which names are bound where.
+
+/** Node types that can carry an identifier's text as a bound name. */
+const BINDING_NAME_NODE_TYPES: ReadonlySet<string> = new Set([
+  'identifier',
+  'simple_identifier',
+  // `{ a }` in a TS/JS binding pattern.
+  'shorthand_property_identifier_pattern',
+  // `Point { x }` in a Rust struct pattern.
+  'shorthand_field_identifier',
+]);
+
+/** Parameter lists whose direct identifier children are the bound names. */
+const DIRECT_PARAMETER_LISTS: ReadonlySet<string> = new Set([
+  'parameters',
+  'formal_parameters', // JS/JSX function and parenthesized arrow parameters
+  'method_parameters', // Ruby
+  'block_parameters', // Ruby `|x|`
+  'lambda_parameters',
+  'closure_parameters', // Rust untyped `|x|` parameters; typed ones use `parameter`
+]);
+
+/** Parameter-like nodes whose `name`/`pattern`/`declarator` field holds the binding. */
+const PARAMETER_BINDING_NODE_TYPES: ReadonlySet<string> = new Set([
+  'required_parameter',
+  'optional_parameter',
+  'typed_parameter',
+  'typed_default_parameter',
+  'default_parameter',
+  'formal_parameter',
+  'parameter_declaration',
+  'parameter',
+  'variadic_parameter',
+  'variadic_parameter_declaration',
+  'spread_parameter',
+  'catch_formal_parameter',
+  'inferred_parameter',
+  'lambda_parameter',
+  // Ruby keyword/splat/block parameters.
+  'splat_parameter',
+  'hash_splat_parameter',
+  'block_parameter',
+  'keyword_parameter',
+]);
+
+/** Rust nodes whose `pattern` field binds names (for/if-let/match/let). */
+const RUST_PATTERN_NODE_TYPES: ReadonlySet<string> = new Set([
+  'for_expression',
+  'let_condition',
+  'match_arm',
+  'let_declaration',
+]);
+
+/** Whether `node` is the bound name (or the bound name inside a pattern) of `target`. */
+function isWithinBindingTarget(target: SyntaxNode, node: SyntaxNode): boolean {
+  if (!isAncestorOrSelf(target, node)) return false;
+  if (sameNode(target, node)) return true;
+  const pattern = patternBinding(node);
+  if (pattern !== undefined) return pattern;
+  // Declarator wrappers (C pointers/arrays) and type wrappers leave the bare
+  // identifier as the bound name.
+  return node.type === 'identifier' || node.type === 'simple_identifier';
+}
+
+/** Whether `node` is one of the consecutive leading identifiers of a grouped name list. */
+function isLeadingIdentifierOf(node: SyntaxNode, parent: SyntaxNode): boolean {
+  if (node.type !== 'identifier') return false;
+  for (const child of parent.namedChildren) {
+    if (sameNode(child, node)) return true;
+    // The first non-identifier child is the type/initializer; names end there.
+    if (child.type !== 'identifier') return false;
+  }
+  return false;
+}
+
+/** The bound name of a parameter node, across the vendored grammars. */
+function isParameterBinding(node: SyntaxNode, parent: SyntaxNode): boolean {
+  // Go groups names before one type: `a, b int` has a `name` field for only `a`.
+  if (
+    parent.type === 'parameter_declaration' &&
+    parent.childForFieldName('declarator') === null
+  ) {
+    return isLeadingIdentifierOf(node, parent);
+  }
+  // C# type-only parameters (`abstract int F(MyType);`) expose the type as `name`.
+  // They bind nothing; a real parameter always carries a `type` field.
+  if (parent.type === 'parameter') {
+    const nameField = parent.childForFieldName('name');
+    if (
+      nameField &&
+      parent.childForFieldName('type') === null &&
+      parent.childForFieldName('pattern') === null
+    ) {
+      return false;
+    }
+  }
+  const target =
+    parent.childForFieldName('name') ??
+    parent.childForFieldName('pattern') ??
+    parent.childForFieldName('declarator');
+  if (target) return isWithinBindingTarget(target, node);
+  // Python/Kotlin annotated parameters keep the name as a direct named child.
+  return (
+    (node.type === 'identifier' || node.type === 'simple_identifier') &&
+    parent.namedChildren.some((child) => sameNode(child, node))
+  );
+}
+
+/**
+ * The nearest Rust pattern owner decides whether `node` is a binding, but only while the
+ * occurrence sits inside that owner's pattern subtree. Everywhere else — a nested `fn`
+ * parameter in a `for`/`match`/`let` body, a closure parameter in a `let` initializer,
+ * or a Scala `val` inside a `for` (whose `for_expression` has no `pattern` field) — the
+ * walk continues so the general parameter/declaration rules can bind the name.
+ */
+function rustPatternBinding(node: SyntaxNode): boolean | undefined {
+  for (let cur: SyntaxNode | null = node.parent; cur; cur = cur.parent) {
+    if (!RUST_PATTERN_NODE_TYPES.has(cur.type)) continue;
+    const pattern = cur.childForFieldName('pattern');
+    if (!pattern || !isAncestorOrSelf(pattern, node)) continue;
+    return isWithinBindingTarget(pattern, node);
+  }
+  return undefined;
+}
+
+/**
+ * Whether an identifier occurrence binds a name in the enclosing symbol's scope:
+ * parameters, local declarations, and control-flow targets (`for`, `catch`,
+ * `with ... as`). Declaration positions that are not local scopes (fields,
+ * object keys, type parameters, member names) are excluded.
+ */
+function isLocalBindingName(node: SyntaxNode): boolean {
+  if (!BINDING_NAME_NODE_TYPES.has(node.type)) return false;
+
+  const pattern = patternBinding(node);
+  if (pattern !== undefined) return pattern;
+
+  const rustPattern = rustPatternBinding(node);
+  if (rustPattern !== undefined) {
+    // In a Rust pattern an uppercase identifier is a constant/unit variant, not a binding.
+    return rustPattern && !/^[A-Z]/.test(node.text);
+  }
+
+  const parent = node.parent;
+  if (!parent) return false;
+
+  // A single-parameter arrow function binds the identifier directly as the `parameter`
+  // field, with no parameter-list wrapper.
+  if (parent.type === 'arrow_function') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  // Python/Ruby/JS bare parameter lists hold identifier children directly.
+  if (DIRECT_PARAMETER_LISTS.has(parent.type)) return true;
+  if (PARAMETER_BINDING_NODE_TYPES.has(parent.type)) return isParameterBinding(node, parent);
+
+  if (parent.type === 'variable_declarator') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'var_spec') {
+    // Go groups names before one type/initializer: `var a, b int`.
+    return isLeadingIdentifierOf(node, parent);
+  }
+  // C/C++ locals: `int helper = 1;` and `int a, b;`.
+  if (parent.type === 'init_declarator') {
+    const target = parent.childForFieldName('declarator');
+    return target ? isWithinBindingTarget(target, node) : false;
+  }
+  if (parent.type === 'declaration') {
+    return (
+      node.type === 'identifier' && parent.namedChildren.some((child) => sameNode(child, node))
+    );
+  }
+  // Kotlin `val`/`var` declarations, including destructured `val (a, b)`.
+  if (parent.type === 'variable_declaration') {
+    return parent.namedChildren.some((child) => sameNode(child, node));
+  }
+  // Scala `val`/`var` patterns.
+  if (parent.type === 'val_definition' || parent.type === 'var_definition') {
+    const target = parent.childForFieldName('pattern');
+    return target ? isWithinBindingTarget(target, node) : false;
+  }
+  // Python `helper = ...` (annotated or plain) declares a local.
+  if (parent.type === 'assignment') {
+    return node.type === 'identifier' && sameNode(parent.childForFieldName('left'), node);
+  }
+  // Go `x := ...` / `_, helper := range ...` bind the left-hand identifiers.
+  if (parent.type === 'expression_list') {
+    const container = parent.parent;
+    if (!container) return false;
+    if (
+      container.type === 'short_var_declaration' ||
+      container.type === 'range_clause'
+    ) {
+      return sameNode(container.childForFieldName('left'), parent);
+    }
+    return false;
+  }
+  if (parent.type === 'catch_clause') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+    if (cur.type === 'for_in_statement') {
+      return sameNode(cur.childForFieldName('left'), node);
+    }
+    if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
+      const left = cur.childForFieldName('left');
+      if (!left) continue;
+      if (sameNode(left, node)) return true;
+      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
+      continue;
+    }
+    if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
+  }
+  return false;
+}
+
+/** A symbol candidate indexed by the source lines its span covers. */
+interface BindingLineCandidate {
+  index: number;
+  span: number;
+  nameLine: number;
+  nameStartCol: number;
+}
+
+/**
+ * Line -> every symbol whose span covers that line, built once per file. Binding
+ * attribution then costs O(candidates on the binding's own line) instead of scanning
+ * every symbol for every binding.
+ */
+function buildBindingSymbolIndex(
+  symbols: readonly ParsedSymbol[]
+): Array<BindingLineCandidate[] | undefined> {
+  let maxLine = -1;
+  for (const symbol of symbols) if (symbol.endLine > maxLine) maxLine = symbol.endLine;
+  if (maxLine < 0) return [];
+
+  const byLine: Array<BindingLineCandidate[] | undefined> = new Array(maxLine + 1);
+  for (let index = 0; index < symbols.length; index++) {
+    const symbol = symbols[index]!;
+    const candidate: BindingLineCandidate = {
+      index,
+      span: symbol.endLine - symbol.startLine,
+      nameLine: symbol.nameLine,
+      nameStartCol: symbol.nameStartCol,
+    };
+    const start = Math.max(0, symbol.startLine);
+    const end = Math.min(maxLine, symbol.endLine);
+    for (let line = start; line <= end; line++) {
+      const list = byLine[line];
+      if (list) list.push(candidate);
+      else byLine[line] = [candidate];
+    }
+  }
+  return byLine;
+}
+
+/**
+ * Innermost symbol whose span contains the binding, with the declaration's own
+ * symbol excluded (a local `const helper` must be attributed to its enclosing
+ * function, not to the `helper` const row itself). The tie-break mirrors
+ * `reference-graph.ts#enclosingSymbolId`: prefer a declaration whose name sits at
+ * or before the binding on that row (so two declarations sharing a line do not
+ * capture each other's parameters); fall back to the tightest span.
+ */
+function enclosingSymbolIndex(
+  node: SyntaxNode,
+  byLine: ReadonlyArray<BindingLineCandidate[] | undefined>
+): number {
+  const row = node.startPosition.row;
+  const col = node.startPosition.column;
+  const candidates = byLine[row];
+  if (!candidates || candidates.length === 0) return -1;
+
+  const isOwnDeclaration = (candidate: BindingLineCandidate): boolean =>
+    candidate.nameLine === row + 1 && candidate.nameStartCol === col;
+
+  const isInnermost = (
+    candidate: BindingLineCandidate,
+    best: BindingLineCandidate | undefined
+  ): boolean => {
+    if (!best) return true;
+    if (candidate.span !== best.span) return candidate.span < best.span;
+    if (candidate.nameLine !== best.nameLine) return candidate.nameLine > best.nameLine;
+    return candidate.nameStartCol > best.nameStartCol;
+  };
+
+  let best: BindingLineCandidate | undefined;
+  for (const candidate of candidates) {
+    if (isOwnDeclaration(candidate)) continue;
+    const precedes =
+      candidate.nameLine < row + 1 ||
+      (candidate.nameLine === row + 1 && candidate.nameStartCol <= col);
+    if (precedes && isInnermost(candidate, best)) best = candidate;
+  }
+  if (!best) {
+    for (const candidate of candidates) {
+      if (isOwnDeclaration(candidate)) continue;
+      if (isInnermost(candidate, best)) best = candidate;
+    }
+  }
+  return best ? best.index : -1;
+}
+
+/**
+ * Collect every parameter/local binding, owned by its innermost enclosing symbol.
+ * Returns whether the per-file `max` cap was reached; traversal stops there, mirroring
+ * the reference extractor's cap.
+ */
+function collectBindings(
+  root: SyntaxNode,
+  symbols: readonly ParsedSymbol[],
+  out: ParsedBinding[],
+  max: number
+): boolean {
+  const byLine = buildBindingSymbolIndex(symbols);
+  const seen = new Set<string>();
+  let truncated = false;
+  const visit = (node: SyntaxNode): boolean => {
+    // `_` is a discard (Go), never a name a call can refer to.
+    if (node.text !== '_' && isLocalBindingName(node)) {
+      const symbolIndex = enclosingSymbolIndex(node, byLine);
+      if (symbolIndex >= 0) {
+        const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
+        if (!seen.has(key)) {
+          if (out.length >= max) {
+            truncated = true;
+            return false;
+          }
+          seen.add(key);
+          out.push({
+            name: node.text,
+            startLine: node.startPosition.row,
+            endLine: node.endPosition.row,
+            symbolIndex,
+          });
+        }
+      }
+    }
+    for (const child of node.namedChildren) {
+      if (!visit(child)) return false;
+    }
+    return true;
+  };
+  visit(root);
+  return truncated;
+}
+
+/**
+ * Elixir's `defmodule`/`def`/`defp`/`defmacro` keywords are the `target` of a `call`
+ * node. They declare a symbol rather than name a callable, so they are never references.
+ */
+function isDeclarationKeywordTarget(node: SyntaxNode, langKey: string): boolean {
+  if (langKey !== 'elixir') return false;
+  const parent = node.parent;
+  return (
+    parent !== null &&
+    parent.type === 'call' &&
+    sameNode(parent.childForFieldName('target'), node) &&
+    ELIXIR_DEFINITION_KEYWORDS.has(node.text)
+  );
+}
+
+/**
+ * Walk the tree once, emitting identifier occurrences. Returns whether the occurrence cap
+ * was hit (`referencesTruncated`).
+ */
+function collectReferences(
+  root: SyntaxNode,
+  out: ParsedReference[],
+  symbols: ParsedSymbol[],
+  config: LanguageConfig,
+  langKey: string,
+  opts: ParseOptions
+): boolean {
+  const referenceTypes = new Set(config.referenceNodes ?? ['identifier']);
+  const callTypes = new Set<string>(config.callNodes ?? COMMON_CALL_NODES);
+  const importTypes = new Set<string>([
+    ...(config.importNodes ?? []),
+    ...KNOWN_IMPORT_NODE_TYPES,
+  ]);
+  // Declaration names are skipped by exact source position, matching the span recorded on
+  // the symbol by Task 1.1. Internal containers (Rust `impl`) are exceptions: the name of
+  // the implemented type is a real reference to the type, not a declaration occurrence.
+  const declarationNames = new Set(
+    symbols
+      .filter((s) => !INTERNAL_SYMBOL_KINDS.has(s.kind))
+      .map((s) => `${s.nameLine}:${s.nameStartCol}`)
+  );
+  const max = opts.maxReferences ?? 20_000;
+  const seen = new Set<string>();
+  let truncated = false;
+
+  const visit = (node: SyntaxNode): boolean => {
+    // Skip the whole import/re-export subtree.
+    if (importTypes.has(node.type)) return true;
+    if (node.type === 'export_statement' && node.childForFieldName('source')) return true;
+
+    if (referenceTypes.has(node.type)) {
+      const position = `${node.startPosition.row + 1}:${node.startPosition.column}`;
+      if (
+        !declarationNames.has(position) &&
+        !isBindingName(node) &&
+        !isDeclarationKeywordTarget(node, langKey)
+      ) {
+        const classified = classifyReference(node, callTypes, referenceTypes);
+        const keepRegardless = NON_FILTERABLE_KINDS.has(classified.kind);
+        const filtered =
+          opts.nameFilter !== undefined &&
+          !keepRegardless &&
+          !opts.nameFilter.has(node.text);
+        if (!filtered) {
+          const dedupeKey = `${position}:${node.text}`;
+          if (!seen.has(dedupeKey)) {
+            if (out.length >= max) {
+              truncated = true;
+              return false;
+            }
+            const reference: ParsedReference = {
+              name: node.text,
+              kind: classified.kind,
+              startLine: node.startPosition.row + 1,
+              startCol: node.startPosition.column,
+              endLine: node.endPosition.row + 1,
+              endCol: node.endPosition.column,
+            };
+            if (classified.receiver) {
+              reference.receiver = classified.receiver;
+              const receiverType = findReceiverType(node, classified.receiver);
+              if (receiverType) reference.receiverType = receiverType;
+            }
+            seen.add(dedupeKey);
+            out.push(reference);
+          }
+        }
+      }
+    }
+
+    for (let i = 0; i < node.childCount; i++) {
+      const child = node.child(i);
+      if (child && !visit(child)) return false;
+    }
+    return true;
+  };
+
+  visit(root);
+  return truncated;
 }

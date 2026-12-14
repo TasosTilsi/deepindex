@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { parseFile } from './parse.js';
+import { parseFile, type ParsedReference } from './parse.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
 import { ignoredDirs } from './ignore.js';
 import { readDirSafe } from './walk.js';
@@ -12,9 +12,21 @@ import {
   missesInPackageTree,
   isPackageLanguage,
 } from './package-resolve.js';
-import { rustMissesInCrate } from './rust-resolve.js';
+import { rustMissesInCrate, rustSourceNamesModule } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
-import { REPARSE_REQUIRED_KEY } from './db.js';
+import { REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
+import {
+  buildReferenceEdges,
+  deleteImportBindingsForFile,
+  deleteLocalBindingsForFile,
+  deleteRefsForFile,
+  insertImportBindings,
+  insertLocalBindings,
+  insertReferences,
+  resolveReferences,
+  writeFingerprints,
+  type ReferenceSymbol,
+} from './reference-graph.js';
 import { extractSql } from '../parser/sql-extractor.js';
 import { EXT_TO_LANG, langForExt } from '../parser/languages.js';
 
@@ -32,6 +44,31 @@ export interface BuildOptions {
   force?: boolean;
 }
 
+/** Metadata marker: references have been extracted for the store's current file set. Its
+ *  absence means a store can carry file rows with no occurrences (an upgrade, or an interrupted
+ *  build), which the name-set comparison alone cannot detect. */
+const REFERENCES_EXTRACTED_KEY = 'references_extracted_at';
+
+/** Metadata marker: import bindings have been extracted for the store's current file set.
+ *  A v9 store written before binding extraction has the table but no marker and no rows, so
+ *  the next build must re-parse once to fill it. */
+const IMPORT_BINDINGS_EXTRACTED_KEY = 'import_bindings_extracted_at';
+
+/** Metadata marker: Go `function_declaration` symbols were re-parsed after they changed
+ *  kind from `method` to `function`. A v9 store written before that change holds free
+ *  functions classified as methods, which the receiver rule would treat as genuine
+ *  members, so the next build must re-parse once to correct the stored kinds. */
+const GO_FUNCTION_KIND_REPARSED_KEY = 'go_function_kind_reparsed_at';
+
+/** Reference kinds retained regardless of the final symbol-name set. Must match the
+ *  parser's `NON_FILTERABLE_KINDS`: calls and heritage are always useful to resolve. */
+const NON_FILTERABLE_KINDS: ReadonlySet<string> = new Set([
+  'call',
+  'new',
+  'jsx',
+  'extends',
+  'implements',
+]);
 
 // Supported extensions = every tree-sitter language (single source:
 // EXT_TO_LANG from languages.ts) + '.sql' (handled by extractSql, not a
@@ -46,7 +83,25 @@ export async function buildGraph(
 ): Promise<BuildStats> {
   const start = Date.now();
   const absRoot = resolve(repoPath);
+  // Remember the indexed root so history/explain/serve work from any cwd.
+  setRepoRoot(db, absRoot);
   const files = walk(absRoot, ignoredDirs(repoPath));
+
+  // Snapshot the symbol-name set BEFORE pruning. A definition that disappears only because its
+  // file was deleted must still count as a name-set change; otherwise unchanged files would keep
+  // plain usages of a symbol that no longer exists. (The parse filter below is rebuilt from the
+  // post-prune set — extra names are harmless, missing ones are not.)
+  const namesBefore = new Set<string>(
+    (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
+  );
+
+  const relPaths = files.map((file) => relative(absRoot, file.absPath));
+
+  // The walk is authoritative: a file that disappeared (or is no longer indexed because the
+  // ignore rules changed) must not keep its symbols/imports/refs/fingerprints alive. Pruning
+  // runs before the parse pass so the filter reflects removals, while `namesBefore` above keeps
+  // the pre-prune set for sweep-change detection.
+  pruneMissingFiles(db, new Set(relPaths), absRoot);
 
   const insertFile = db.prepare(
     `INSERT INTO files (path, hash, mtime, size, language, parsed_at)
@@ -59,8 +114,9 @@ export async function buildGraph(
        parsed_at = excluded.parsed_at`
   );
   const insertSymbol = db.prepare(
-    `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported, complexity, docstring)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO symbols
+       (file_id, name, kind, start_line, end_line, start_col, end_col, exported, complexity, docstring)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
   const insertImport = db.prepare(
     `INSERT INTO imports (file_id, source, resolved_file_id, resolved, external)
@@ -110,9 +166,35 @@ export async function buildGraph(
     console.error(
       'deepindex: the index schema changed — re-parsing every file once so stored classifications match the current code'
     );
+  } else if (needsImportBindingBackfill(db)) {
+    // A store built before import bindings were recorded has an empty import_bindings
+    // table and no marker. The hash cache would skip every file, so force one pass; the
+    // marker written below makes the following build incremental again.
+    reparseRequired = true;
+    console.error(
+      'deepindex: import bindings are missing — re-parsing every file once so namespace/package calls resolve'
+    );
+  } else if (needsGoFunctionKindReparse(db)) {
+    // A store written before Go functions stopped being classified as methods would keep
+    // those rows forever; the receiver rule would then treat a package function as a member.
+    reparseRequired = true;
+    console.error(
+      'deepindex: Go function kinds changed — re-parsing every file once so receiver calls do not bind package functions'
+    );
   }
   const changedFiles: string[] = [];
+  // Files whose reference or binding extraction hit the parser's per-file cap. Reported
+  // once at the end of the build rather than per file.
+  const truncatedReferenceFiles = new Set<string>();
+  const truncatedBindingFiles = new Set<string>();
   const needsParse: Array<{ relPath: string; fileId: number; content: string; absPath: string; ext: string }> = [];
+  // References are extracted unfiltered during the parse pass and inserted only after the
+  // final symbol-name set exists, so a fresh/forced build never reparses just to filter.
+  const pendingReferences: Array<{
+    fileId: number;
+    refs: ParsedReference[];
+    symbols: ReferenceSymbol[];
+  }> = [];
 
   // First pass: insert/upsert all file rows so imports can resolve to them.
   for (const file of files) {
@@ -145,6 +227,15 @@ export async function buildGraph(
     fileCount++;
   }
 
+  // Freshness (issue #23.2): every walked file was checked this run, including the ones the hash
+  // cache skipped. `parsed_at` keeps its old meaning — set only when the file was re-parsed.
+  const updateCheckedAt = db.prepare('UPDATE files SET checked_at = ? WHERE path = ?');
+  const checkedAt = Date.now();
+  const markChecked = db.transaction((paths: string[]) => {
+    for (const path of paths) updateCheckedAt.run(checkedAt, path);
+  });
+  markChecked(relPaths);
+
   // Deterministic map: the walk is a LIFO stack over readdir order, so without this
   // sort the duplicate-FQN rule would depend on the filesystem.
   packageEntries.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
@@ -153,24 +244,75 @@ export async function buildGraph(
   // reference, not a dependency, and the module path is what tells the two apart.
   const goModule = goModulePath(absRoot);
 
-  // Second pass: parse + extract symbols/imports. All file rows exist now.
+  // Second pass: parse + extract symbols/imports. All file rows exist now. References are
+  // extracted without a name filter (all call/heritage kinds were already unfiltered) and
+  // filtered against the FINAL symbol-name set after the loop, removing the fresh-build
+  // reparse that the growing incremental filter used to force.
   for (const { relPath, fileId, content, absPath, ext } of needsParse) {
+    // Occurrences with a NULL enclosing symbol do not cascade when symbols are deleted.
+    deleteRefsForFile(db, fileId);
+    // Local bindings normally cascade with their symbols; the explicit prune also
+    // covers a partial/failed previous parse.
+    deleteLocalBindingsForFile(db, fileId);
     deleteSymbolsForFile.run(fileId);
     deleteImportsForFile.run(fileId);
+    // Import bindings reference the file row and the target file row, neither of which the
+    // re-parse deletes, so CASCADE does not fire here; prune them explicitly.
+    deleteImportBindingsForFile(db, fileId);
     // CASCADE only fires when the file row is removed, not on re-parse, so
     // stale sql_queries/query_tables rows would accumulate across rebuilds.
     deleteQueriesForFile.run(fileId);
 
-    const { symbols, imports } = await parseFile(absPath, content, ext);
-    // Capture inserted symbol ids so @req annotations can link to them.
-    const insertedSymbols: { id: number; startLine: number }[] = [];
+    const {
+      symbols,
+      imports,
+      references,
+      referencesTruncated,
+      bindings,
+      bindingsTruncated,
+    } = await parseFile(absPath, content, ext);
+    if (referencesTruncated) truncatedReferenceFiles.add(relPath);
+    if (bindingsTruncated) truncatedBindingFiles.add(relPath);
+    // Capture inserted symbol ids so @req annotations, reference attribution and
+    // fingerprints can link back to them.
+    const insertedSymbols: {
+      id: number;
+      startLine: number;
+      endLine: number;
+      nameLine: number;
+      nameStartCol: number;
+    }[] = [];
     for (const s of symbols) {
       const info = insertSymbol.run(
-        fileId, s.name, s.kind, s.startLine, s.endLine, s.exported ? 1 : 0, s.complexity, s.docstring ?? '',
+        fileId,
+        s.name,
+        s.kind,
+        s.startLine,
+        s.endLine,
+        s.startCol,
+        s.endCol,
+        s.exported ? 1 : 0,
+        s.complexity,
+        s.docstring ?? '',
       );
-      insertedSymbols.push({ id: Number(info.lastInsertRowid), startLine: s.startLine });
+      insertedSymbols.push({
+        id: Number(info.lastInsertRowid),
+        startLine: s.startLine,
+        endLine: s.endLine,
+        nameLine: s.nameLine,
+        nameStartCol: s.nameStartCol,
+      });
       symbolCount++;
     }
+
+    // Persist shadowing information for the resolver (schema v9). `insertedSymbols`
+    // is parallel to the parsed symbol array, so each binding's parse-order index
+    // maps straight to the persisted row id.
+    insertLocalBindings(
+      db,
+      bindings,
+      insertedSymbols.map((symbol) => symbol.id)
+    );
 
     // Link `@req REQ-XX` annotations to the nearest following symbol
     // (the declaration the comment/JSDoc precedes). Annotations with no
@@ -196,6 +338,18 @@ export async function buildGraph(
         const targetRow = getFileByPath.get(resolved) as { id: number } | undefined;
         if (targetRow) {
           insertImport.run(fileId, imp.source, targetRow.id, 1, 0);
+          // Store the local names this import introduces (namespace/default/module aliases)
+          // so the resolver can turn `lib.helper()` into an exact member edge. A Rust `use`
+          // of an ITEM (`use crate::models::User;`) binds a type, not a module alias, so it
+          // must not qualify `User::new()` — only paths naming a module are recorded.
+          const recordsBindings =
+            imp.bindings !== undefined &&
+            imp.bindings.length > 0 &&
+            (langForExt(extname(relPath)) !== 'rust' ||
+              rustSourceNamesModule(absRoot, relPath, imp.source));
+          if (recordsBindings) {
+            insertImportBindings(db, fileId, targetRow.id, imp.bindings!);
+          }
         } else {
           // Resolved to a path the walk did not index: we cannot link it, so it counts
           // as broken rather than silently disappearing.
@@ -231,6 +385,10 @@ export async function buildGraph(
       brokenImportCount++;
     }
 
+    // Defer insertion until the final name set is known; fingerprints don't depend on it.
+    pendingReferences.push({ fileId, refs: references, symbols: insertedSymbols });
+    writeFingerprints(db, fileId, content, insertedSymbols);
+
     // SQL extraction: only run on code files (which may embed SQL strings) and
     // .sql files. Skip markdown/data/config files — their prose often contains
     // SQL-like examples (e.g. "SELECT", "CREATE TABLE") that would be false
@@ -248,10 +406,79 @@ export async function buildGraph(
     }
   }
 
+  // Filter the deferred occurrences against the complete, post-parse name set, then persist
+  // them. Call/heritage kinds are always kept so unchanged callers of a later symbol survive;
+  // plain reference/type/decorator kinds are kept only when their name exists somewhere.
+  const namesAfter = new Set<string>(
+    (db.prepare('SELECT DISTINCT name FROM symbols').all() as { name: string }[]).map(
+      (row) => row.name
+    )
+  );
+  for (const pending of pendingReferences) {
+    const kept = pending.refs.filter(
+      (ref) => NON_FILTERABLE_KINDS.has(ref.kind) || namesAfter.has(ref.name)
+    );
+    insertReferences(db, pending.fileId, kept, pending.symbols);
+  }
+
+  // Reference-only sweep, for partial builds only. The hash cache means unchanged files keep
+  // the occurrences they got on the build that last parsed them; if a symbol name appears or
+  // disappears, their plain `reference`/`type` rows must be re-extracted. A build that parsed
+  // every walked file already inserted complete, correctly filtered refs, so it never sweeps.
+  // The persisted marker covers an upgraded/interrupted store that has file rows but no
+  // reference rows.
+  const allParsed = needsParse.length === files.length;
+  const namesChanged =
+    namesBefore.size !== namesAfter.size ||
+    [...namesBefore].some((name) => !namesAfter.has(name));
+  const referencesExtracted = hasReferencesMarker(db);
+
+  if (!allParsed && (namesChanged || !referencesExtracted)) {
+    const sweepTruncated = await sweepReferences(
+      db,
+      files,
+      absRoot,
+      namesAfter,
+      truncatedBindingFiles
+    );
+    for (const relPath of sweepTruncated) truncatedReferenceFiles.add(relPath);
+    console.error(
+      `deepindex: ${
+        namesChanged ? 'symbol names changed' : 'reference rows were missing'
+      } — re-extracted references for ${files.length} file(s)`
+    );
+  }
+  if (truncatedReferenceFiles.size > 0) {
+    console.error(
+      `deepindex: reference extraction truncated in ${truncatedReferenceFiles.size} file(s) (20,000 cap)`
+    );
+  }
+  if (truncatedBindingFiles.size > 0) {
+    console.error(
+      `deepindex: binding extraction truncated in ${truncatedBindingFiles.size} file(s) (20,000 cap)`
+    );
+  }
+  // Do not mark a transient empty walk: nothing was extracted, so a later populated build must
+  // still be able to sweep.
+  if (files.length > 0) markReferencesExtracted(db);
+  // Extraction completed (including the forced backfill pass above): record it so the next
+  // open does not re-parse again. Guard the transient empty walk exactly like the reference
+  // marker: marking it there would strand a populated store with empty bindings forever.
+  if (files.length > 0) markImportBindingsExtracted(db);
+  // The Go kind correction is a one-time re-parse too. Recording it on every populated build
+  // means a fresh store never gets forced through it later, and an upgraded one is left
+  // incremental after its first post-change pass.
+  if (files.length > 0) markGoFunctionKindReparsed(db);
+
   // Build edges: for each import that resolved, link source file's first symbol
   // to each exported symbol of target file. Cheap approximation of symbol-level
   // import resolution; enough for BFS.
   buildFileLevelEdges(db);
+  // Resolution runs over every stored ref, not only the files parsed this run: an
+  // unchanged caller must pick up a symbol added later. It runs after the import-edge
+  // pass because that pass clears the edge table.
+  resolveReferences(db);
+  buildReferenceEdges(db);
 
   if (reparseRequired) {
     try {
@@ -270,6 +497,238 @@ export async function buildGraph(
   };
 }
 
+/**
+ * Delete rows for files the walk did not see. The walk is authoritative, so a file that was
+ * deleted (or fell out of the ignore rules) must not keep its symbols/imports/occurrences/
+ * fingerprints alive; deleting the `files` row cascades to all of them.
+ *
+ * `imports.resolved_file_id` is the one edge into `files` without a delete action, and SQLite
+ * would (correctly) refuse to orphan it. Surviving files whose imports targeted a pruned file
+ * are repointed to a broken import first — the same verdict a re-parse would produce.
+ *
+ * Guards, in order: the root must be an existing directory; a zero-file walk never wipes a
+ * populated store; and a walk that would remove more than 75% of a store of at least 20 files is
+ * treated as partial/transient and skipped. Deletion is chunked to stay under SQLite's
+ * bound-variable limit.
+ */
+function pruneMissingFiles(
+  db: Database.Database,
+  walkedPaths: ReadonlySet<string>,
+  absRoot: string
+): void {
+  if (!isExistingDirectory(absRoot)) {
+    console.error(
+      `deepindex: warning: ${absRoot} is not an existing directory; refusing to prune the existing index`
+    );
+    return;
+  }
+
+  const stored = db.prepare('SELECT path FROM files').all() as Array<{ path: string }>;
+  if (stored.length === 0) return;
+  if (walkedPaths.size === 0) {
+    console.error(
+      'deepindex: warning: the repository walk found no files; refusing to prune the existing index'
+    );
+    return;
+  }
+
+  const missing = stored.map((row) => row.path).filter((path) => !walkedPaths.has(path));
+  if (missing.length === 0) return;
+
+  // A partial walk (wrong cwd, ignored mount, interrupted checkout) must not wipe most of a
+  // large store. Small stores still prune normally so deleting a few files is never blocked.
+  if (stored.length >= 20 && missing.length > stored.length * 0.75) {
+    console.error(
+      `deepindex: warning: refusing to prune ${missing.length} of ${stored.length} indexed files ` +
+        `because the walk found only ${walkedPaths.size}; this looks like a partial or transient walk`
+    );
+    return;
+  }
+
+  const CHUNK = 500;
+  const prune = db.transaction((paths: string[]) => {
+    for (let i = 0; i < paths.length; i += CHUNK) {
+      const chunk = paths.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => '?').join(', ');
+      db.prepare(
+        `UPDATE imports SET resolved_file_id = NULL, resolved = 0
+          WHERE resolved_file_id IN (SELECT id FROM files WHERE path IN (${placeholders}))`
+      ).run(...chunk);
+      db.prepare(`DELETE FROM files WHERE path IN (${placeholders})`).run(...chunk);
+    }
+  });
+  prune(missing);
+}
+
+function isExistingDirectory(path: string): boolean {
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Reference-only sweep: re-extract occurrences for every walked file, leaving symbols, imports
+ * and fingerprints untouched. Parsed symbols are mapped back to their stored ids by
+ * `(name, startLine)`; both come from the same source, so files parsed this run and files the
+ * hash cache skipped map identically. Resolution runs afterwards, as on every build.
+ */
+async function sweepReferences(
+  db: Database.Database,
+  files: ReadonlyArray<{ absPath: string; ext: string }>,
+  absRoot: string,
+  nameFilter: ReadonlySet<string>,
+  truncatedBindingFiles: Set<string>
+): Promise<string[]> {
+  const truncated: string[] = [];
+  const getFileByPath = db.prepare('SELECT id FROM files WHERE path = ?');
+  const getSymbolsForFile = db.prepare(
+    'SELECT id, name, start_line FROM symbols WHERE file_id = ? ORDER BY id'
+  );
+
+  for (const file of files) {
+    const fileRow = getFileByPath.get(relative(absRoot, file.absPath)) as
+      | { id: number }
+      | undefined;
+    if (!fileRow) continue;
+
+    let content: string;
+    try {
+      content = readFileSync(file.absPath, 'utf8');
+    } catch {
+      // Vanished between the walk and the sweep; the next build's prune removes it.
+      continue;
+    }
+
+    const { symbols, references, referencesTruncated, bindings, bindingsTruncated } =
+      await parseFile(file.absPath, content, file.ext, { nameFilter });
+    if (referencesTruncated) truncated.push(relative(absRoot, file.absPath));
+    if (bindingsTruncated) truncatedBindingFiles.add(relative(absRoot, file.absPath));
+
+    const byDeclaration = new Map<string, number>();
+    for (const row of getSymbolsForFile.all(fileRow.id) as Array<{
+      id: number;
+      name: string;
+      start_line: number;
+    }>) {
+      const key = symbolKey(row.name, row.start_line);
+      if (!byDeclaration.has(key)) byDeclaration.set(key, row.id);
+    }
+
+    const spans: ReferenceSymbol[] = [];
+    for (const symbol of symbols) {
+      const id = byDeclaration.get(symbolKey(symbol.name, symbol.startLine));
+      if (id === undefined) continue;
+      spans.push({
+        id,
+        startLine: symbol.startLine,
+        endLine: symbol.endLine,
+        nameLine: symbol.nameLine,
+        nameStartCol: symbol.nameStartCol,
+      });
+    }
+
+    deleteRefsForFile(db, fileRow.id);
+    // Symbols are untouched by the sweep, so refresh the bindings explicitly: the
+    // parse-order index maps back to the stored symbol ids exactly like `spans`.
+    const ownerIds: Array<number | undefined> = symbols.map((symbol) =>
+      byDeclaration.get(symbolKey(symbol.name, symbol.startLine))
+    );
+    deleteLocalBindingsForFile(db, fileRow.id);
+    insertLocalBindings(db, bindings, ownerIds);
+    insertReferences(db, fileRow.id, references, spans);
+  }
+  return truncated;
+}
+
+function symbolKey(name: string, startLine: number): string {
+  return `${name}\u0000${startLine}`;
+}
+
+/** Whether a previous build completed reference extraction for the store. Tolerates a database
+ *  old enough to lack the metadata table: treat it as never extracted. */
+function hasReferencesMarker(db: Database.Database): boolean {
+  try {
+    return Boolean(
+      db.prepare('SELECT value FROM metadata WHERE key = ?').get(REFERENCES_EXTRACTED_KEY)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Record that reference extraction is complete. Best-effort: without a metadata table the next
+ *  build simply decides to sweep again. */
+function markReferencesExtracted(db: Database.Database): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      REFERENCES_EXTRACTED_KEY,
+      String(Date.now())
+    );
+  } catch {
+    // nothing to mark
+  }
+}
+
+/** Whether a store needs the one-time import-binding backfill: it has files but no marker
+ *  recording that extraction ran. The marker — not the row count — is authoritative: an
+ *  interrupted backfill can leave some rows behind, and a repository with no namespace
+ *  imports legitimately keeps the table empty. A fresh store has no files yet, so nothing
+ *  is forced. */
+function needsImportBindingBackfill(db: Database.Database): boolean {
+  try {
+    if (
+      db.prepare('SELECT value FROM metadata WHERE key = ?').get(IMPORT_BINDINGS_EXTRACTED_KEY)
+    ) {
+      return false;
+    }
+  } catch {
+    // No metadata table: no marker can be read, so treat it as absent.
+  }
+  const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
+  return files.c > 0;
+}
+
+/** Record that import bindings were extracted. Best-effort, like the reference marker. */
+function markImportBindingsExtracted(db: Database.Database): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      IMPORT_BINDINGS_EXTRACTED_KEY,
+      String(Date.now())
+    );
+  } catch {
+    // no metadata table: nothing to mark
+  }
+}
+
+/** Whether a populated store predates the Go function-kind correction. The marker, not the
+ *  stored kinds, is authoritative: a repository legitimately may have no Go file at all.
+ *  A fresh store has no files yet, so nothing is forced. */
+function needsGoFunctionKindReparse(db: Database.Database): boolean {
+  try {
+    if (db.prepare('SELECT value FROM metadata WHERE key = ?').get(GO_FUNCTION_KIND_REPARSED_KEY)) {
+      return false;
+    }
+  } catch {
+    // No metadata table: no marker can be read, so treat it as absent.
+  }
+  const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
+  return files.c > 0;
+}
+
+/** Record that Go symbols were re-parsed after the function/method kind split. */
+function markGoFunctionKindReparsed(db: Database.Database): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      GO_FUNCTION_KIND_REPARSED_KEY,
+      String(Date.now())
+    );
+  } catch {
+    // no metadata table: nothing to mark
+  }
+}
+
 function buildFileLevelEdges(db: Database.Database): void {
   db.exec('DELETE FROM edges');
   const importRows = db
@@ -281,7 +740,7 @@ function buildFileLevelEdges(db: Database.Database): void {
     .all() as { id: number; file_id: number; resolved_file_id: number }[];
 
   const insertEdge = db.prepare(
-    `INSERT INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, 'imports')`
+    `INSERT OR IGNORE INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, 'imports')`
   );
   // For each import, find one representative symbol in source file (first exported)
   // and link to all exported symbols in target file. Skip if no exports.

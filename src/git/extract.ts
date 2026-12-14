@@ -84,11 +84,21 @@ export function extractDeterministic(commit: CommitRecord): ExtractionResult {
   return { entities: [entity], relationships: [] };
 }
 
+/**
+ * Default cap on entities considered per file when deriving relationships.
+ * A long-lived, frequently-edited file would otherwise contribute O(n²) ordered
+ * pairs; keeping the most recent N bounds the row count without changing the
+ * result for small inputs (GitHub issue #23).
+ */
+export const DEFAULT_MAX_RELATIONSHIPS_PER_FILE = 200;
+
 /** Deterministic relationships from shared files / type semantics (D-11). */
 export function deriveRelationships(
   entities: EntityRecord[],
-  commitFilesByEntity: Map<string, string[]>
+  commitFilesByEntity: Map<string, string[]>,
+  opts: { maxPerFile?: number } = {}
 ): RelationshipRecord[] {
+  const maxPerFile = Math.max(0, Math.floor(opts.maxPerFile ?? DEFAULT_MAX_RELATIONSHIPS_PER_FILE));
   const rels: RelationshipRecord[] = [];
   const byId = new Map<string, EntityRecord>();
   for (const e of entities) byId.set(entityId(e), e);
@@ -114,7 +124,9 @@ export function deriveRelationships(
   const seen = new Set<string>();
   for (const [file, ids] of [...entityIdsByFile.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
     void file;
-    const sorted = [...ids].sort();
+    // Entities arrive oldest-first, so the tail of each per-file bucket is the
+    // most recent N. Slice before sorting so recency still decides who is kept.
+    const sorted = ids.slice(Math.max(0, ids.length - maxPerFile)).sort();
     for (const from of sorted) {
       const entity = byId.get(from);
       if (!entity) continue;

@@ -28,6 +28,10 @@ export default function Dashboard({ qs, onSelectCommit }: { qs: string; onSelect
   const health = useApi<Health>(withProject('/api/health', qs));
   const activity = useApi<Activity>(withProject('/api/activity?weeks=12', qs));
   const commits = useApi<Commits>(withProject('/api/commits?limit=50', qs));
+  // Narrowing of `overview.data` is lost inside the entity-type map callback; this
+  // keeps the same value available without a non-null assertion. The block below
+  // only renders when `overview.data` is present.
+  const entityTotal = overview.data?.entities ?? 0;
 
   return (
     <State loading={overview.loading} error={overview.error}>
@@ -213,7 +217,7 @@ export default function Dashboard({ qs, onSelectCommit }: { qs: string; onSelect
                       <span className="swatch" style={{ width: 8, height: 8, borderRadius: '50%', background: TYPE_PALETTE[i % TYPE_PALETTE.length], display: 'inline-block' }} />
                       {t.type.replace('_', ' ')}
                     </span>
-                    <span>{overview.data.entities > 0 ? Math.round((t.c / overview.data.entities) * 100) : 0}%</span>
+                    <span>{entityTotal > 0 ? Math.round((t.c / entityTotal) * 100) : 0}%</span>
                   </div>
                 ))}
               </div>

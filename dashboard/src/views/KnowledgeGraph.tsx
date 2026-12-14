@@ -22,8 +22,18 @@ export default function KnowledgeGraph({ qs, onSelectEntity }: { qs: string; onS
   const { data, loading, error } = useApi<EntitiesData>(withProject('/api/entities?limit=200', qs));
   const ref = useRef<HTMLDivElement>(null);
   const [filter, setFilter] = useState<string>('all');
+  // A project switch invalidates the previous project's type selection.
+  useEffect(() => {
+    setFilter('all');
+  }, [qs]);
 
-  const types = ['all', ...new Set((data?.entities ?? []).map((e) => e.type))];
+  const entities = data?.entities ?? [];
+  const types = ['all', ...new Set(entities.map((e) => e.type))];
+  const visible = entities.filter((e) => filter === 'all' || e.type === filter);
+  // Keyed on the filtered count: a filter that hides every node is an empty
+  // result for the filter, not an unindexed project.
+  const filteredEmpty = data !== null && entities.length > 0 && visible.length === 0;
+  const filterLabel = filter === 'all' ? 'nodes' : `${filter.replace('_', ' ')} nodes`;
 
   useEffect(() => {
     if (!data || !ref.current) return;
@@ -74,10 +84,14 @@ export default function KnowledgeGraph({ qs, onSelectEntity }: { qs: string; onS
         <h1>Knowledge Graph</h1>
       </div>
       <p className="sub">Entities and their relationships. Click a node for details.</p>
-      {data && data.entities.length === 0 ? (
+      {data && entities.length === 0 ? (
         <div className="state"><h2>No data indexed</h2><p>Run <code>deepindex index &lt;repo&gt;</code> to build the index.</p></div>
       ) : (
-        <div className="graph" ref={ref}>
+        <div className="graph">
+          {/* vis-network's Canvas clears every child of the element it binds
+              to, so the network gets its own layer; the toolbar/legend/empty
+              notice stay React-managed siblings. */}
+          <div className="graph-canvas" ref={ref} />
           <div className="graph-toolbar">
             {types.map((t) => (
               <button key={t} className={`filter-btn ${filter === t ? 'on' : ''}`} onClick={() => setFilter(t)}>
@@ -85,9 +99,15 @@ export default function KnowledgeGraph({ qs, onSelectEntity }: { qs: string; onS
               </button>
             ))}
           </div>
+          {filteredEmpty && (
+            <div className="state" style={{ position: 'absolute', top: '50%', left: '50%', transform: 'translate(-50%, -50%)', zIndex: 6, padding: 24, width: 'calc(100% - 48px)', maxWidth: 420 }}>
+              <h2>No {filterLabel}</h2>
+              <p>{visible.length} of {entities.length} entities match this filter.</p>
+            </div>
+          )}
           <div className="graph-legend">
             <h4 className="mono-label" style={{ marginBottom: 6 }}>Legend</h4>
-            {[...new Set((data?.entities ?? []).map((e) => e.type))].slice(0, 8).map((t) => (
+            {[...new Set(entities.map((e) => e.type))].slice(0, 8).map((t) => (
               <div key={t} className="legend-item">
                 <span className="swatch" style={{ background: TYPE_COLOR[t] ?? '#94a3b8' }} />
                 {t.replace('_', ' ')}

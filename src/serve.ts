@@ -8,7 +8,7 @@ import { join, extname, resolve, dirname, isAbsolute, relative } from 'node:path
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { adaptClaudeCode } from './adapter-claude-code.js';
-import { initDb } from './graph/db.js';
+import { getRepoRoot, initDb } from './graph/db.js';
 import { handleApi } from './dashboard/api.js';
 import { ensureVecTables } from './semantic/vec.js';
 import { getProject, defaultRegistryPath } from './registry.js';
@@ -203,11 +203,13 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
         // process.cwd() for a remote project read the WRONG .deepindex.toml
         // and the WRONG markdown corpus.
         let projectRoot = process.cwd();
+        let projectScoped = false;
         if (projectKey) {
           const proj = getProject(projectKey, registryPath);
           if (proj) {
             dbForApi = proj.dbPath;
             projectRoot = proj.path;
+            projectScoped = true;
           }
         }
         // Opening the db inside the try: an unopenable project db (missing
@@ -232,6 +234,9 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
             // search degraded.
             ensureVecTables(db);
           }
+          // The default store remembers the root it was indexed from; use it
+          // so history/search work when serve is launched from another cwd.
+          if (!projectScoped) projectRoot = getRepoRoot(db) ?? projectRoot;
           const r = await handleApi(db, url, registryPath, projectRoot);
           sendJson(res, r.status, r.body);
         } catch (err) {

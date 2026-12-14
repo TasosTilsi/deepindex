@@ -154,10 +154,14 @@ export function getHealth(
 
   const totalFilesRow = db.prepare(`SELECT COUNT(*) AS c FROM files`).get() as { c: number };
   const totalFiles = totalFilesRow.c;
-  const parsedRecentRow = db
-    .prepare(`SELECT COUNT(*) AS c FROM files WHERE parsed_at IS NOT NULL AND parsed_at > ?`)
+  // Freshness is monotonic evidence of the last index sweep, not of a re-parse:
+  // `checked_at` advances for every file the sweep examined, including unchanged
+  // ones it could skip. `parsed_at` only advances on an actual re-parse, so an
+  // incremental build over a warm cache would look stale even though it just ran.
+  const checkedRecentRow = db
+    .prepare(`SELECT COUNT(*) AS c FROM files WHERE checked_at > ?`)
     .get(freshnessWindow) as { c: number };
-  const parsedRecently = parsedRecentRow.c;
+  const checkedRecently = checkedRecentRow.c;
 
   const totalImportsRow = db.prepare(`SELECT COUNT(*) AS c FROM imports`).get() as { c: number };
   const externalImportsRow = db
@@ -177,14 +181,9 @@ export function getHealth(
   const brokenImports = brokenImportsRow.c;
 
   // Dimensions
-  let freshness: number;
-  if (totalFiles === 0) {
-    freshness = 0.5;
-  } else if (parsedRecently === 0) {
-    freshness = 0.5;
-  } else {
-    freshness = clamp01(parsedRecently / totalFiles);
-  }
+  // No neutral fallback: an empty store is vacuously fresh, and a store whose
+  // files were all checked more than 24h ago is genuinely 0% fresh.
+  const freshness = totalFiles === 0 ? 1.0 : clamp01(checkedRecently / totalFiles);
 
   let consistency: number;
   if (inRepoImports === 0) {

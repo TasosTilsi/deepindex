@@ -1,5 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -122,6 +131,41 @@ describe('backing up what install may rewrite', () => {
       }
     } finally {
       rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('does not copy a target reached through a symlinked directory', () => {
+    const repo = tempRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'deepindex-backup-outside-'));
+    try {
+      // The repository plants `.claude` as a link out of itself, so a naive copy would read the
+      // outside file and write its contents into the backup snapshot.
+      writeFileSync(join(outside, 'settings.json'), 'SECRET\n');
+      symlinkSync(outside, join(repo, '.claude'));
+
+      const dir = backupFiles(repo, ['.claude/settings.json'], false);
+      expect(dir).toContain(BACKUP_ROOT);
+      expect(existsSync(join(dir!, '.claude', 'settings.json'))).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a backup root that is a symlink out of the repository', () => {
+    const repo = tempRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'deepindex-backup-root-outside-'));
+    try {
+      // The source targets are safe, but the destination is planted: `.deepindex-backup` is a
+      // link, so the snapshot would be written outside the repository. No backup is returned.
+      writeFileSync(join(repo, '.gitignore'), 'node_modules\n');
+      symlinkSync(outside, join(repo, BACKUP_ROOT));
+
+      expect(backupFiles(repo, ['.gitignore'], false)).toBeNull();
+      expect(readdirSync(outside)).toEqual([]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
     }
   });
 });

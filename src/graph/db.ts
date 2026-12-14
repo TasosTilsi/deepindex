@@ -2,7 +2,10 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-const SCHEMA_VERSION = 7;
+// v11: `symbol_fingerprints.hash` changed meaning. The v8-v10 SimHash collapsed every
+// identifier-majority body onto fnv1a64('I'), so pre-v11 hashes are not comparable with
+// post-v11 ones; the version bump forces the one-time re-parse that rewrites them.
+const SCHEMA_VERSION = 11;
 
 const SCHEMA_V2 = `
 CREATE TABLE IF NOT EXISTS health_signals (
@@ -101,9 +104,9 @@ END;
 // Phase 8: Semantic Retrieval & Embeddings (schema v6). PLAIN SQL ONLY — the
 // vec0 virtual tables (entity_vecs/symbol_vecs/doc_vecs) are created lazily by
 // src/semantic/vec.ts#ensureVecTables, which loads the sqlite-vec extension per
-// connection. initDb must NEVER require the extension: readonly watcher handles
-// (src/watcher.ts) and serve db copies (src/serve.ts) open connections that
-// must keep working without it. embeddings_meta maps each embedded doc to its
+// connection. initDb must NEVER require the extension: readonly cache readers
+// (src/cache.ts#cacheStats) and serve db copies (src/serve.ts) open connections
+// that must keep working without it. embeddings_meta maps each embedded doc to its
 // vec0 rowid (auto-rowid inserts only — declared-PK inserts are broken in
 // sqlite-vec 0.1.9) and records the model/dim per row.
 /**
@@ -133,6 +136,78 @@ CREATE TABLE IF NOT EXISTS atomic_requirements (
 
 const SCHEMA_V7 = REQUIREMENTS_DDL;
 
+/**
+ * V8: the reference graph. `symbol_refs` stores one row per identifier occurrence of an indexed
+ * name (calls, constructions, inheritance clauses, type references and plain usages), with the
+ * enclosing declaration, an optional receiver/receiver_type and the resolution outcome.
+ * `symbol_fingerprints` stores only a SimHash and token count — never source bodies. Both cascade
+ * on file/symbol deletion. Plain SQL only: initDb must never need the sqlite-vec extension.
+ */
+const SCHEMA_V8 = `
+CREATE TABLE IF NOT EXISTS symbol_refs (
+  id               INTEGER PRIMARY KEY,
+  file_id          INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  from_symbol_id   INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+  name             TEXT NOT NULL,
+  kind             TEXT NOT NULL,
+  start_line       INTEGER NOT NULL,
+  start_col        INTEGER NOT NULL,
+  end_line         INTEGER NOT NULL,
+  end_col          INTEGER NOT NULL,
+  receiver         TEXT,
+  receiver_type    TEXT,
+  target_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
+  confidence       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_refs_file   ON symbol_refs(file_id);
+CREATE INDEX IF NOT EXISTS idx_refs_target ON symbol_refs(target_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_refs_from   ON symbol_refs(from_symbol_id);
+CREATE INDEX IF NOT EXISTS idx_refs_name   ON symbol_refs(name);
+CREATE TABLE IF NOT EXISTS symbol_fingerprints (
+  symbol_id   INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
+  hash        TEXT NOT NULL,
+  token_count INTEGER NOT NULL
+);
+-- Pre-v8 writers did not enforce edge uniqueness, so an existing store may hold duplicate rows.
+-- Collapse them before the unique index is created; otherwise the migration would fail and the
+-- database could not be opened at all. Idempotent.
+DELETE FROM edges
+ WHERE id NOT IN (SELECT MIN(id) FROM edges GROUP BY from_symbol_id, to_symbol_id, kind);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_edges_unique
+  ON edges(from_symbol_id, to_symbol_id, kind);
+`;
+
+/**
+ * V9: scope-aware resolution. `local_bindings` records every parameter and local
+ * declaration name with the symbol whose body owns it, so the resolver can leave a
+ * bare call unresolved when the name is shadowed by a parameter/local instead of
+ * binding it to a same-named function. `import_bindings` records the local name an
+ * import binds to a module (`import * as ns`, a default import, Python `import mod`,
+ * Rust `use ... as ns` / `mod x`); the resolver uses the namespace forms (schema v9
+ * is created here, populated by the build, and needs no further version bump). Both
+ * cascade with the rows they describe. Plain SQL
+ * only: initDb must never need the sqlite-vec extension.
+ */
+const SCHEMA_V9 = `
+CREATE TABLE IF NOT EXISTS local_bindings (
+  id         INTEGER PRIMARY KEY,
+  symbol_id  INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_local_bindings_symbol_name ON local_bindings(symbol_id, name);
+CREATE TABLE IF NOT EXISTS import_bindings (
+  id             INTEGER PRIMARY KEY,
+  file_id        INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  local_name     TEXT NOT NULL,
+  target_file_id INTEGER REFERENCES files(id) ON DELETE CASCADE,
+  imported_name  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_import_bindings_file ON import_bindings(file_id);
+CREATE INDEX IF NOT EXISTS idx_import_bindings_target ON import_bindings(target_file_id);
+`;
+
 const SCHEMA_V6 = `
 CREATE TABLE IF NOT EXISTS embeddings_meta (
   kind TEXT NOT NULL CHECK(kind IN ('entity','symbol','module','doc')),
@@ -158,6 +233,34 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_meta_source
 // from the CREATE TABLE above; pre-existing v6 DBs via the idempotent ladder.
 /** Consumed by buildGraph: the store's stored classifications predate the current code. */
 export const REPARSE_REQUIRED_KEY = 'schema_reparse_required';
+
+/** Absolute repository root recorded by the last build. */
+export const REPO_ROOT_KEY = 'repo_root';
+
+/** The repository root this store was built from, or null for older stores. */
+export function getRepoRoot(db: Database.Database): string | null {
+  try {
+    const row = db
+      .prepare('SELECT value FROM metadata WHERE key = ?')
+      .get(REPO_ROOT_KEY) as { value: string } | undefined;
+    return row?.value ?? null;
+  } catch {
+    // no metadata table: pre-metadata store
+    return null;
+  }
+}
+
+/** Record the indexed repository root. Never fatal for pre-metadata stores. */
+export function setRepoRoot(db: Database.Database, repoRoot: string): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      REPO_ROOT_KEY,
+      repoRoot
+    );
+  } catch {
+    // no metadata table: nothing to record
+  }
+}
 
 /** Marks the store for one forced re-parse. Never fatal: a database without the metadata table
  *  predates it, and the caller's build simply stays incremental. */
@@ -196,6 +299,10 @@ CREATE TABLE IF NOT EXISTS symbols (
   kind TEXT NOT NULL,
   start_line INTEGER NOT NULL,
   end_line INTEGER NOT NULL,
+  -- V10: 0-based tree-sitter columns. Needed to tell same-line declarations
+  -- apart (a one-line class and its method/local share a row span).
+  start_col INTEGER NOT NULL DEFAULT 0,
+  end_col INTEGER NOT NULL DEFAULT 0,
   exported INTEGER NOT NULL,
   complexity INTEGER DEFAULT 0
 );
@@ -213,6 +320,7 @@ CREATE TABLE IF NOT EXISTS imports (
   external INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_imports_file ON imports(file_id);
+CREATE INDEX IF NOT EXISTS idx_imports_resolved ON imports(resolved_file_id);
 CREATE TABLE IF NOT EXISTS edges (
   id INTEGER PRIMARY KEY,
   from_symbol_id INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
@@ -253,6 +361,26 @@ export function initDb(dbPath: string): Database.Database {
   db.exec(SCHEMA_V5);
   db.exec(SCHEMA_V6);
   db.exec(SCHEMA_V7);
+  const v = db.pragma('user_version', { simple: true }) as number;
+  // The v8 DDL includes a full-table dedupe DELETE on `edges` and a unique-index build. Running it
+  // on every open would take a write lock and scan the edge table on each CLI verb, hook, watcher
+  // and dashboard request — and could race concurrent readers with SQLITE_BUSY, since no
+  // busy_timeout is configured. Only migrate when the store is older than the version that
+  // introduced the DDL; a steady-state store performs no v8/v9 DDL/DML here. `checked_at` stays
+  // outside this gate: its table_info guard is a cheap no-op on a migrated store and picks the
+  // column up after an interrupted open.
+  if (v < 8) db.exec(SCHEMA_V8);
+  if (v < 9) db.exec(SCHEMA_V9);
+  // V10: source columns for true span containment. Fresh databases get them from the
+  // base CREATE TABLE above; this idempotent ALTER ladder upgrades existing stores (and
+  // repairs an interrupted open, where user_version is still below 10).
+  // Lazy-migration window: until the forced re-parse below actually rebuilds a row, an
+  // upgraded store's old symbols carry 0/0 here, so containment falls back to the old
+  // line-only rule. The stale marker is what closes that window on the next build.
+  if (v < 10) {
+    addColumnIfMissing(db, 'symbols', 'start_col', 'start_col INTEGER NOT NULL DEFAULT 0');
+    addColumnIfMissing(db, 'symbols', 'end_col', 'end_col INTEGER NOT NULL DEFAULT 0');
+  }
   // Idempotent column migration: `complexity` was added to the base CREATE
   // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
   // pre-existing .deepindex.db lacks the column. Add it if missing. This is the
@@ -273,7 +401,10 @@ export function initDb(dbPath: string): Database.Database {
   // Issue #8: import classification. Same idempotent column-add pattern as
   // above, so an existing database picks the column up on open.
   addColumnIfMissing(db, 'imports', 'external', 'external INTEGER NOT NULL DEFAULT 0');
-  const v = db.pragma('user_version', { simple: true }) as number;
+  // Issue #23.2: monotonic freshness. Written for every walked file on every build (changed or
+  // not), so health no longer has to fall back to a neutral freshness value when a build is busy.
+  // Idempotent column-add: existing DBs pick it up on open.
+  addColumnIfMissing(db, 'files', 'checked_at', 'checked_at INTEGER NOT NULL DEFAULT 0');
   if (v < SCHEMA_VERSION) {
     // Order matters: the marker goes first. Bumping `user_version` and only then writing it meant
     // an interruption — or the swallowed failure inside markStoreStale — left a store that claims

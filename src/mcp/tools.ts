@@ -1,4 +1,4 @@
-// Phase 6: MCP tools — 6 read-only tools over the merged store (D-07/D-11).
+// Phase 6: MCP tools — 13 read-only tools over the merged store (D-07/D-11).
 // All logging to stderr only (never stdout — corrupts MCP protocol).
 
 import type Database from 'better-sqlite3';
@@ -7,6 +7,28 @@ import { searchEntities, getRelatedRecursive, type SearchHit } from '../git/sear
 import { syncSafe } from '../git/indexer.js';
 import { projectFullGraph } from '../graph/projection.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
+import { getRepoRoot } from '../graph/db.js';
+import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
+import { findSymbols, resolveSymbolTarget, symbolContext, callers, callees } from '../graph/query.js';
+import { impact } from '../graph/analysis.js';
+import { explain } from '../explain.js';
+import { symbolHistory, fileHistory } from '../git/history.js';
+import type {
+  CallHit,
+  ExplainResult,
+  ImpactReport,
+  Page,
+  ReferenceKind,
+  SymbolCommit,
+  SymbolDef,
+  SymbolHistory,
+  UsageHit,
+} from '../types.js';
+
+/** The indexed repository root, falling back to cwd for older stores. */
+function repoRootFor(db: Database.Database): string {
+  return getRepoRoot(db) ?? process.cwd();
+}
 
 // --- Tool schemas (zod) ---
 
@@ -36,14 +58,82 @@ export const typeListSchema = {
   limit: z.number().int().min(1).max(100).default(20).optional(),
 };
 
+// --- v0.4.0 symbol intelligence schemas ---
+
+/** Shared symbol target grammar: id, `#id`, `path:name`, `path#name`, bare name,
+ *  or `Class.method` (see `resolveSymbolTarget`). */
+const symbolTargetSchema = z
+  .union([z.string(), z.number().int()])
+  .describe('Symbol id, #id, path:name, path#name, bare name, or Class.method');
+
+const REFERENCE_KIND_VALUES = [
+  'call',
+  'reference',
+  'type',
+  'extends',
+  'implements',
+  'new',
+  'jsx',
+  'decorator',
+] as const;
+
+export const findSymbolSchema = {
+  query: z.string().describe('Symbol name or substring to search for'),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+  kind: z.string().optional().describe('Exact symbol kind filter (e.g. function, class)'),
+};
+
+export const findUsagesSchema = {
+  symbol: symbolTargetSchema,
+  kind: z.enum(REFERENCE_KIND_VALUES).optional().describe('Only return this reference kind'),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+  offset: z.number().int().min(0).default(0).optional(),
+  includeUnresolved: z
+    .boolean()
+    .default(false)
+    .optional()
+    .describe('Include same-name occurrences that resolved to no symbol'),
+};
+
+export const callGraphSchema = {
+  symbol: symbolTargetSchema,
+  direction: z.enum(['callers', 'callees', 'both']).default('both').optional(),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+};
+
+export const impactSchema = {
+  symbol: symbolTargetSchema,
+  depth: z.number().int().min(0).max(10).default(3).optional(),
+  include_tests: z.boolean().default(true).optional(),
+};
+
+export const explainSymbolSchema = {
+  symbol: symbolTargetSchema,
+  budget: z.number().int().min(0).max(20_000).default(4_000).optional(),
+  history: z.boolean().default(true).optional(),
+  include_snippets: z.boolean().default(false).optional(),
+};
+
+export const symbolHistorySchema = {
+  symbol: z
+    .union([z.string(), z.number().int()])
+    .optional()
+    .describe('Exactly one of symbol/path: symbol id, #id, path:name, path#name, or bare name'),
+  path: z
+    .string()
+    .optional()
+    .describe('Exactly one of symbol/path: repository-relative file path'),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+};
+
 // --- Tool implementations ---
 
 /** search_knowledge — FTS5 search across entity name+content.
  *  DI-06: sync first — long-lived MCP sessions must see commits made after
  *  serve start (syncSafe is non-fatal; stderr stays protocol-clean). */
 export function searchKnowledge(db: Database.Database, args: { query: string; limit?: number }) {
-  syncSafe(db, process.cwd());
-  const hits = searchEntities(db, args.query, args.limit ?? 20);
+  syncSafe(db, repoRootFor(db));
+  const hits = searchEntities(db, args.query, args.limit ?? DEFAULT_LIMIT);
   return {
     results: hits.map((h) => ({
       id: h.id,
@@ -63,12 +153,12 @@ export async function semanticSearch(
   db: Database.Database,
   args: { query: string; limit?: number; mode?: 'lexical' | 'semantic' | 'hybrid' }
 ): Promise<{ results: HybridHit[] | SearchHit[] }> {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   return {
     results: await hybridSearch(db, args.query, {
       mode: args.mode,
-      limit: args.limit ?? 20,
-      repoPath: process.cwd(),
+      limit: args.limit ?? DEFAULT_LIMIT,
+      repoPath: repoRootFor(db),
     }),
   };
 }
@@ -77,7 +167,7 @@ export async function semanticSearch(
  *  linked symbols + data-flow context (D-11, MCP-03). Syncs first (DI-06) —
  *  an entity from a fresh commit must be findable by name. */
 export function getEntity(db: Database.Database, args: { entity_id: string }) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const row = db
     .prepare('SELECT id, type, name, content, commit_sha, created_at, last_seen FROM entities WHERE id = ?')
     .get(args.entity_id) as EntityRow | undefined;
@@ -156,7 +246,7 @@ function requirementContext(db: Database.Database, reqId: string) {
 /** get_backlinks — multi-hop traversal with cycle guard. Enriched with
  *  linked symbols + data-flow (D-11). Syncs first (DI-06). */
 export function getBacklinks(db: Database.Database, args: { entity_id: string; hops?: number }) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const row = db.prepare('SELECT id FROM entities WHERE id = ? OR name = ?').get(args.entity_id, args.entity_id) as
     | { id: string }
     | undefined;
@@ -178,7 +268,7 @@ export function getBacklinks(db: Database.Database, args: { entity_id: string; h
 /** Type-filtered entity lists. Syncs first (DI-06) — covers the
  *  get_decisions/get_bugs/get_patterns tools. */
 export function listByType(db: Database.Database, type: string, limit: number) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const rows = db
     .prepare('SELECT id, type, name, content, commit_sha FROM entities WHERE type = ? ORDER BY created_at DESC LIMIT ?')
     .all(type, limit) as EntityRow[];
@@ -186,13 +276,174 @@ export function listByType(db: Database.Database, type: string, limit: number) {
 }
 
 export function getDecisions(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'decision', args.limit ?? 20);
+  return listByType(db, 'decision', args.limit ?? DEFAULT_LIMIT);
 }
 export function getBugs(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'bug_fix', args.limit ?? 20);
+  return listByType(db, 'bug_fix', args.limit ?? DEFAULT_LIMIT);
 }
 export function getPatterns(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'pattern', args.limit ?? 20);
+  return listByType(db, 'pattern', args.limit ?? DEFAULT_LIMIT);
+}
+
+// --- v0.4.0 symbol intelligence tools ---
+// Every handler is read-only and syncs git index metadata first (DI-06), exactly
+// like the existing query tools. Results are JSON-serializable and bounded by
+// explicit defaults (limit 20).
+
+/** find_symbol — ranked, bounded symbol declaration lookup. */
+export function findSymbol(
+  db: Database.Database,
+  args: { query: string; limit?: number; kind?: string }
+): { definitions: SymbolDef[] } {
+  syncSafe(db, repoRootFor(db));
+  return {
+    definitions: findSymbols(db, args.query, {
+      limit: args.limit ?? DEFAULT_LIMIT,
+      kind: args.kind,
+    }),
+  };
+}
+
+/** find_usages — one resolved symbol plus a truthful page of its occurrences.
+ *  Ambiguous and unknown targets are reported explicitly, never as an empty page. */
+export function findUsages(
+  db: Database.Database,
+  args: {
+    symbol: string | number;
+    kind?: ReferenceKind;
+    limit?: number;
+    offset?: number;
+    includeUnresolved?: boolean;
+  }
+):
+  | { symbol: SymbolDef; usages: Page<UsageHit> }
+  | { error: 'ambiguous'; candidates: SymbolDef[] }
+  | { error: 'not found'; symbol: string | number } {
+  syncSafe(db, repoRootFor(db));
+  const context = symbolContext(db, args.symbol, {
+    usageLimit: args.limit ?? DEFAULT_LIMIT,
+    offset: args.offset ?? 0,
+    kinds: args.kind !== undefined ? [args.kind] : undefined,
+    includeUnresolved: args.includeUnresolved === true,
+  });
+  if (context === null) return { error: 'not found', symbol: args.symbol };
+  if ('error' in context) return context;
+  return { symbol: context.symbol, usages: context.usages };
+}
+
+/** call_graph — direct caller and/or callee pages for one resolved symbol.
+ *  Each `CallHit` pairs the occurrence's `callSitePath`/`line` with the target
+ *  symbol's definition (`symbol.path`/`symbol.name`).
+ *  These are direct pages; no depth parameter is advertised or accepted. */
+export function callGraph(
+  db: Database.Database,
+  args: {
+    symbol: string | number;
+    direction?: 'callers' | 'callees' | 'both';
+    limit?: number;
+  }
+):
+  | { callers?: Page<CallHit>; callees?: Page<CallHit> }
+  | { error: 'ambiguous'; candidates: SymbolDef[] }
+  | { error: 'not found'; symbol: string | number } {
+  syncSafe(db, repoRootFor(db));
+  const resolution = resolveSymbolTarget(db, args.symbol);
+  if (resolution.kind === 'ambiguous') {
+    return { error: 'ambiguous', candidates: resolution.candidates };
+  }
+  if (resolution.kind === 'not-found') {
+    return { error: 'not found', symbol: args.symbol };
+  }
+
+  const direction = args.direction ?? 'both';
+  const limit = args.limit ?? DEFAULT_LIMIT;
+  const result: { callers?: Page<CallHit>; callees?: Page<CallHit> } = {};
+  if (direction === 'callers' || direction === 'both') {
+    result.callers = callers(db, resolution.symbol.id, { limit });
+  }
+  if (direction === 'callees' || direction === 'both') {
+    result.callees = callees(db, resolution.symbol.id, { limit });
+  }
+  return result;
+}
+
+/** impact — blast radius for one resolved symbol. */
+export function impactTool(
+  db: Database.Database,
+  args: { symbol: string | number; depth?: number; include_tests?: boolean }
+):
+  | ImpactReport
+  | { error: 'ambiguous'; candidates: SymbolDef[] }
+  | { error: 'not found'; symbol: string | number } {
+  syncSafe(db, repoRootFor(db));
+  const resolution = resolveSymbolTarget(db, args.symbol);
+  if (resolution.kind === 'ambiguous') {
+    return { error: 'ambiguous', candidates: resolution.candidates };
+  }
+  if (resolution.kind === 'not-found') {
+    return { error: 'not found', symbol: args.symbol };
+  }
+
+  const report = impact(db, resolution.symbol.id, {
+    depth: args.depth,
+    includeTests: args.include_tests ?? true,
+  });
+  return report ?? { error: 'not found', symbol: args.symbol };
+}
+
+/** explain_symbol — composite answer, budgeted and history-on by default. */
+export function explainSymbol(
+  db: Database.Database,
+  args: {
+    symbol: string | number;
+    budget?: number;
+    history?: boolean;
+    include_snippets?: boolean;
+  }
+):
+  | ExplainResult
+  | { error: 'ambiguous'; candidates: SymbolDef[] }
+  | { error: 'not found'; symbol: string | number } {
+  syncSafe(db, repoRootFor(db));
+  const result = explain(db, repoRootFor(db), args.symbol, {
+    budgetTokens: args.budget ?? 4_000,
+    history: args.history ?? true,
+    includeSnippets: args.include_snippets ?? false,
+  });
+  if (result === null) return { error: 'not found', symbol: args.symbol };
+  return result;
+}
+
+/** symbol_history — exactly one of `symbol` (timeline) or `path` (file page). */
+export function symbolHistoryTool(
+  db: Database.Database,
+  args: { symbol?: string | number; path?: string; limit?: number }
+):
+  | { history: SymbolHistory }
+  | { history: Page<SymbolCommit> }
+  | { error: 'missing argument' }
+  | { error: 'ambiguous'; candidates: SymbolDef[] }
+  | { error: 'not found'; symbol: string | number } {
+  syncSafe(db, repoRootFor(db));
+  const hasSymbol = args.symbol !== undefined;
+  const hasPath = args.path !== undefined && args.path !== '';
+  if (hasSymbol === hasPath) return { error: 'missing argument' };
+
+  const limit = args.limit ?? DEFAULT_LIMIT;
+  if (hasPath) {
+    return { history: fileHistory(db, repoRootFor(db), args.path!, { limit }) };
+  }
+
+  const resolution = resolveSymbolTarget(db, args.symbol!);
+  if (resolution.kind === 'ambiguous') {
+    return { error: 'ambiguous', candidates: resolution.candidates };
+  }
+  if (resolution.kind === 'not-found') {
+    return { error: 'not found', symbol: args.symbol! };
+  }
+  const history = symbolHistory(db, repoRootFor(db), resolution.symbol.id, { limit });
+  if (history === null) return { error: 'not found', symbol: args.symbol! };
+  return { history };
 }
 
 // --- Helpers ---

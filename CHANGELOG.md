@@ -8,10 +8,80 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries reference the issue that drove the change. Every measured number in this file comes
 from a recorded run in the repository named in the entry; nothing is estimated.
 
-## [Unreleased] — 0.3.5
+## [0.4.0] — 2026-12-12
 
-Version bumped, not yet tagged or published. Closes the fifteen issues opened after the
-0.3.4 integration (#3–#17), each with a failing test on record before the fix.
+Reference graph & code intelligence. The schema reaches **v11**: raw symbol occurrences,
+resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
+columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
+them. Also ships the post-0.3.4 fixes (#3–#17), the
+pre-release backlog items (#23), and the Claude Code hook corrections (#25) recorded below.
+
+### Added — reference graph and code intelligence
+
+- **Schema v8–v10** add `symbol_refs` (one row per identifier occurrence: kind, span,
+  enclosing symbol, receiver, resolved target, confidence), `symbol_fingerprints` (64-bit
+  SimHash + token count, never source bodies), `files.checked_at`, and a unique index on
+  `(from_symbol_id, to_symbol_id, kind)` (v8); `local_bindings`/`import_bindings` for
+  scope-aware shadowing and namespace aliases (v9); and `symbols.start_col`/`end_col` so
+  containment is exact for one-line and same-line sibling declarations (v10). Each migration
+  is gated on `user_version`; an older store is marked stale and re-parses once on the next
+  build, so **`--rebuild` is not required**; the store self-heals.
+- **Reference/call extraction** reuses `LANGUAGE_CONFIGS`: call, construction, inheritance and
+  identifier occurrences are collected per file (calls regardless of the current name set),
+  declaration names and import subtrees excluded, 20,000 refs/file cap. Methods are captured
+  (TS/JS, Go, and where a grammar exposes them), so member calls can resolve.
+- **Deterministic resolution** labels every link `exact` (same file / resolved import),
+  `heuristic` (unique global or receiver-typed method), or `unresolved` (never guessed).
+  Resolved call-like refs also populate `edges` kinds `calls`/`extends`/`implements`; existing
+  BFS consumers keep import-only defaults.
+- **CLI** — `find`, `usages`, `callers`, `callees`, `impact`, `explain`, `history`, `analyze
+  <dead-code|cycles|hotspots|architecture|similar>`; shared target grammar (id, `#id`,
+  `path:name`, `path#name`, bare name, `Class.method`), `--json`/text, paged output where
+  applicable, exit `2` for no index / unknown or ambiguous target / invalid option.
+- **MCP** — six new read-only tools (`find_symbol`, `find_usages`, `call_graph`, `impact`,
+  `explain_symbol`, `symbol_history`), bringing the server to **13** read-only tools. Results
+  are bounded; the paged tools return `total`/`omitted`, and handlers may sync index metadata
+  on read.
+- **Dashboard** — `/api/symbols/search`, `/api/symbol`, `/api/impact`, `/api/history`,
+  `/api/architecture`, `/api/hotspots`; a symbol detail panel opened from Search (usages,
+  callers/callees, impact, timeline), and an Architecture view (entry points, module rollups,
+  cycles, hotspots).
+- **Analysis** — impact/blast radius, affected tests, dead exports, import cycles (Tarjan SCC),
+  hotspots (`fanIn × complexity × (1 + churn)`), architecture (two-segment module key),
+  co-change, similar symbols. `Page.omitted` is `total − items.length` (includes rows before
+  `offset`).
+- **History** — `git log -L` over the indexed span only while the file hash matches `HEAD` and
+  the repo is not shallow. The indexed path is rebased from the repo root onto the git top
+  level, so a store built from a subdirectory still matches; when the digest differs only
+  because of a clean filter (`autocrlf` stores LF in the blob but the checkout is CRLF), the
+  file counts as matching if `git diff --quiet HEAD -- <path>` reports it clean and the stored
+  hash still matches the on-disk bytes. A genuine hash mismatch for that file (dirty edit,
+  index behind HEAD, moved symbol) or a shallow/non-git repo degrades to indexed file-level
+  history with `confidence: 'file-level'`. `authors`/`firstSeen`/`lastChanged` describe the
+  full known history. `explain` asks for 10 commits by default; the history verb defaults to 50.
+- **Indexed root** — the store records the absolute repository root (`metadata.repo_root`) at
+  build time, so `history`, `explain`, `retrieve`, `search`, the MCP symbol tools, and the
+  dashboard `/api/history` endpoint work from any working directory; older stores fall back to cwd.
+- **Explain** — fixed section order, history on by default, snippets off by default. Budget is
+  `chars / 4`, default 4,000, hard cap 20,000; the mandatory skeleton is measured first and may
+  exceed a tiny budget; `usedTokens` is the real serialized cost and `dropped` records
+  per-section cuts.
+- **Pruning guard** — a zero-file walk is refused, and a walk that would remove more than 75%
+  of a store with at least 20 files is refused with a warning.
+- **Public API** — `src/index.ts` exports the query, analysis, history, and explain surface and
+  its types. `tests/cross-surface.test.ts` proves CLI, MCP, dashboard, and library agreement.
+
+### Changed — sanctioned meaning changes in 0.4.0
+
+- `health.dimensions.freshness` reads `files.checked_at` (share checked within 24h; empty
+  store = `1.0`) instead of `parsed_at` with a `0.5` fallback.
+- Derived git relationships are capped at 200 per file, so very large histories write fewer
+  `relates_to`/`fixes` rows.
+- Method symbols are captured, so symbol counts, retrieve seeds, dashboard counts, and call
+  edges rise.
+
+Everything else — `retrieve` ranking, search outputs, existing MCP tools, existing dashboard
+endpoints — stays backward compatible. New fields and surfaces are additive.
 
 ### Fixed
 
@@ -61,6 +131,30 @@ Version bumped, not yet tagged or published. Closes the fifteen issues opened af
 - **`check-req-coverage` printed a literal `\n`**, `docs/DESIGN.md` listed a verb group that
   does not exist and the wrong MCP tool count, and `docs/adr/README.md` was missing its
   ADR-0010 row. (#15)
+- **`analyze similar` returned the whole repository.** `symbol_fingerprints` replaced every
+  identifier with the literal token `I` before hashing, so any identifier-majority body — which
+  is every real function — voted exactly `fnv1a64('I')`. On a 4,775-symbol index only **178
+  hashes were distinct (3.7%)**, a 3,673-token function and a 3-token symbol shared one hash,
+  and `similarSymbols` returned **4,772 of 4,775 symbols at similarity 1.0**. Identifiers are
+  now canonicalized by order of first appearance and the fingerprint is a SimHash over
+  **4-gram shingles** of that stream: rename invariance (the documented contract) is preserved
+  exactly, order now counts, and the same index measures **51.4% distinct hashes** with
+  `analyze similar buildGraph` returning **11** structurally close symbols instead of 4,772.
+  Schema **v11**, because the stored hashes changed meaning; the bump forces the one-time
+  re-parse, so no `--rebuild` is needed.
+- **`history` reported `exact` history through an uncommitted edit.** The gate returned true as
+  soon as the `HEAD:<path>` blob matched the stored hash, and only consulted the working tree
+  when that comparison had already failed — so editing a line inside the indexed span, the case
+  `docs/USAGE.md` lists as a file-level trigger, still produced `confidence: 'exact'` rows. The
+  working tree is now checked first, and a dirty file degrades to file-level history.
+- **`index` claimed the git layer was skipped when it was not.** The warning keyed on
+  `existsSync(<repo>/.git)`, which is false for a subdirectory of a repository — a monorepo
+  package, or `fixtures/sample-repo` inside this repository — so indexing those paths announced
+  "not a git repository — knowledge-graph layer skipped" and then wrote the git entities anyway
+  (217 rows on the fixture). The check is now `git rev-parse --is-inside-work-tree`, and the
+  helper that reports git failure by returning `''` no longer leaks git's own
+  `fatal: not a git repository` onto stderr, which used to appear twice per non-git index and
+  once more inside hook output.
 
 ### Added
 
@@ -260,7 +354,7 @@ test-first (`docs/ISSUES.md`, DI-01…DI-09 and N-01).
 - Local-only inference with an explicit `--fetch-model` opt-in as the single network path,
   and a lexical fallback whenever the vector layer is unavailable.
 
-[Unreleased]: https://github.com/TasosTilsi/deepindex/compare/v0.3.4...HEAD
+[0.4.0]: https://github.com/TasosTilsi/deepindex/compare/v0.3.4...v0.4.0
 [0.3.4]: https://github.com/TasosTilsi/deepindex/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/TasosTilsi/deepindex/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/TasosTilsi/deepindex/compare/v0.3.1...v0.3.2

@@ -173,6 +173,33 @@ export function retrieve(
   }
   const fileIds = [...fileDepth.keys()];
 
+  // 2b) Additive counts per hit file, in two grouped queries (never per symbol):
+  //     usageCount = occurrence rows located in the file;
+  //     callerCount = resolved rows targeting symbols declared in the file.
+  const filePlaceholders = fileIds.map(() => '?').join(',');
+  const usageCounts = new Map<number, number>();
+  const usageRows = db
+    .prepare(
+      `SELECT file_id AS fileId, COUNT(*) AS count
+         FROM symbol_refs
+        WHERE file_id IN (${filePlaceholders})
+        GROUP BY file_id`
+    )
+    .all(...fileIds) as { fileId: number; count: number }[];
+  for (const row of usageRows) usageCounts.set(row.fileId, row.count);
+
+  const callerCounts = new Map<number, number>();
+  const callerRows = db
+    .prepare(
+      `SELECT s.file_id AS fileId, COUNT(*) AS count
+         FROM symbol_refs r
+         JOIN symbols s ON s.id = r.target_symbol_id
+        WHERE s.file_id IN (${filePlaceholders})
+        GROUP BY s.file_id`
+    )
+    .all(...fileIds) as { fileId: number; count: number }[];
+  for (const row of callerRows) callerCounts.set(row.fileId, row.count);
+
   // 3) Build docs for tfidf: file path tokens + exported symbol name tokens.
   const fileRows = db
     .prepare(
@@ -183,10 +210,11 @@ export function retrieve(
 
   const symbolRows = db
     .prepare(
-      `SELECT file_id, name, kind, start_line, end_line, exported
+      `SELECT id, file_id, name, kind, start_line, end_line, exported
        FROM symbols WHERE file_id IN (${fileIds.map(() => '?').join(',')})`
     )
     .all(...fileIds) as {
+      id: number;
       file_id: number;
       name: string;
       kind: string;
@@ -198,6 +226,7 @@ export function retrieve(
   for (const s of symbolRows) {
     const arr = symbolsByFile.get(s.file_id) ?? [];
     arr.push({
+      id: s.id,
       name: s.name,
       kind: s.kind,
       startLine: s.start_line,
@@ -238,6 +267,8 @@ export function retrieve(
       score: r.score,
       symbols: r.symbols,
       summary,
+      usageCount: usageCounts.get(r.fileId) ?? 0,
+      callerCount: callerCounts.get(r.fileId) ?? 0,
     };
   });
 }
@@ -259,12 +290,13 @@ function buildSummary(
   const lines = text.split('\n');
   const excerpts: string[] = [];
   for (const s of symbols) {
-    if (s.startLine < 1 || s.endLine < s.startLine) {
+    if (s.startLine < 0 || s.endLine < s.startLine) {
       excerpts.push(s.name);
       continue;
     }
-    const start = s.startLine - 1;
-    const end = Math.min(s.endLine, lines.length);
+    // Symbol rows are 0-based tree-sitter rows; slice end is exclusive.
+    const start = s.startLine;
+    const end = Math.min(s.endLine + 1, lines.length);
     const slice = lines.slice(start, end);
     const found = slice.find(
       (l) => /^\s*([^/\s#*].*)$/.test(l) && !/^\s*(\/\/|\/\*|\*|#)/.test(l)

@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
+import { getDependents } from '../src/graph/symbol-graph.js';
 import { tokenize, tfidf, retrieve, DEFAULT_TOP_K } from '../src/retrieve.js';
 import type Database from 'better-sqlite3';
 
@@ -92,11 +93,69 @@ describe('retrieve', () => {
       expect(top3HasAuth).toBe(true);
     });
 
-    it('payload contains path/score/symbols/summary and no body/content', () => {
+    it('payload contains path/score/symbols/summary plus additive counts and no body/content', () => {
       const r = retrieve(db, 'auth');
       expect(r.length).toBeGreaterThan(0);
       const keys = Object.keys(r[0]).sort().join(',');
-      expect(keys).toBe('path,score,summary,symbols');
+      expect(keys).toBe('callerCount,path,score,summary,symbols,usageCount');
+    });
+
+    it('keeps multi-hit path order and per-hit symbol order unchanged', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-order-'));
+      const localDb = initDb(join(dir, 'test.db'));
+      localDb.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('a.ts','h',1,1,'ts',1)`);
+      localDb.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('b.ts','h',1,1,'ts',1)`);
+      const a = (localDb.prepare(`SELECT id FROM files WHERE path='a.ts'`).get() as { id: number }).id;
+      const b = (localDb.prepare(`SELECT id FROM files WHERE path='b.ts'`).get() as { id: number }).id;
+      // Insert authHelper before auth so the pre-existing per-file symbol order
+      // (row insertion order) is observable in the result.
+      localDb.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'authHelper', 'function', 5, 6, 1)`).run(a);
+      localDb.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 1, 2, 1)`).run(a);
+      localDb.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'authB', 'function', 1, 2, 1)`).run(b);
+
+      const r = retrieve(localDb, 'auth', { topK: 5 });
+
+      // Two seed files at depth 0: a.ts wins on lexical tfidf, b.ts has proximity only.
+      expect(r.map((h) => h.path)).toEqual(['a.ts', 'b.ts']);
+      expect(r.map((h) => h.symbols.map((s) => s.name))).toEqual([
+        ['authHelper', 'auth'],
+        ['authB'],
+      ]);
+      expect(r[0]!.score).toBeGreaterThan(r[1]!.score);
+      expect(r[1]!.score).toBeCloseTo(0.4, 10);
+      expect(r.map((h) => h.summary)).toEqual(['', '']);
+      localDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('exposes zero usage and caller counts when the store has no references', () => {
+      const r = retrieve(db, 'auth');
+
+      expect(r.length).toBeGreaterThan(0);
+      for (const hit of r) {
+        expect(Number.isInteger(hit.usageCount)).toBe(true);
+        expect(Number.isInteger(hit.callerCount)).toBe(true);
+        expect(hit.usageCount).toBe(0);
+        expect(hit.callerCount).toBe(0);
+      }
+    });
+
+    it('exposes the real symbol id, additively, on each hit symbol', () => {
+      const actual = db
+        .prepare(`SELECT id FROM symbols WHERE name = 'authenticate'`)
+        .get() as { id: number };
+      const r = retrieve(db, 'auth');
+
+      const symbol = r[0]!.symbols.find((s) => s.name === 'authenticate');
+      expect(symbol!.id).toBe(actual.id);
+      // The pre-existing fields keep their values.
+      expect(symbol).toMatchObject({
+        name: 'authenticate',
+        kind: 'function',
+        startLine: 1,
+        endLine: 2,
+        exported: true,
+      });
     });
 
     it('empty DB -> []', () => {
@@ -212,14 +271,15 @@ describe('retrieve', () => {
       const dbPath = join(dir, 'test.db');
       const db = initDb(dbPath);
       // The fixture file is at fixtures/sample-repo/src/with-comments.ts.
-      // We register it with startLine=3 (where 'export function auth' begins).
+      // Symbol rows are 0-based tree-sitter rows: 'export function auth' is row 2
+      // and the closing brace is row 4.
       const rel = 'src/with-comments.ts';
       db.exec(
         `INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('${rel}', 'h', 1, 1, 'ts', 1)`
       );
       const fid = (db.prepare(`SELECT id FROM files WHERE path = ?`).get(rel) as { id: number }).id;
       db.prepare(
-        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 3, 5, 1)`
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 2, 4, 1)`
       ).run(fid);
       const r = retrieve(db, 'auth', { repoPath: resolve(process.cwd(), 'fixtures/sample-repo') });
       expect(r.length).toBeGreaterThan(0);
@@ -230,7 +290,76 @@ describe('retrieve', () => {
       rmSync(dir, { recursive: true, force: true });
     });
 
-    it('payload keys are exactly path, score, symbols, summary', () => {
+    it('treats symbol rows as 0-based: no preceding line, includes the last line', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-summary-rows-'));
+      const dbPath = join(dir, 'test.db');
+      const db = initDb(dbPath);
+      // Row 0 is UNRELATED, the auth symbol spans comment rows 1-2 and its
+      // declaration is the symbol's last line (row 3). Reading a 0-based start
+      // as 1-based would summarize row 0; dropping the +1 end would miss row 3.
+      const rel = 'summary.ts';
+      writeFileSync(
+        join(dir, rel),
+        [
+          `const UNRELATED = 'untouched';`,
+          `// auth function follows`,
+          `// (second comment line)`,
+          `export function auth(): number { return 1; }`,
+        ].join('\n')
+      );
+      db.exec(
+        `INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('${rel}', 'h', 1, 1, 'ts', 1)`
+      );
+      const fid = (db.prepare(`SELECT id FROM files WHERE path = ?`).get(rel) as { id: number }).id;
+      db.prepare(
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 1, 3, 1)`
+      ).run(fid);
+      const r = retrieve(db, 'auth', { repoPath: dir });
+      expect(r.length).toBeGreaterThan(0);
+      const hit = r[0];
+      expect(hit.summary).not.toMatch(/UNRELATED/);
+      expect(hit.summary).toMatch(/export function auth/);
+      expect(hit.summary).toContain('return 1');
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('summarizes a parser-realistic span that starts at the declaration row', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-summary-decl-'));
+      const dbPath = join(dir, 'test.db');
+      const db = initDb(dbPath);
+      // A real parser starts a symbol's span at its declaration, not at any
+      // preceding line. With the declaration at row 1, treating 0-based rows
+      // as 1-based would summarize the unrelated row 0 instead.
+      const rel = 'decl.ts';
+      writeFileSync(
+        join(dir, rel),
+        [
+          `const UNRELATED = 'untouched';`,
+          `export function auth(): number {`,
+          `  return 1;`,
+          `}`,
+          `const TRAILING = 'untouched';`,
+        ].join('\n')
+      );
+      db.exec(
+        `INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('${rel}', 'h', 1, 1, 'ts', 1)`
+      );
+      const fid = (db.prepare(`SELECT id FROM files WHERE path = ?`).get(rel) as { id: number }).id;
+      // tree-sitter span: declaration row 1 through closing brace row 3.
+      db.prepare(
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 1, 3, 1)`
+      ).run(fid);
+      const r = retrieve(db, 'auth', { repoPath: dir });
+      expect(r.length).toBeGreaterThan(0);
+      const hit = r[0];
+      expect(hit.summary).toMatch(/^export function auth/);
+      expect(hit.summary).not.toMatch(/UNRELATED|TRAILING/);
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('payload keys are exactly the original four plus the additive counts', () => {
       const dir = mkdtempSync(join(tmpdir(), 'deepindex-payload-'));
       const db = initDb(join(dir, 'test.db'));
       db.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('x.ts','h',1,1,'ts',1)`);
@@ -238,7 +367,9 @@ describe('retrieve', () => {
       db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'auth', 'function', 1, 2, 1)`).run(fid);
       const r = retrieve(db, 'auth');
       expect(r.length).toBeGreaterThan(0);
-      expect(Object.keys(r[0]).sort().join(',')).toBe('path,score,summary,symbols');
+      expect(Object.keys(r[0]).sort().join(',')).toBe(
+        'callerCount,path,score,summary,symbols,usageCount'
+      );
       db.close();
       rmSync(dir, { recursive: true, force: true });
     });
@@ -271,6 +402,85 @@ describe('retrieve', () => {
       // symbol 'validatePayout' nor the path contains the plural substring.
       const r = retrieve(db, 'validations', { topK: 5 });
       expect(r.map((h) => h.path)).toContain('src/validation/ValidationService.java');
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+  });
+
+  // Task 2.4: additive usage/caller counts on each hit, and a regression guard for
+  // the Task 1.4 getDependents kinds contract that retrieval continues to rely on.
+  describe('additive usage and caller counts', () => {
+    function insertRef(
+      db: Database.Database,
+      fileId: number,
+      fromSymbolId: number,
+      targetSymbolId: number | null,
+      line: number,
+      confidence: 'exact' | 'unresolved'
+    ): void {
+      db.prepare(
+        `INSERT INTO symbol_refs
+           (file_id, from_symbol_id, name, kind, start_line, start_col, end_line, end_col,
+            receiver, target_symbol_id, confidence)
+         VALUES (?, ?, 'target', 'call', ?, 0, ?, 0, NULL, ?, ?)`
+      ).run(fileId, fromSymbolId, line, line, targetSymbolId, confidence);
+    }
+
+    it('counts rows in the hit file and resolved refs into its symbols', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-counts-'));
+      const db = initDb(join(dir, 'test.db'));
+      db.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('a.ts','h',1,1,'ts',1)`);
+      db.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('b.ts','h',1,1,'ts',1)`);
+      const a = (db.prepare(`SELECT id FROM files WHERE path='a.ts'`).get() as { id: number }).id;
+      const b = (db.prepare(`SELECT id FROM files WHERE path='b.ts'`).get() as { id: number }).id;
+      db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'target', 'function', 1, 2, 1)`).run(a);
+      db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'callerA', 'function', 1, 2, 1)`).run(a);
+      db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'callerB', 'function', 1, 2, 1)`).run(b);
+      const target = (db.prepare(`SELECT id FROM symbols WHERE name='target'`).get() as { id: number }).id;
+      const callerA = (db.prepare(`SELECT id FROM symbols WHERE name='callerA'`).get() as { id: number }).id;
+      const callerB = (db.prepare(`SELECT id FROM symbols WHERE name='callerB'`).get() as { id: number }).id;
+
+      // Two rows in a.ts (one resolved to a's symbol, one unresolved).
+      insertRef(db, a, callerA, target, 2, 'exact');
+      insertRef(db, a, callerA, null, 3, 'unresolved');
+      // Two resolved rows in b.ts targeting a's symbol, plus one unresolved.
+      insertRef(db, b, callerB, target, 2, 'exact');
+      insertRef(db, b, callerB, target, 3, 'exact');
+      insertRef(db, b, callerB, null, 4, 'unresolved');
+
+      const r = retrieve(db, 'target');
+
+      // Only a.ts is seeded; b.ts has no matching symbol or path token.
+      expect(r.map((h) => h.path)).toEqual(['a.ts']);
+      expect(Number.isInteger(r[0]!.usageCount)).toBe(true);
+      expect(Number.isInteger(r[0]!.callerCount)).toBe(true);
+      expect(r[0]!.usageCount).toBe(2);
+      // All three resolved rows target a's symbol; the two unresolved rows are excluded.
+      expect(r[0]!.callerCount).toBe(3);
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('keeps getDependents import-only by default and call-aware when opted in', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-dependents-'));
+      const db = initDb(join(dir, 'test.db'));
+      db.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('a.ts','h',1,1,'ts',1)`);
+      db.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('b.ts','h',1,1,'ts',1)`);
+      db.exec(`INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES ('c.ts','h',1,1,'ts',1)`);
+      const a = (db.prepare(`SELECT id FROM files WHERE path='a.ts'`).get() as { id: number }).id;
+      const b = (db.prepare(`SELECT id FROM files WHERE path='b.ts'`).get() as { id: number }).id;
+      const c = (db.prepare(`SELECT id FROM files WHERE path='c.ts'`).get() as { id: number }).id;
+      db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'sa', 'function', 1, 2, 1)`).run(a);
+      db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'sb', 'function', 1, 2, 1)`).run(b);
+      db.prepare(`INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'sc', 'function', 1, 2, 1)`).run(c);
+      const sa = (db.prepare(`SELECT id FROM symbols WHERE name='sa'`).get() as { id: number }).id;
+      const sb = (db.prepare(`SELECT id FROM symbols WHERE name='sb'`).get() as { id: number }).id;
+      const sc = (db.prepare(`SELECT id FROM symbols WHERE name='sc'`).get() as { id: number }).id;
+      db.prepare(`INSERT INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, 'imports')`).run(sa, sb);
+      db.prepare(`INSERT INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, 'calls')`).run(sc, sb);
+
+      expect(getDependents(db, sb)).toEqual([sa]);
+      expect(getDependents(db, sb, 1, ['calls'])).toEqual([sc]);
       db.close();
       rmSync(dir, { recursive: true, force: true });
     });

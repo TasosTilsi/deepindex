@@ -71,8 +71,12 @@ export function rustMissesInCrate(source: string): boolean {
   return /^(crate|self|super)(::|$)/.test(source);
 }
 
-/** The repo-relative file a Rust path names, or null when nothing in the tree matches. */
-export function rustResolve(repoRoot: string, fromFile: string, source: string): string | null {
+/** Split a Rust path into the base directory it is spelled from and its remaining segments. */
+function rustPathParts(
+  repoRoot: string,
+  fromFile: string,
+  source: string
+): { base: string; rest: string[] } | null {
   if (source.startsWith('::')) return null; // another crate
 
   const segments = source.split('::').filter(Boolean);
@@ -100,11 +104,40 @@ export function rustResolve(repoRoot: string, fromFile: string, source: string):
     base = crateRoot(repoRoot, fromFile);
     rest = segments;
   }
+  return rest.length > 0 ? { base, rest } : null;
+}
+
+/** The repo-relative file a Rust path names, or null when nothing in the tree matches. */
+export function rustResolve(repoRoot: string, fromFile: string, source: string): string | null {
+  const parts = rustPathParts(repoRoot, fromFile, source);
+  if (!parts) return null;
 
   // Longest prefix first: the file is the module, the last segments are items inside it.
-  for (let cutoff = rest.length; cutoff > 0; cutoff -= 1) {
-    const found = moduleFile(repoRoot, join(base, ...rest.slice(0, cutoff)));
+  for (let cutoff = parts.rest.length; cutoff > 0; cutoff -= 1) {
+    const found = moduleFile(repoRoot, join(parts.base, ...parts.rest.slice(0, cutoff)));
     if (found) return found;
   }
   return null;
+}
+
+/**
+ * Whether the WHOLE path names a module (rather than an item inside one). Only such a `use`
+ * introduces a local name that can qualify a call (`use self::lib; lib::helper()`); an item
+ * import (`use crate::models::User; User::new()`) binds a type/function, so recording it as
+ * a module alias would let a receiver call bind to an unrelated free function.
+ */
+export function rustSourceNamesModule(
+  repoRoot: string,
+  fromFile: string,
+  source: string
+): boolean {
+  const parts = rustPathParts(repoRoot, fromFile, source);
+  if (!parts) return false;
+  // The module is the longest prefix that exists. It is the whole path only when the last
+  // segment itself resolves to a module file (`x.rs` or `x/mod.rs`).
+  for (let cutoff = parts.rest.length; cutoff > 0; cutoff -= 1) {
+    const found = moduleFile(repoRoot, join(parts.base, ...parts.rest.slice(0, cutoff)));
+    if (found) return cutoff === parts.rest.length;
+  }
+  return false;
 }

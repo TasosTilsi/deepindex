@@ -19,6 +19,13 @@ const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
   '.omc',
   '.planning',
   '.claude',
+  // Agent harness state (plans, task briefs, scratchpads, skill reports). Not project
+  // source: indexing these polluted symbols, refs, hotspots and the architecture view.
+  '.superpowers',
+  '.scratch',
+  '.serena',
+  '.opencode',
+  '.windsurf',
   '.next',
   'out',
   'target',

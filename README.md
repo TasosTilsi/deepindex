@@ -2,7 +2,7 @@
 
 **Self-healing, token-efficient context engineering framework for AI coding harnesses.**
 
-DeepIndex turns a repository into a queryable, self-repairing knowledge store. It indexes code into a SQLite-backed symbol/import graph, scores index health, retrieves relevant context for a task, and repairs degradation through a deterministic-then-LLM pipeline. It ships a `deepindex` CLI, a POST `/context` HTTP server, a chokidar-based cache-invalidation watcher, a pure-function adapter for Claude Code, an MCP server, Claude Code / Codex / OpenCode / DeepSeek Harness hooks, and a read-only web dashboard.
+DeepIndex turns a repository into a queryable, self-repairing knowledge store. It indexes code into a SQLite-backed symbol/import/reference graph, scores index health, retrieves relevant context for a task, answers where a symbol is used or called and what an edit would break, and repairs degradation through a deterministic-then-LLM pipeline. It ships a `deepindex` CLI, a POST `/context` HTTP server, a chokidar-based cache-invalidation watcher, a pure-function adapter for Claude Code, an MCP server, Claude Code / Codex / OpenCode / DeepSeek Harness hooks, and a read-only web dashboard.
 
 **Local-first. No SaaS. No API key required.** All indexing and retrieval is deterministic and LLM-free by default; LLM summarization/extraction is optional enrichment.
 
@@ -13,7 +13,9 @@ DeepIndex turns a repository into a queryable, self-repairing knowledge store. I
 AI coding agents are productive — but they work with a shallow understanding of the codebase. Every session re-derives what the code is, why it exists, and what changed. DeepIndex makes that knowledge **persistent, structured, and queryable**:
 
 - **What the code is** — symbols, imports, data-flow, multi-language structure.
-- **Why it exists** — git history distilled into typed entities (decisions, bug fixes, patterns, tech debt).
+- **Where it is used** — resolved usages and a call graph with explicit `exact` / `heuristic` / `unresolved` confidence.
+- **What an edit breaks** — impact/blast radius, affected tests, breaking-change signal, dead exports, cycles, hotspots.
+- **Why it exists** — git history distilled into typed entities (decisions, bug fixes, patterns, tech debt), joined to symbols and files.
 - **How healthy it is** — a health score that gates LLM calls and drives self-repair.
 
 It is not a vector database or a RAG framework. It is the deterministic, local-first layer that gives an agent structured context about a codebase — without burning tokens re-discovering it.
@@ -25,13 +27,14 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 | Capability | Description |
 |------------|-------------|
 | **Symbol/import graph** | Tree-sitter parsing (32 languages: TS/JS/Python/Java/C/C++/Go/Rust/PHP/Ruby/C#/Swift/Kotlin/Scala/Bash/Dart/Lua/Elixir/ObjC/HTML/CSS/JSON/YAML/Markdown/Vue/Svelte/Perl/R/Haskell/Clojure/Erlang/Zig) into a SQLite graph of files, symbols, imports, edges. |
+| **Code intelligence** | Reference/call graph from AST occurrences: usages, callers/callees, call paths, impact/blast radius, affected tests, dead exports, cycles, hotspots, architecture, co-change, similar symbols, per-symbol history, and a budgeted `explain` answer. Every inferred link is labelled `exact`, `heuristic`, or `unresolved`. |
 | **Data-flow analysis** | SQL/data-flow extraction (CREATE TABLE, queries, ORM, config mappings), Table↔Query↔Service projection, impact analysis, parallel-storage detection. |
 | **Git-history knowledge graph** | Walk git history, extract typed entities (decision, bug_fix, pattern, tech_debt, concept, breaking_change, security_fix, workflow) with bidirectional backlinks + FTS5 search. |
 | **Health scoring** | Deterministic health score (freshness/consistency/coverage/confidence) that gates LLM calls. |
 | **Retrieval** | Hybrid ranking (TF-IDF + graph proximity) + FTS5 entity search. |
 | **Repair** | 4-stage pipeline: rebuild → cache invalidate → git-history probe → optional LLM. |
 | **Requirements traceability** | `@req` code annotations linked to requirements; coverage reports. |
-| **MCP server** | 1 read-only tools over the merged store (stdio, stderr-only logging). |
+| **MCP server** | 13 read-only tools over the merged store (stdio, stderr-only logging). |
 | **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session start sync, prompt injection, tool-use capture, session summary. |
 | **Web dashboard** | Read-only React dashboard visualizing the whole index + knowledge graphs. |
 
@@ -40,7 +43,8 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 ## Features
 
 - **Deterministic-first, LLM-optional** — all indexing/retrieval works with zero LLM calls; LLM is configurable enrichment only.
-- **One database** — a single SQLite store (schema v7) holds the symbol graph, data-flow graph, and temporal knowledge graph.
+- **One database** — a single SQLite store (schema v10) holds the symbol/import/reference graph, data-flow graph, and temporal knowledge graph.
+- **Deterministic code intelligence** — reference extraction and resolution run at index time. `explain <symbol>` returns definitions, usages, callers, callees, impact, risk, and history in one budgeted call; nothing is silently claimed as exact.
 - **Local-first** — no SaaS, no API key, no cloud. Runs entirely on your machine.
 - **Multi-harness** — MCP + hooks for Claude Code, Codex, OpenCode, and DeepSeek Harness.
 - **Self-healing** — health scoring + a repair pipeline that re-resolves imports, invalidates cache, probes git history, and (optionally) consults an LLM. Sessions auto-repair deterministically (repair stages 1-3) whenever the health score drops below the configured threshold; the stage-4 LLM consultation stays manual/optional.
@@ -53,7 +57,7 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 ```bash
 # Run it without installing anything (pinned: the MCP wiring and the scripts below use
 # this same `npx -y deepindex@<version>` form)
-npx -y deepindex@0.3.5 index .
+npx -y deepindex@0.4.0 index .
 
 # Or install it globally
 npm install -g deepindex   # or: pnpm add -g deepindex
@@ -76,6 +80,14 @@ deepindex git-index <repo>
 
 # Search the knowledge graph
 deepindex search "auth"
+
+# Code intelligence: find, usages, callers, impact, explain, history, analyze
+deepindex find "parseConfig"
+deepindex usages parseConfig --json
+deepindex impact parseConfig
+deepindex explain parseConfig --budget 4000
+deepindex history parseConfig
+deepindex analyze hotspots
 
 # Install into an AI harness (Claude Code, Codex, OpenCode, DeepSeek Harness)
 deepindex install

@@ -1,6 +1,43 @@
 // DeepIndex public API entry point.
 export { initDb, getDb } from './graph/db.js';
 export { buildGraph } from './graph/build.js';
+export {
+  findSymbols,
+  resolveSymbolTarget,
+  symbolContext,
+  callers,
+  callees,
+  callPath,
+  type FindSymbolsOptions,
+  type SymbolContextOptions,
+  type CallPageOptions,
+  type CallPathOptions,
+} from './graph/query.js';
+export {
+  impact,
+  testsFor,
+  deadCode,
+  findCycles,
+  hotspots,
+  architecture,
+  coChange,
+  similarSymbols,
+  type ImpactOptions,
+  type TestsForOptions,
+  type DeadCodeOptions,
+  type FindCyclesOptions,
+  type ListOptions,
+  type ArchitectureOptions,
+  type CoChangeOptions,
+  type SimilarSymbolsOptions,
+} from './graph/analysis.js';
+export { symbolHistory, fileHistory } from './git/history.js';
+export {
+  explain,
+  type ExplainOptions,
+  type ExplainAmbiguity,
+  type ExplainOutcome,
+} from './explain.js';
 export { fingerprint } from './fingerprint.js';
 export { cacheSet, cacheGet, cacheDelete, cacheStats } from './cache.js';
 export {
@@ -199,4 +236,24 @@ export type {
   RetrieveSymbol,
   RepairStageResult,
   RepairCost,
+  SymbolDef,
+  ReferenceKind,
+  ResolutionConfidence,
+  Page,
+  UsageHit,
+  CallHit,
+  SymbolContext,
+  ImpactReport,
+  TestHit,
+  DeadSymbol,
+  CycleReport,
+  Hotspot,
+  ArchitectureReport,
+  CoChangeHit,
+  SimilarSymbol,
+  SymbolCommit,
+  SymbolHistory,
+  EntitySummary,
+  ExplainResult,
+  TargetResolution,
 } from './types.js';

@@ -92,6 +92,43 @@ describe('multi-harness install', () => {
     expect(entries.some((e) => e.id === 'mcp-serena')).toBe(true);
     expect(entries.some((e) => e.id === 'mcp-deepindex')).toBe(true);
   });
+
+  it('installDsh treats a missing or empty file as an empty list', () => {
+    const missing = join(dir, 'dsh4', 'cordis.patch.yml');
+    expect(installDsh(missing).ok).toBe(true);
+    expect((yamlLoad(readFileSync(missing, 'utf8')) as unknown[]).length).toBe(1);
+
+    const empty = join(dir, 'dsh5', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh5'), { recursive: true });
+    writeFileSync(empty, '');
+    const r = installDsh(empty);
+    expect(r.ok).toBe(true);
+    expect((yamlLoad(readFileSync(empty, 'utf8')) as unknown[]).length).toBe(1);
+  });
+
+  it('installDsh refuses a malformed YAML file and writes nothing', () => {
+    const configPath = join(dir, 'dsh6', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh6'), { recursive: true });
+    const malformed = 'entries: [a, b\n';
+    writeFileSync(configPath, malformed);
+
+    const r = installDsh(configPath);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/parse|yaml/i);
+    expect(readFileSync(configPath, 'utf8')).toBe(malformed);
+  });
+
+  it('installDsh refuses a non-array top level and writes nothing', () => {
+    const configPath = join(dir, 'dsh7', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh7'), { recursive: true });
+    const mapping = 'id: mcp-serena\nname: "@deepseek-ai/dsh-mcp-client"\n';
+    writeFileSync(configPath, mapping);
+
+    const r = installDsh(configPath);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/array|list/i);
+    expect(readFileSync(configPath, 'utf8')).toBe(mapping);
+  });
 });
 
 // DI-05: every generated command must be pinned `npx -y deepindex@<version>`
@@ -114,10 +151,19 @@ describe('pinned npx install commands (DI-05)', () => {
     const d = mkdtempSync(join(tmpdir(), 'deepindex-claudepin-'));
     installHarness(d, 'claude-code');
     const settings = JSON.parse(readFileSync(join(d, '.claude', 'settings.json'), 'utf8'));
-    expect(settings.hooks.SessionStart).toBe(`npx -y ${PIN} hook session-start`);
-    expect(settings.hooks.UserPromptSubmit).toBe(`npx -y ${PIN} hook user-prompt-submit`);
-    expect(settings.hooks.PostToolUse).toBe(`npx -y ${PIN} hook post-tool-use`);
-    expect(settings.hooks.SessionEnd).toBe(`npx -y ${PIN} hook session-end`);
+    // Claude Code hook events are arrays of groups; SessionEnd is async so it
+    // does not block shutdown.
+    expect(settings.hooks.SessionStart[0].hooks[0]).toEqual({
+      type: 'command',
+      command: `npx -y ${PIN} hook session-start`,
+    });
+    expect(settings.hooks.UserPromptSubmit[0].hooks[0].command).toBe(`npx -y ${PIN} hook user-prompt-submit`);
+    expect(settings.hooks.PostToolUse[0].hooks[0].command).toBe(`npx -y ${PIN} hook post-tool-use`);
+    expect(settings.hooks.SessionEnd[0].hooks[0]).toEqual({
+      type: 'command',
+      command: `npx -y ${PIN} hook session-end`,
+      async: true,
+    });
     // Fresh installs stop writing mcpServers into settings.json — that entry
     // now lives in the project-shareable .mcp.json.
     expect(settings.mcpServers).toBeUndefined();

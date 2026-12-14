@@ -655,6 +655,9 @@ body {
   background-size: 40px 40px;
   position: relative;
 }
+/* vis-network clears the children of the container it is given, so it lives
+   in its own absolutely-filled layer beneath the React-rendered overlays. */
+.graph-canvas { position: absolute; inset: 0; }
 .graph-toolbar {
   position: absolute;
   top: 14px;
@@ -704,6 +707,46 @@ th { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; 
 td.mono { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-dim); }
 tr:hover td { background: var(--surface); }
 tr:last-child td { border-bottom: none; }
+
+/* ============ Architecture ============ */
+.arch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+@media (max-width: 1100px) { .arch-grid { grid-template-columns: 1fr; } }
+.arch-entry {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+.arch-entry:last-child { border-bottom: none; padding-bottom: 0; }
+.arch-entry-name { font-family: var(--font-mono); font-size: 12px; color: var(--text); }
+.arch-entry-path {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+.arch-cycle {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--surface);
+}
+.arch-cycle + .arch-cycle { margin-top: 8px; }
+.cycle-files { list-style: none; margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
+.cycle-files li {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card table { margin-top: 4px; }
 
 /* ============ States ============ */
 .state {

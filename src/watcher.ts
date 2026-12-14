@@ -33,16 +33,12 @@ export function createWatcher(opts: WatcherOptions): WatcherHandle {
     resolve(r)
   );
 
-  // Validate db path up-front. Touch the parent dir + ensure the file
-  // exists (read-only open needs the file to be present). Open a single
-  // read-only handle for the lifetime of the watcher; close it on close().
+  // The watcher only invalidates cache rows, so it opens a single writable
+  // handle. `cacheDelete` issues a DELETE, which a read-only connection
+  // cannot run. The parent dir is created here; better-sqlite3 creates the
+  // database file itself.
   mkdirSync(dirname(opts.dbPath), { recursive: true });
-  if (!existsSync(opts.dbPath)) {
-    // Create via a writeable handle in a separate scope, then close.
-    const w = new Database(opts.dbPath);
-    w.close();
-  }
-  const db = new Database(opts.dbPath, { readonly: true });
+  const writeDb = new Database(opts.dbPath);
 
   const ignored =
     opts.ignored === null
@@ -74,10 +70,10 @@ export function createWatcher(opts: WatcherOptions): WatcherHandle {
         const rel = relative(cwd, absPath);
         const key = 'summary:' + sha256(absPath);
         try {
-          cacheDelete(db, key);
+          cacheDelete(writeDb, key);
         } catch (err) {
           // The cache table may not exist yet (e.g. watcher created before
-          // `deepindex build` ran, or in tests). Treat "no such table" as a quiet
+          // `deepindex index` ran, or in tests). Treat "no such table" as a quiet
           // no-op so stderr stays clean; surface other errors.
           const msg = err instanceof Error ? err.message : String(err);
           if (!/no such table/i.test(msg)) {
@@ -105,7 +101,7 @@ export function createWatcher(opts: WatcherOptions): WatcherHandle {
         await watcher.close();
       } finally {
         try {
-          db.close();
+          writeDb.close();
         } catch {
           // already closed
         }

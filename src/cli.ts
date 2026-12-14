@@ -9,7 +9,17 @@ import {
   getHealth,
   loadConfig,
 } from './health.js';
-import { retrieve, DEFAULT_TOP_K } from './retrieve.js';
+import { DEFAULT_TOP_K } from './retrieve.js';
+import { runRetrieve } from './commands/retrieve.js';
+import { runSearch } from './commands/search.js';
+import { runFind } from './commands/find.js';
+import { runUsages } from './commands/usages.js';
+import { runCall } from './commands/callgraph.js';
+import { runImpact } from './commands/impact.js';
+import { runExplain } from './commands/explain.js';
+import { runHistory } from './commands/history.js';
+import { runAnalyze } from './commands/analyze.js';
+import type { CommandResult } from './commands/result.js';
 import { repair } from './repair.js';
 import { createWatcher } from './watcher.js';
 import { serve } from './serve.js';
@@ -43,9 +53,8 @@ import {
   type RequirementFormat,
 } from './requirements/sources.js';
 import { calculateReqCoverage } from './requirements/coverage.js';
-import { gitIndex, gitSync, syncSafe, type IndexResult } from './git/indexer.js';
-import { searchEntities, type SearchHit } from './git/search.js';
-import { hybridSearch, type HybridHit } from './semantic/search-hybrid.js';
+import { gitIndex, gitSync, type IndexResult } from './git/indexer.js';
+import { git } from './git/walker.js';
 import { serveMcp } from './mcp/server.js';
 import { installClaudeSettings } from './mcp/install.js';
 import { installInteractive, installHarness, type Harness } from './install.js';
@@ -54,6 +63,7 @@ import { sessionStart } from './hooks/session-start.js';
 import { userPromptSubmit } from './hooks/user-prompt-submit.js';
 import { postToolUse } from './hooks/post-tool-use.js';
 import { sessionEnd } from './hooks/session-end.js';
+import { readHookPayload } from './hooks/payload.js';
 import { embed, autoEmbedStep } from './semantic/embed.js';
 import {
   fetchModel,
@@ -74,7 +84,8 @@ const program = new Command();
 /** Shared preamble for read-only DB verbs: resolve --db, require an existing
  *  index, open the DB, run the action, format+exit on error. Centralizes the
  *  resolve/existsSync/initDb/try-catch boilerplate so each verb is its logic. */
-function withDb<T>(  verb: string,
+function withDb<T>(
+  verb: string,
   opts: { db: string },
   fn: (db: Database.Database) => T
 ): void {
@@ -95,10 +106,11 @@ function withDb<T>(  verb: string,
   }
 }
 
-/** Freshness seam for read-only query verbs: delegates to git/syncSafe (DI-06).
- *  Non-fatal: if the repo isn't a git repo or sync fails, the query still runs. */
-function syncBeforeQuery(db: Database.Database, repoPath: string): void {
-  syncSafe(db, repoPath);
+/** Print a command module result: stdout text, stderr error, then the exit code. */
+function emitCommandResult(result: CommandResult): void {
+  if (result.output !== '') console.log(result.output);
+  if (result.error !== undefined) console.error(result.error);
+  process.exitCode = result.exitCode;
 }
 
 program
@@ -131,7 +143,12 @@ program
       // DI-07: degrade LOUDLY — a silently missing knowledge graph reads as a
       // broken install to scripted consumers.
       let gitStats: IndexResult | null = null;
-      if (!existsSync(join(repoPath, '.git'))) {
+      // Ask git whether the target is inside a work tree. Looking for `<repo>/.git` was
+      // wrong twice over: a subdirectory of a repository has no `.git` of its own, so the
+      // warning fired on monorepo packages and on the fixture inside this repository,
+      // and it claimed the git layer was "skipped" while `gitIndex` ran and wrote rows
+      // (PR #26 review, finding F3).
+      if (git(repoPath, ['rev-parse', '--is-inside-work-tree']) !== 'true') {
         console.error(
           `deepindex index: not a git repository — knowledge-graph layer skipped (git-sync, search, and MCP entity tools will be empty for ${repoPath})`
         );
@@ -265,7 +282,7 @@ program
     const repoPath = resolve(repo);
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.error(`deepindex repair: no index — run \`deepindex build <repo>\` first`);
+      console.error(`deepindex repair: no index — run \`deepindex index <repo>\` first`);
       process.exit(2);
     }
     if (!existsSync(repoPath)) {
@@ -307,31 +324,21 @@ program
   .action((query: string, opts: { db: string; topK: string; json: boolean }) => {
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.error(`deepindex retrieve: no index — run \`deepindex build <repo>\` first`);
-      process.exit(2);
-    }
-    const topK = Number.parseInt(opts.topK, 10);
-    if (!Number.isFinite(topK) || topK <= 0) {
-      console.error(`deepindex retrieve: invalid --top-k: ${opts.topK}`);
+      console.error(`deepindex retrieve: no index — run \`deepindex index <repo>\` first`);
       process.exit(2);
     }
     const db = initDb(dbPath);
     try {
-      // Incremental git-sync before querying so entities are current.
-      syncBeforeQuery(db, process.cwd());
-      const hits = retrieve(db, query, { topK, repoPath: process.cwd() });
-      if (opts.json) {
-        console.log(JSON.stringify(hits, null, 2));
-      } else {
-        for (const h of hits) {
-          const preview = h.summary.length > 100 ? h.summary.slice(0, 97) + '...' : h.summary;
-          console.log(`${h.path}  score=${h.score.toFixed(3)}  ${preview}`);
-        }
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`deepindex retrieve: ${message}`);
-      process.exit(1);
+      const result = runRetrieve(db, {
+        query,
+        topK: opts.topK,
+        json: opts.json,
+      });
+      if (result.output !== '') console.log(result.output);
+      if (result.error !== undefined) console.error(result.error);
+      process.exitCode = result.exitCode;
+    } finally {
+      db.close();
     }
   });
 
@@ -832,72 +839,189 @@ program
     .option('--limit <n>', 'number of results', '10')
     .option('--semantic', 'semantic (vector) search — shorthand for --mode semantic', false)
     .option('--mode <mode>', 'search mode: lexical | semantic | hybrid (hybrid fuses FTS5 + vectors + file retrieval by RRF)')
-    .action(async (query: string, opts: { db: string; limit: string; semantic?: boolean; mode?: string }) => {
+    .option('--json', 'emit JSON to stdout', false)
+    .action(async (query: string, opts: { db: string; limit: string; semantic?: boolean; mode?: string; json: boolean }) => {
       const dbPath = resolve(opts.db);
       if (!existsSync(dbPath)) {
         console.error(`deepindex search: no index — run \`deepindex git-index <repo>\` first`);
         process.exit(2);
       }
-      const limit = Number.parseInt(opts.limit, 10);
-      if (!Number.isFinite(limit) || limit <= 0) {
-        console.error(`deepindex search: invalid --limit: ${opts.limit}`);
-        process.exit(2);
-      }
-      const rawMode = opts.mode ?? (opts.semantic ? 'semantic' : undefined);
-      if (rawMode !== undefined && !['lexical', 'semantic', 'hybrid'].includes(rawMode)) {
-        console.error(`deepindex search: invalid --mode: ${rawMode} (expected lexical | semantic | hybrid)`);
-        process.exit(2);
-      }
-      const mode = rawMode as 'lexical' | 'semantic' | 'hybrid' | undefined;
       const db = initDb(dbPath);
       try {
-        // Incremental git-sync before searching so entities are current.
-        syncBeforeQuery(db, process.cwd());
-        if (mode !== undefined) {
-          // Mode-aware path (D-28b): the model resolves inside hybridSearch
-          // from the [semantic] config at the repo (D-24) — repoPath only.
-          const hits = await hybridSearch(db, query, { mode, limit, repoPath: process.cwd() });
-          if (hits.length === 0) {
-            console.log('no entities found');
-          } else if (mode === 'lexical') {
-            for (const h of hits as SearchHit[]) {
-              console.log(`[${h.type}] ${h.name}  (rank ${h.rank.toFixed(2)})`);
-              if (h.related.length > 0) {
-                for (const r of h.related) {
-                  console.log(`  -> ${r.relationship} ${r.type}:${r.name} (${r.context})`);
-                }
-              }
-            }
-          } else {
-            for (const h of hits as HybridHit[]) {
-              console.log(`[${h.kind}] ${h.label}  (score ${h.score.toFixed(3)})`);
-              if (h.path) console.log(`  path: ${h.path}`);
-              if (h.snippet) console.log(`  ${h.snippet}`);
-            }
-          }
-          return;
-        }
-        const hits = searchEntities(db, query, limit);
-        if (hits.length === 0) {
-          console.log('no entities found');
-        } else {
-          for (const h of hits) {
-            console.log(`[${h.type}] ${h.name}  (rank ${h.rank.toFixed(2)})`);
-            if (h.related.length > 0) {
-              for (const r of h.related) {
-                console.log(`  -> ${r.relationship} ${r.type}:${r.name} (${r.context})`);
-              }
-            }
-          }
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(`deepindex search: ${message}`);
-        process.exit(1);
+        const result = await runSearch(db, {
+          query,
+          limit: opts.limit,
+          mode: opts.mode,
+          semantic: opts.semantic,
+          json: opts.json,
+        });
+        if (result.output !== '') console.log(result.output);
+        if (result.error !== undefined) console.error(result.error);
+        process.exitCode = result.exitCode;
       } finally {
         db.close();
       }
     });
+
+  program
+    .command('find')
+    .description('Find symbol declarations by name')
+    .argument('<query>', 'symbol name or substring')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of results', '20')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((query: string, opts: { db: string; limit: string; json: boolean }) =>
+      withDb('find', opts, (db) =>
+        emitCommandResult(runFind(db, { query, limit: opts.limit, json: opts.json }))
+      )
+    );
+
+  program
+    .command('usages')
+    .description('Show resolved usages of a symbol')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of usages', '20')
+    .option('--offset <n>', 'usages to skip', '0')
+    .option('--calls-only', 'only call/new/jsx occurrences', false)
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        symbol: string,
+        opts: { db: string; limit: string; offset: string; callsOnly: boolean; json: boolean }
+      ) =>
+        withDb('usages', opts, (db) =>
+          emitCommandResult(
+            runUsages(db, {
+              symbol,
+              limit: opts.limit,
+              offset: opts.offset,
+              callsOnly: opts.callsOnly,
+              json: opts.json,
+            })
+          )
+        )
+    );
+
+  for (const direction of ['callers', 'callees'] as const) {
+    program
+      .command(direction)
+      .description(
+        direction === 'callers' ? 'Show direct callers of a symbol' : 'Show direct callees of a symbol'
+      )
+      .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+      .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+      .option('--limit <n>', 'number of results', '20')
+      .option('--offset <n>', 'results to skip', '0')
+      .option('--json', 'emit JSON to stdout', false)
+      .action(
+        (
+          symbol: string,
+          opts: { db: string; limit: string; offset: string; json: boolean }
+        ) =>
+          withDb(direction, opts, (db) =>
+            emitCommandResult(
+              runCall(db, direction, {
+                symbol,
+                limit: opts.limit,
+                offset: opts.offset,
+                json: opts.json,
+              })
+            )
+          )
+      );
+  }
+
+  program
+    .command('impact')
+    .description('Show the blast radius of a symbol')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--depth <n>', 'transitive caller depth', '3')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((symbol: string, opts: { db: string; depth: string; json: boolean }) =>
+      withDb('impact', opts, (db) =>
+        emitCommandResult(runImpact(db, { symbol, depth: opts.depth, json: opts.json }))
+      )
+    );
+
+  program
+    .command('explain')
+    .description('Explain a symbol: definitions, usages, impact, risk and history')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--budget <n>', 'token budget for the response', '4000')
+    .option('--no-history', 'skip git history')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        symbol: string,
+        opts: { db: string; budget: string; history?: boolean; json: boolean }
+      ) =>
+        withDb('explain', opts, (db) =>
+          emitCommandResult(
+            runExplain(db, {
+              symbol,
+              budget: opts.budget,
+              history: opts.history,
+              json: opts.json,
+            })
+          )
+        )
+    );
+
+  program
+    .command('history')
+    .description('Show file history (--path) or a symbol timeline')
+    .argument('<target>', 'symbol name, id, path:name, or file path with --path')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--path', 'treat the target as a file path', false)
+    .option('--limit <n>', 'number of commits', '50')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        target: string,
+        opts: { db: string; path: boolean; limit: string; json: boolean }
+      ) =>
+        withDb('history', opts, (db) =>
+          emitCommandResult(
+            runHistory(db, {
+              target,
+              path: opts.path,
+              limit: opts.limit,
+              json: opts.json,
+            })
+          )
+        )
+    );
+
+  program
+    .command('analyze')
+    .description('Repository analysis: dead-code, cycles, hotspots, architecture, similar')
+    .argument('<kind>', 'dead-code | cycles | hotspots | architecture | similar')
+    .argument('[target]', 'symbol target (required for similar)')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of results', '20')
+    .option('--offset <n>', 'results to skip', '0')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        kind: string,
+        target: string | undefined,
+        opts: { db: string; limit: string; offset: string; json: boolean }
+      ) =>
+        withDb('analyze', opts, (db) =>
+          emitCommandResult(
+            runAnalyze(db, {
+              kind,
+              target,
+              limit: opts.limit,
+              offset: opts.offset,
+              json: opts.json,
+            })
+          )
+        )
+    );
 
   program
     .command('install')
@@ -919,6 +1043,23 @@ program
       }) => {
         const projectRoot = process.cwd();
         const say = (line: string) => console.log(opts.dryRun ? `[dry-run] ${line}` : line);
+        let harnessFailed = false;
+        const reportInstall = (result: {
+          ok: boolean;
+          message: string;
+          restartRequired?: boolean;
+        }) => {
+          // A refused harness write is a failed install, not a successful no-op:
+          // report it on stderr and exit non-zero like `mcp install` does.
+          if (!result.ok) {
+            console.error(`deepindex install: ${result.message}`);
+            harnessFailed = true;
+            return;
+          }
+          console.log(result.message);
+          // Hooks are read when Claude Code starts; a config written mid-run does nothing until then.
+          if (result.restartRequired) console.log('Restart Claude Code for hooks to take effect.');
+        };
 
         // 1. Guard BEFORE anything writes. installClaudeSettings swallows a parse failure and
         //    would replace the whole file, losing whatever the user had in it.
@@ -948,12 +1089,15 @@ program
         if (opts.dryRun) {
           say(`would install the ${opts.harness ?? 'selected'} harness wiring`);
         } else if (opts.harness) {
-          console.log(installHarness(projectRoot, opts.harness as Harness, { backup: false }).message);
+          reportInstall(installHarness(projectRoot, opts.harness as Harness, { backup: false }));
         } else {
           const results = await installInteractive(projectRoot);
-          for (const r of results) console.log(r.message);
+          for (const r of results) reportInstall(r);
           if (results.length === 0) console.log('no harness selected — nothing installed');
         }
+        // Stop before the repo envelope and the index run: the wiring the user
+        // asked for was refused, and a zero exit would hide that.
+        if (harnessFailed) process.exit(1);
 
         // 4. The repo envelope: config, gitignore, npm scripts, optional CLAUDE.md nudge.
         // Ask before touching a file a human owns. --guidance says yes, --skip-guidance says
@@ -1008,6 +1152,10 @@ program
     .action(async (subcommand: string, opts: { db: string }) => {
       if (subcommand === 'install') {
         const r = installClaudeSettings(process.cwd());
+        if (r.refused) {
+          console.error(`deepindex mcp install: ${r.refused}`);
+          process.exit(1);
+        }
         console.log(`installed MCP + hooks into ${r.path} (mcp: ${r.mcpAdded}, hooks: ${r.hooksAdded})`);
         return;
       }
@@ -1049,15 +1197,41 @@ program
         case 'session-start':
           result = await sessionStart(repo, opts.db);
           break;
-        case 'user-prompt-submit':
-          result = await userPromptSubmit(opts.task ?? '', repo, opts.db);
+        case 'user-prompt-submit': {
+          // The installed command passes no prompt argv; Claude Code delivers
+          // it on stdin. Explicit flags win (the OpenCode plugin uses argv).
+          const payload = opts.task === undefined ? await readHookPayload() : {};
+          result = await userPromptSubmit(opts.task ?? payload.prompt ?? '', repo, opts.db);
           break;
-        case 'post-tool-use':
-          result = postToolUse(opts.tool ?? '', opts.session ?? 'unknown');
+        }
+        case 'post-tool-use': {
+          // Read stdin when EITHER flag is missing: `--tool` alone must not drop
+          // the session id (and `--session` alone must not drop the tool name).
+          const payload =
+            opts.tool === undefined || opts.session === undefined
+              ? await readHookPayload()
+              : {};
+          result = postToolUse(
+            opts.tool ?? payload.toolName ?? '',
+            opts.session ?? payload.sessionId ?? 'unknown',
+            join(repo, '.deepindex')
+          );
           break;
-        case 'session-end':
-          result = sessionEnd(opts.session ?? 'unknown', opts.summary ?? '');
+        }
+        case 'session-end': {
+          // Claude Code passes the session context on stdin; the installed
+          // command has no session id of its own. Explicit flags win (the
+          // OpenCode plugin drives the same verb through argv).
+          const payload = await readHookPayload();
+          const sessionId = opts.session ?? payload.sessionId;
+          if (!sessionId) return; // no session id -> nothing to write, exit 0
+          result = sessionEnd(
+            sessionId,
+            opts.summary ?? payload.summary ?? '',
+            join(repo, '.deepindex')
+          );
           break;
+        }
         default:
           console.error(`deepindex hook: unknown hook: ${name}`);
           process.exit(2);

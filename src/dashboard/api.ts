@@ -7,7 +7,27 @@ import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
 import { embedStatus } from '../semantic/embed.js';
 import { getHealth } from '../health.js';
 import { projectFullGraph } from '../graph/projection.js';
+import {
+  architecture,
+  findCycles,
+  hotspots,
+  impact,
+} from '../graph/analysis.js';
+import { getRepoRoot } from '../graph/db.js';
+import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
+import { findSymbols, symbolContext } from '../graph/query.js';
+import { symbolHistory } from '../git/history.js';
 import { listProjects, discoverProjects, type ProjectEntry } from '../registry.js';
+import type {
+  ArchitectureReport,
+  CycleReport,
+  Hotspot,
+  ImpactReport,
+  Page,
+  SymbolContext,
+  SymbolDef,
+  SymbolHistory,
+} from '../types.js';
 
 /** List all projects: registered (home registry) + discovered (.deepindex.db
  *  files in the current dir tree). Dedup by path. */
@@ -129,6 +149,57 @@ export function apiSymbols(db: Database.Database, limit = 500) {
     )
     .all(limit) as { id: number; name: string; kind: string; file_id: number; path: string }[];
   return { files, symbols };
+}
+
+/** Symbol definition search by name for the dashboard search view. The
+ *  underlying `findSymbols` ranks exact matches first and clamps the limit to
+ *  200; an empty/blank query yields no symbols. */
+export function apiSymbolSearch(
+  db: Database.Database,
+  query: string,
+  limit = 20
+): { symbols: SymbolDef[] } {
+  return { symbols: findSymbols(db, query, { limit }) };
+}
+
+/** Definitions, usages, callers and callees for one symbol id. Ids are exact
+ *  (never ambiguous); unknown ids return null so the route can answer 404. */
+export function apiSymbol(
+  db: Database.Database,
+  id: number
+): SymbolContext | { error: 'ambiguous'; candidates: SymbolDef[] } | null {
+  return symbolContext(db, id);
+}
+
+/** Blast-radius report for one symbol id, or null when the id is unknown. */
+export function apiImpact(db: Database.Database, id: number): ImpactReport | null {
+  return impact(db, id);
+}
+
+/** Git-history timeline for one symbol id, or null when the id is unknown.
+ *  `symbolHistory` degrades to indexed file-level history on non-git / dirty /
+ *  shallow repos and never throws, so the endpoint stays read-only and safe. */
+export function apiHistory(
+  db: Database.Database,
+  repoRoot: string,
+  id: number,
+  limit = 50
+): SymbolHistory | null {
+  return symbolHistory(db, repoRoot, id, { limit });
+}
+
+/** Architecture rollup: file import edges, module rollups and entry points,
+ *  plus the import cycles (an additive field the base report does not carry). */
+export function apiArchitecture(
+  db: Database.Database,
+  limit = 200
+): ArchitectureReport & { cycles: CycleReport[] } {
+  return { ...architecture(db, { limit }), cycles: findCycles(db) };
+}
+
+/** Ranked complexity/risk hotspots as a paged result. */
+export function apiHotspots(db: Database.Database, limit = 20): Page<Hotspot> {
+  return hotspots(db, { limit });
 }
 
 /** Health report (score 0-100, dimensions, issues) for the Index Health card. */
@@ -296,6 +367,14 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     const n = raw === null ? Number.NaN : Number(raw);
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : dflt;
   };
+  // Symbol ids are integers; a missing/empty/non-integer id is a malformed
+  // request (400), while a well-formed unknown id is a 404.
+  const idParam = (): number | null => {
+    const raw = q.get('id');
+    if (raw === null || raw.trim() === '') return null;
+    const n = Number(raw);
+    return Number.isInteger(n) ? n : null;
+  };
 
   if (path === '/api/projects') return { status: 200, body: apiProjects(registryPath, rootDir) };
   if (path === '/api/overview') return { status: 200, body: apiOverview(db) };
@@ -333,14 +412,49 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     // searchEntities shape is preserved for unknown values.
     const rawMode = q.get('mode');
     const mode = rawMode === 'lexical' || rawMode === 'semantic' || rawMode === 'hybrid' ? rawMode : undefined;
-    return { status: 200, body: await apiSearch(db, query, limit, mode, rootDir ?? process.cwd()) };
+    return { status: 200, body: await apiSearch(db, query, limit, mode, rootDir ?? getRepoRoot(db) ?? process.cwd()) };
   }
   if (path === '/api/embed-status') {
-    return { status: 200, body: apiEmbedStatus(db, rootDir ?? process.cwd()) };
+    return { status: 200, body: apiEmbedStatus(db, rootDir ?? getRepoRoot(db) ?? process.cwd()) };
   }
   if (path === '/api/symbols') {
     const limit = limitParam(q.get('limit'), 500);
     return { status: 200, body: apiSymbols(db, limit) };
+  }
+  if (path === '/api/symbols/search') {
+    const query = q.get('q') ?? '';
+    const limit = Math.min(limitParam(q.get('limit'), DEFAULT_LIMIT), MAX_LIMIT);
+    return { status: 200, body: apiSymbolSearch(db, query, limit) };
+  }
+  if (path === '/api/symbol') {
+    const id = idParam();
+    if (id === null) return { status: 400, body: { error: 'invalid id' } };
+    const body = apiSymbol(db, id);
+    if (!body) return { status: 404, body: { error: 'symbol not found' } };
+    return { status: 200, body };
+  }
+  if (path === '/api/impact') {
+    const id = idParam();
+    if (id === null) return { status: 400, body: { error: 'invalid id' } };
+    const body = apiImpact(db, id);
+    if (!body) return { status: 404, body: { error: 'symbol not found' } };
+    return { status: 200, body };
+  }
+  if (path === '/api/history') {
+    const id = idParam();
+    if (id === null) return { status: 400, body: { error: 'invalid id' } };
+    const limit = Math.min(limitParam(q.get('limit'), 50), MAX_LIMIT);
+    const body = apiHistory(db, rootDir ?? getRepoRoot(db) ?? process.cwd(), id, limit);
+    if (!body) return { status: 404, body: { error: 'symbol not found' } };
+    return { status: 200, body };
+  }
+  if (path === '/api/architecture') {
+    const limit = Math.min(limitParam(q.get('limit'), MAX_LIMIT), MAX_LIMIT);
+    return { status: 200, body: apiArchitecture(db, limit) };
+  }
+  if (path === '/api/hotspots') {
+    const limit = Math.min(limitParam(q.get('limit'), DEFAULT_LIMIT), MAX_LIMIT);
+    return { status: 200, body: apiHotspots(db, limit) };
   }
   return { status: 404, body: { error: 'not found' } };
 }

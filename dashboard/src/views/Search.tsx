@@ -1,6 +1,17 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { useApi } from '../useApi';
+import { useApi, fetchSymbolSearch, type SymbolDef } from '../useApi';
 import { withProject } from '../util';
+import {
+  acceptResponse,
+  beginRequest,
+  createSearchRequestState,
+  isCurrent,
+  queryToRerun,
+  rejectRequest,
+  switchProject,
+  type SearchMode,
+  type SearchRequestState,
+} from '../search-state';
 
 interface Related { id: string; name: string; type: string; relationship: string }
 /** Legacy lexical payload (mode=lexical returns searchEntities output verbatim). */
@@ -20,7 +31,6 @@ interface EmbedStatus {
   corpusCounts?: { entity: number; symbol: number; module: number; doc: number };
 }
 type SearchRow = LegacyHit | HybridHit;
-type SearchMode = 'lexical' | 'hybrid' | 'semantic';
 
 const isHybrid = (h: SearchRow): h is HybridHit => 'kind' in h;
 
@@ -50,17 +60,28 @@ interface Props {
   onSelectEntity(id: string): void;
   onOpenInGraph(id: string): void;
   onOpenSymbols(path: string): void;
+  onSelectSymbol(id: number): void;
 }
 
-export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph, onOpenSymbols }: Props) {
+export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph, onOpenSymbols, onSelectSymbol }: Props) {
   const [q, setQ] = useState(initialQuery);
   const [results, setResults] = useState<SearchRow[] | null>(null);
+  const [symbolMatches, setSymbolMatches] = useState<SymbolDef[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<SearchMode>(initialMode);
   const [kindFilter, setKindFilter] = useState<HitKind | 'all'>('all');
-  const [lastExecuted, setLastExecuted] = useState('');
-  const requestRef = useRef(0);
+  // Request bookkeeping (latest pending query, result mode, stale-response
+  // rejection) lives in the pure helper. The ref mirrors it for async
+  // callbacks so a landing response never reads a stale render's state.
+  const [request, setRequest] = useState<SearchRequestState>(createSearchRequestState);
+  const requestRef = useRef<SearchRequestState>(request);
+  const commitRequest = (next: SearchRequestState | null): boolean => {
+    if (!next) return false;
+    requestRef.current = next;
+    setRequest(next);
+    return true;
+  };
 
   const embedStatus = useApi<EmbedStatus>(withProject('/api/embed-status', qs));
   // Only an explicit available:false disables segments — loading/error stay optimistic (UI-SPEC §1.4, E-09).
@@ -68,42 +89,98 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
 
   const run = async (query: string) => {
     if (!query.trim()) return;
-    const id = ++requestRef.current; // E-08: superseded responses are discarded
+    const begun = beginRequest(requestRef.current, query);
+    commitRequest(begun.state);
+    const id = begun.requestId; // E-08: superseded responses are discarded
+    const requestMode = mode; // rows are labelled with the mode that produced them
     setLoading(true);
     setError(null);
+    // A new query never reuses the previous query's rows (or its mode); a
+    // same-query re-run (mode change) keeps them until the new rows land.
+    if (begun.clearRows) {
+      setResults(null);
+      setSymbolMatches([]);
+    }
     try {
-      const r = await fetch(withProject(`/api/search?q=${encodeURIComponent(query)}&mode=${mode}&limit=20`, qs));
+      const r = await fetch(withProject(`/api/search?q=${encodeURIComponent(query)}&mode=${requestMode}&limit=20`, qs));
       if (!r.ok) throw new Error(`HTTP ${r.status}`);
       const data = await r.json();
-      if (requestRef.current !== id) return;
+      if (!commitRequest(acceptResponse(requestRef.current, id, query, requestMode))) return;
       setResults(data);
-      setLastExecuted(query);
     } catch (e) {
-      if (requestRef.current !== id) return;
+      if (!commitRequest(rejectRequest(requestRef.current, id))) return;
+      // An errored query has no rows to show: never leave another query's or
+      // mode's rows under the error.
+      setResults(null);
+      setSymbolMatches([]);
       setError(e instanceof Error ? e.message : String(e));
     } finally {
-      if (requestRef.current === id) setLoading(false);
+      if (isCurrent(requestRef.current, id)) setLoading(false);
     }
   };
 
-  // R-W4: project switch clears stale results/error before any re-run (E-14).
-  useEffect(() => {
-    setResults(null);
-    setError(null);
-  }, [qs]);
-
-  // Re-run when the topbar submits a new query (initialQuery changes).
+  // Topbar submits a new query (initialQuery changes): adopt and run it.
   useEffect(() => {
     setQ(initialQuery);
     if (initialQuery.trim()) void run(initialQuery);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialQuery, qs]);
+  }, [initialQuery]);
 
-  // R-W3: mode change re-runs the LAST EXECUTED query — drafts (q) are not re-run.
+  const prevQsRef = useRef(qs);
+  // R-W4/E-14: project switch never leaves another project's rows on screen.
+  // Previous-value comparison (not a first-run boolean) is StrictMode-safe:
+  // the mount pass sees prevQs === qs and does nothing. The re-run begins
+  // synchronously and supersedes any in-flight request, so no separate
+  // invalidation is needed.
   useEffect(() => {
-    if (lastExecuted.trim()) void run(lastExecuted);
+    if (prevQsRef.current === qs) return;
+    prevQsRef.current = qs;
+    commitRequest(switchProject(requestRef.current));
+    setResults(null);
+    setError(null);
+    setSymbolMatches([]);
+    setLoading(false);
+    const query = queryToRerun(requestRef.current);
+    if (query.trim()) void run(query);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [qs]);
+
+  const prevModeRef = useRef(mode);
+  // R-W3: mode change re-runs the latest submitted query — pending included —
+  // so a mode switch mid-search cannot discard it. Drafts (q) are not re-run.
+  // Previous-value comparison keeps the mount pass (and StrictMode's second
+  // mount run) from treating the initial mode as a change.
+  useEffect(() => {
+    if (prevModeRef.current === mode) return;
+    prevModeRef.current = mode;
+    const query = queryToRerun(requestRef.current);
+    if (query.trim()) void run(query);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode]);
+
+  const hasResults = results !== null;
+  const lastExecuted = request.lastExecuted;
+
+  // Symbol definitions are an additive surface: they load alongside entity
+  // results but never block or replace them. Cleared when results are cleared
+  // (project switch / empty query) so stale rows cannot survive.
+  useEffect(() => {
+    if (!hasResults || !lastExecuted.trim()) {
+      setSymbolMatches([]);
+      return;
+    }
+    let cancelled = false;
+    fetchSymbolSearch(lastExecuted, 20, qs)
+      .then((r) => {
+        if (!cancelled) setSymbolMatches(r.symbols ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setSymbolMatches([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasResults, lastExecuted, qs]);
 
   const changeMode = (m: SearchMode) => {
     setMode(m);
@@ -118,6 +195,9 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
   const filtered = results?.filter((h) => kindFilter === 'all' || rowKind(h) === kindFilter) ?? [];
   const kindLabel = KIND_FILTERS.find((k) => k.kind === kindFilter)?.label ?? 'all';
   const filteredEmpty = results !== null && kindFilter !== 'all' && filtered.length === 0 && results.length > 0;
+  // The additive symbol section is the symbol-kind result surface, so the
+  // generic "No symbols results" state must not contradict visible rows.
+  const hideSymbolsEmpty = kindFilter === 'symbol' && symbolMatches.length > 0;
 
   return (
     <>
@@ -176,8 +256,42 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
               </>
             )}
           </span>
-          <span>MODE: {mode.toUpperCase()}</span>
+          <span>MODE: {(request.resultMode ?? mode).toUpperCase()}</span>
         </div>
+      )}
+      {symbolMatches.length > 0 && (kindFilter === 'all' || kindFilter === 'symbol') && (
+        <section style={{ marginBottom: 24 }}>
+          <div className="search-meta">
+            <span>
+              Symbol definitions:{' '}
+              <strong style={{ color: 'var(--text-dim)' }}>{symbolMatches.length}</strong>
+            </span>
+            <span>DETAIL</span>
+          </div>
+          {symbolMatches.map((s) => (
+            <div
+              key={`symbol-${s.id}`}
+              className="result"
+              onClick={() => onSelectSymbol(s.id)}
+              tabIndex={0}
+              role="button"
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onSelectSymbol(s.id);
+                }
+              }}
+            >
+              <div className="result-name">
+                <span className="tag tag-symbol">{s.kind}</span> {s.name}
+              </div>
+              <div className="result-actions">
+                <span className="mono-label">{s.path}:{s.startLine + 1}–{s.endLine + 1}</span>
+                {s.exported && <span className="chip">exported</span>}
+              </div>
+            </div>
+          ))}
+        </section>
       )}
       {semanticUnavailable && mode !== 'lexical' && (
         <div className="hint-card">
@@ -186,8 +300,8 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
       )}
       {loading && <div className="state"><h2>Searching…</h2></div>}
       {error && <div className="state"><h2>Could not load data</h2><p>{error}</p></div>}
-      {results && results.length === 0 && <div className="state"><h2>No results</h2><p>Try a different query.</p></div>}
-      {filteredEmpty && (
+      {results && results.length === 0 && symbolMatches.length === 0 && <div className="state"><h2>No results</h2><p>Try a different query.</p></div>}
+      {filteredEmpty && !hideSymbolsEmpty && (
         <div className="state" style={{ padding: 24 }}>
           <p>No {kindLabel} results for this query.</p>
         </div>
@@ -231,7 +345,7 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
                       <span className="material-symbols-outlined">account_tree</span> View in Graph
                     </button>
                   )}
-                  <ScoreBadge hit={h} mode={mode} />
+                  <ScoreBadge hit={h} mode={request.resultMode ?? mode} />
                 </div>
               </div>
             );

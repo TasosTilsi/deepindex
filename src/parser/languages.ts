@@ -1,4 +1,32 @@
-export type NormalizedKind = 'class' | 'method' | 'interface' | 'type' | 'enum' | 'const' | 'unknown';
+export type NormalizedKind =
+  | 'class'
+  | 'method'
+  | 'function'
+  | 'interface'
+  | 'type'
+  | 'enum'
+  | 'const'
+  /** Rust `impl` block: a member container, but not a type a receiver can name. */
+  | 'impl'
+  | 'unknown';
+
+/**
+ * Node types that denote a call or construction across the vendored grammars. Used when a
+ * language config has no `callNodes` (Task 1.2); the callee subtree test is the same.
+ */
+export const COMMON_CALL_NODES: readonly string[] = [
+  'call_expression',
+  'call',
+  'function_call',
+  'function_call_expression',
+  'method_invocation',
+  'invocation_expression',
+  'object_creation_expression',
+  'new_expression',
+  'explicit_constructor_invocation',
+  'member_call_expression',
+  'scoped_call_expression',
+];
 
 export interface LanguageConfig {
   wasmFile: string;
@@ -21,6 +49,20 @@ export interface LanguageConfig {
   exportedByCapitalisation?: boolean;
   /** Languages where a name prefix hides a symbol (Dart's `_` is library-private). */
   hiddenByPrefix?: string;
+  /**
+   * Node types whose callee subtree denotes a call or construction (Task 1.2). When absent,
+   * reference extraction falls back to `COMMON_CALL_NODES`.
+   */
+  callNodes?: string[];
+  /**
+   * Node types that can hold a reference to another symbol (Task 1.2). When absent, reference
+   * extraction falls back to `['identifier']`.
+   */
+  referenceNodes?: string[];
+  /**
+   * Node types that introduce imports (Task 1.2); occurrences under them are never references.
+   */
+  importNodes?: string[];
 }
 
 export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
@@ -29,12 +71,19 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     extensions: ['.ts', '.tsx', '.mts', '.cts'],
     nodeMap: {
       'class_declaration': 'class',
+      // Abstract classes declare a type whose methods are still real symbols.
+      'abstract_class_declaration': 'class',
       'function_declaration': 'method',
+      // Methods, including constructors, are `method_definition` in the TS grammar.
+      'method_definition': 'method',
       'interface_declaration': 'interface',
       'type_alias_declaration': 'type',
       'enum_declaration': 'enum',
     },
     nameFields: ['name'],
+    callNodes: ['call_expression', 'new_expression'],
+    referenceNodes: ['identifier', 'type_identifier', 'property_identifier', 'shorthand_property_identifier'],
+    importNodes: ['import_statement'],
   },
   javascript: {
     wasmFile: 'tree-sitter-javascript.wasm',
@@ -42,8 +91,13 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     nodeMap: {
       'class_declaration': 'class',
       'function_declaration': 'method',
+      // Methods, including constructors, are `method_definition` in the JS grammar too.
+      'method_definition': 'method',
     },
     nameFields: ['name'],
+    callNodes: ['call_expression', 'new_expression'],
+    referenceNodes: ['identifier', 'property_identifier', 'shorthand_property_identifier'],
+    importNodes: ['import_statement'],
   },
   python: {
     wasmFile: 'tree-sitter-python.wasm',
@@ -53,6 +107,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'function_definition': 'method',
     },
     nameFields: ['name'],
+    callNodes: ['call'],
+    referenceNodes: ['identifier'],
+    importNodes: ['import_statement', 'import_from_statement'],
     // Issue #20: Python has no visibility keyword, so anything defined at module level is
     // importable. Without this every Python symbol was `exported = 0`.
     exportedByDefault: true,
@@ -72,6 +129,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'interface_declaration': 'interface',
     },
     nameFields: ['name'],
+    callNodes: ['method_invocation', 'object_creation_expression', 'explicit_constructor_invocation'],
+    referenceNodes: ['identifier', 'type_identifier'],
+    importNodes: ['import_declaration'],
   },
   cpp: {
     // C has no visibility keyword, but `static` makes a symbol file-local; the storage
@@ -84,6 +144,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'function_definition': 'method',
     },
     nameFields: ['declarator', 'name'],
+    callNodes: ['call_expression', 'new_expression'],
+    referenceNodes: ['identifier', 'type_identifier', 'field_identifier', 'namespace_identifier'],
+    importNodes: ['preproc_include'],
   },
   go: {
     // A Go export is a capitalised name.
@@ -91,10 +154,22 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     wasmFile: 'tree-sitter-go.wasm',
     extensions: ['.go'],
     nodeMap: {
-      'type_declaration': 'class',
-      'function_declaration': 'method',
+      // A `type_declaration` is only a wrapper (`type (...)`); the named spec inside it is
+      // the declaration. Mapping the wrapper produced no symbol at all, because it has no
+      // name field of its own.
+      'type_spec': 'type',
+      'type_alias': 'type',
+      // A package-level function is not a receiver method. Keeping the kinds distinct is
+      // what lets receiver resolution refuse a same-named free function (Important 2).
+      'function_declaration': 'function',
+      // Methods with a receiver (`func (t T) M()`) are `method_declaration`.
+      'method_declaration': 'method',
     },
     nameFields: ['name'],
+    callNodes: ['call_expression'],
+    // `field_identifier` covers selectors (`x.M`) and method-declaration names.
+    referenceNodes: ['identifier', 'type_identifier', 'field_identifier'],
+    importNodes: ['import_declaration'],
   },
   rust: {
     // `pub` marks the exported side; see exportedByVisibility. `pub(crate)` counts as importable
@@ -106,9 +181,17 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'struct_item': 'class',
       'enum_item': 'enum',
       'function_item': 'method',
-      'impl_item': 'method',
+      // Methods live inside the impl block, not inside the struct's span. Keeping
+      // `impl` as its own member container lets a free call skip them while
+      // leaving `impl` out of receiver-type lookup (it is not a type).
+      'impl_item': 'impl',
     },
     nameFields: ['name'],
+    callNodes: ['call_expression', 'macro_invocation'],
+    // `scoped_identifier` is a composite wrapper: its inner identifiers already cover
+    // `foo::bar`, so listing it here would emit the full path as a duplicate reference.
+    referenceNodes: ['identifier', 'type_identifier', 'field_identifier'],
+    importNodes: ['use_declaration'],
   },
   c: {
     // C has no visibility keyword, but `static` makes a symbol file-local; the storage
@@ -120,6 +203,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'function_definition': 'method',
     },
     nameFields: ['declarator', 'name'],
+    callNodes: ['call_expression'],
+    referenceNodes: ['identifier', 'type_identifier', 'field_identifier'],
+    importNodes: ['preproc_include'],
   },
   php: {
     // A member is importable unless the language marks it private.
@@ -133,6 +219,19 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'enum_declaration': 'enum',
     },
     nameFields: ['name'],
+    callNodes: [
+      'function_call_expression',
+      'member_call_expression',
+      'scoped_call_expression',
+      'object_creation_expression',
+    ],
+    referenceNodes: ['name'],
+    importNodes: [
+      'require_expression',
+      'require_once_expression',
+      'include_expression',
+      'include_once_expression',
+    ],
   },
   ruby: {
     // No visibility keyword: a method is public unless `private` is CALLED, which is a statement,
@@ -146,6 +245,10 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'module': 'class',
     },
     nameFields: ['name'],
+    callNodes: ['call'],
+    referenceNodes: ['identifier', 'constant'],
+    // Ruby has no import node type: `require`/`require_relative` are ordinary calls, handled
+    // by the import collector directly.
   },
   c_sharp: {
     wasmFile: 'tree-sitter-c_sharp.wasm',
@@ -157,6 +260,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'enum_declaration': 'enum',
     },
     nameFields: ['name'],
+    callNodes: ['invocation_expression', 'object_creation_expression'],
+    referenceNodes: ['identifier'],
+    importNodes: ['using_directive'],
   },
   swift: {
     // A member is importable unless the language marks it private.
@@ -170,6 +276,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'enum_declaration': 'enum',
     },
     nameFields: ['name'],
+    callNodes: ['call_expression'],
+    referenceNodes: ['simple_identifier'],
+    importNodes: ['import_declaration'],
   },
   kotlin: {
     // A member is importable unless it is private, as in Java.
@@ -182,6 +291,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'interface_declaration': 'interface',
     },
     nameFields: ['name'],
+    callNodes: ['call_expression'],
+    referenceNodes: ['simple_identifier'],
+    importNodes: ['import_header'],
   },
   scala: {
     // A member is importable unless it is private, as in Java.
@@ -230,10 +342,9 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
   elixir: {
     wasmFile: 'tree-sitter-elixir.wasm',
     extensions: ['.ex', '.exs'],
-    nodeMap: {
-      'def': 'method',
-      'defmodule': 'class',
-    },
+    // `defmodule`/`def`/`defp`/`defmacro` are all `call` nodes (the keyword is the call's
+    // target), so symbol extraction handles them in parse.ts rather than by node type.
+    nodeMap: {},
     nameFields: ['name'],
   },
   objc: {
