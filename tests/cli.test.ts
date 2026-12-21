@@ -324,6 +324,13 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     expect(r.stderr).toMatch(/--lexical/);
   });
 
+  it('embed --fetch-model is rejected with the setup migration hint', async () => {
+    const r = await run(['embed', FIXTURE, '--fetch-model', '--db', indexedDb]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/--fetch-model was removed/);
+    expect(r.stderr).toMatch(/deepindex semantic setup/);
+  });
+
   it('search --semantic is rejected with a migration hint', async () => {
     const r = await run(['search', 'auth', '--db', indexedDb, '--semantic']);
     expect(r.code).toBe(2);

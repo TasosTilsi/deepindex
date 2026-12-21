@@ -240,8 +240,8 @@ export function semanticState(
 
 /** D-26b auto-embed gate, run after index and git-sync: embeds ONLY when
  *  semantic.enabled AND the model is already cached; otherwise prints a
- *  one-line hint (the `embed` verb remains the bootstrap). Never downloads —
- *  there is no network outside `--fetch-model` (D-23). The model loads
+ *  one-line hint (the bootstrap is `deepindex semantic setup`). Never
+ *  downloads — there is no network outside setup/install (D-23). The model loads
  *  lazily, only when stalenessScan finds changed docs (D-26c). `opts.loader`
  *  is a test pass-through to embed() so the gate is observable without a
  *  native model. */

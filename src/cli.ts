@@ -72,15 +72,7 @@ import { postToolUse } from './hooks/post-tool-use.js';
 import { sessionEnd } from './hooks/session-end.js';
 import { readHookPayload } from './hooks/payload.js';
 import { embed, autoEmbedStep } from './semantic/embed.js';
-import {
-  fetchModel,
-  loadRealEmbedder,
-  modelCacheDir,
-  resolveModelName,
-  checkModelPath,
-  SemanticUnavailableError,
-} from './semantic/embedder.js';
-import { loadSemanticConfig } from './semantic/config.js';
+import { SemanticUnavailableError } from './semantic/embedder.js';
 import { semanticSetEnabled, semanticSetup, semanticStatus } from './semantic/setup.js';
 import { readVersion } from './version.js';
 import { basename, join, relative, resolve } from 'node:path';
@@ -781,50 +773,19 @@ program
     .description('Embed the semantic corpus into vec tables (hash-guarded, incremental)')
     .argument('[repo]', 'path to repository root', '.')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
-    .option('--fetch-model', 'download the configured embedding model into the local cache (explicit bootstrap — the only network path)', false)
     .option('--full', 'force re-embedding of every doc, ignoring the hash guard', false)
-    .action(async (repo: string, opts: { db: string; fetchModel: boolean; full: boolean }) => {
+    .addOption(new Option('--fetch-model', 'removed in 0.4.0: use deepindex semantic setup').hideHelp())
+    .action(async (repo: string, opts: { db: string; fetchModel?: boolean; full: boolean }) => {
+      if (opts.fetchModel) {
+        console.error(
+          'deepindex embed: --fetch-model was removed in 0.4.0 — run `deepindex semantic setup` to fetch the model'
+        );
+        process.exit(2);
+      }
       const repoPath = resolve(repo);
       if (!existsSync(repoPath)) {
         console.error(`deepindex embed: repository not found: ${repoPath}`);
         process.exit(2);
-      }
-      // --fetch-model bootstrap (D-23): download via fetchModel (THE network
-      // path — loadRealEmbedder's cache gate cannot download), then verify
-      // loadability once. Resolves the model from the SAME [semantic] config
-      // the embed run will use, so the fetched model is the embedded model.
-      if (opts.fetchModel) {
-        const cfg = loadSemanticConfig(repoPath);
-        const model = resolveModelName(cfg);
-        // Issue #6: a configured local export IS the model. Downloading anyway would
-        // be the one network call an air-gapped setup cannot make, so stop here.
-        if (cfg.modelPath) {
-          const check = checkModelPath(cfg.modelPath);
-          if (check.ok) {
-            console.log(`model_path ${check.dir} set — skipping download`);
-            return;
-          }
-          console.error(`deepindex embed: ${check.message}`);
-          // The caller explicitly asked for the model; a configuration that says it lives
-          // elsewhere and is wrong is a usage error, not a graceful degradation. Exit 0 here told
-          // CI the bootstrap had succeeded.
-          process.exit(2);
-        }
-        try {
-          await fetchModel(model);
-          await loadRealEmbedder(model);
-          console.log(`fetched model ${model} → cache ${modelCacheDir()}`);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          // Degradation posture (RSK-4): a failed fetch is a warning, not a
-          // crash — lexical behaviour is fully functional without embeddings.
-          if (err instanceof SemanticUnavailableError) {
-            console.error(`deepindex embed: ${message}`);
-            process.exit(0);
-          }
-          console.error(`deepindex embed: ${message}`);
-          process.exit(1);
-        }
       }
       const dbPath = resolve(opts.db);
       if (!existsSync(dbPath)) {
@@ -834,7 +795,7 @@ program
       const db = initDb(dbPath);
       try {
         // NO explicit model: embed()'s config-aware default re-derives the
-        // same name from the same [semantic] config that --fetch-model warmed.
+        // same name from the same [semantic] config.
         const res = await embed(db, { rootDir: repoPath, full: opts.full });
         console.log(`embedded ${res.embedded}, skipped ${res.skipped} (model ${res.model})`);
       } catch (err) {

@@ -23,7 +23,7 @@ function runCli(args: string[], cwd: string): Promise<{ code: number | null; std
 /**
  * Offline model path (#6) and the checksum verification path (#14).
  *
- * #6: semantic search needs a model that `embed --fetch-model` downloads from
+ * #6: semantic search needs a model that `deepindex semantic setup` downloads from
  * HuggingFace. In an air-gapped or egress-restricted environment there was no way to
  * point the embedder at a local export, short of editing source. `[semantic] model_path`
  * plus `DEEPINDEX_MODEL_PATH` close that, and the load path must then make no network
@@ -290,15 +290,15 @@ describe('DI-04 checksum verification', () => {
   });
 });
 
-describe('--fetch-model against a broken model_path', () => {
+describe('semantic setup against a broken model_path', () => {
   it('must not report success: the caller asked for the model and the config points elsewhere', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'deepindex-fetch-model-path-'));
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-setup-model-path-'));
     try {
       writeFileSync(
         join(dir, '.deepindex.toml'),
         `[semantic]\nenabled = true\nmodel_path = "${join(dir, 'nowhere')}"\n`
       );
-      const r = await runCli(['embed', dir, '--fetch-model', '--db', join(dir, '.db')], dir);
+      const r = await runCli(['semantic', 'setup', dir, '--db', join(dir, '.db')], dir);
       // Exit 0 here told CI the bootstrap succeeded while nothing was fetched or loadable.
       expect(r.code).toBe(2);
       expect(r.stderr).toMatch(/model_path .* not found/);

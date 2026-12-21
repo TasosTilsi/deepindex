@@ -269,7 +269,7 @@ describe('hooks: auto-embed gate (REVIEW finding 1)', () => {
   // "Model uncached" must be a property of the test, not of the machine that
   // runs it. The step-3 gate keys off hasCachedModel(), which resolves
   // DEEPINDEX_MODEL_CACHE_DIR; unpinned, a developer who has run
-  // `deepindex embed --fetch-model` opens the gate, the `vi.fn()` loader (no
+  // `deepindex semantic setup` opens the gate, the `vi.fn()` loader (no
   // implementation) returns undefined, and the suite goes red for a local-state
   // reason. The chain describe above pins the same variable for the opposite
   // case; this pins it empty.
