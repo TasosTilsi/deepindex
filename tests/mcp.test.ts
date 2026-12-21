@@ -38,8 +38,13 @@ describe('mcp', () => {
   let db: Database.Database;
   let tmpDir: string;
   let FIXTURE: string;
+  let savedTools: string | undefined;
 
   beforeAll(() => {
+    // This suite exercises the pre-0.4.0 menu: the symbol and entity tools are
+    // behind DEEPINDEX_MCP_TOOLS now, and `mcp-surface.test.ts` owns the default.
+    savedTools = process.env.DEEPINDEX_MCP_TOOLS;
+    process.env.DEEPINDEX_MCP_TOOLS = 'all';
     tmpDir = mkdtempSync(join(tmpdir(), 'deepindex-mcp-'));
     db = initDb(join(tmpDir, 'test.db'));
     FIXTURE = createGitFixture();
@@ -47,6 +52,8 @@ describe('mcp', () => {
   });
 
   afterAll(() => {
+    if (savedTools === undefined) delete process.env.DEEPINDEX_MCP_TOOLS;
+    else process.env.DEEPINDEX_MCP_TOOLS = savedTools;
     closeDb();
     rmSync(tmpDir, { recursive: true, force: true });
     rmSync(FIXTURE, { recursive: true, force: true });
@@ -224,23 +231,16 @@ describe('mcp', () => {
   // Docs correction (#23.10): the server is read-only, but its query handlers do
   // run an incremental git-sync first. The instructions a client receives must
   // say both, or a user may reasonably believe the tool mutates the repo.
-  it('instructions describe read-only tools with sync-on-read of index metadata', async () => {
+  it('instructions name recall as the entry point and how to restore the menu', async () => {
     await withMcpClient('instructions-test', async (client) => {
       const instructions = client.getInstructions() ?? '';
       expect(instructions).toMatch(/read-only/i);
       expect(instructions).toMatch(/sync/i);
       expect(instructions).toMatch(/index metadata/i);
-      // v0.4.0 symbol intelligence guidance is discoverable from the handshake.
-      for (const name of [
-        'find_symbol',
-        'find_usages',
-        'call_graph',
-        'impact',
-        'explain_symbol',
-        'symbol_history',
-      ]) {
-        expect(instructions).toContain(name);
-      }
+      // 0.4.0: the handshake points at the one default tool and at the escape
+      // hatch that restores the previous menu.
+      expect(instructions).toContain('deepindex_recall');
+      expect(instructions).toContain('DEEPINDEX_MCP_TOOLS');
     });
   });
 

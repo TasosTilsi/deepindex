@@ -38,6 +38,10 @@ Existing `retrieve`, `search` text output, MCP, and dashboard shapes stay backwa
 new fields are additive. The 0.4.0 semantic CLI intentionally breaks three flags and the search
 JSON shape — see [Semantic mode](#semantic-mode) and the CHANGELOG migration table.
 
+One MCP change does break clients that call the old menu directly: **only `deepindex_recall` is
+listed by default**. Nothing was removed — set `DEEPINDEX_MCP_TOOLS` to a comma-separated list
+of the old tool names, or to `all`, to restore them (see [MCP Server](#mcp-server)).
+
 The older note about import classification still applies if you jump from a pre-0.3.5 store:
 that fix is also covered by the forced re-parse above, so no separate `--rebuild` is required.
 
@@ -503,7 +507,24 @@ deepindex mcp serve
 deepindex mcp install
 ```
 
-The MCP server exposes **13 read-only tools**.
+The MCP server lists **one read-only tool by default**: `deepindex_recall`. One call returns
+matched symbols with line-numbered source, the call paths between them, blast radius and
+affected tests, and the decisions, bug fixes, patterns and requirements tied to them, fitted to
+a token budget (`{ task, maxTokens?, path? }`). `coverage` reports what was searched, the
+confidence, the approximate `usedTokens`, and what the budget cut (`dropped`). `fallback`
+appears only when nothing matched.
+
+The previous menu stays implemented and comes back through `DEEPINDEX_MCP_TOOLS`:
+
+```bash
+# Restore the full 14-tool menu
+DEEPINDEX_MCP_TOOLS=all deepindex mcp serve
+
+# Restore only the named tools (deepindex_recall is always listed)
+DEEPINDEX_MCP_TOOLS=find_symbol,explain_symbol deepindex mcp serve
+```
+
+The tools behind `DEEPINDEX_MCP_TOOLS`:
 
 | Tool | Purpose |
 |------|---------|
@@ -596,12 +617,38 @@ Two guarantees worth knowing:
 
 | Harness | What's installed |
 |---------|------------------|
-| Claude Code | root `.mcp.json` — MCP server + `.claude/settings.json` — 4 hooks (SessionStart, UserPromptSubmit, PostToolUse, SessionEnd) |
-| Codex | `.codex/hooks.json` (4 hooks) + `.codex/config.toml` (MCP) |
+| Claude Code | root `.mcp.json` — MCP server + `.claude/settings.json` — 4 hooks (SessionStart, UserPromptSubmit, PreToolUse, SessionEnd) |
+| Codex | `.codex/hooks.json` (3 hooks — no tool interception) + `.codex/config.toml` (MCP) |
 | OpenCode | root `opencode.json` — `mcp.deepindex` entry + `.opencode/plugins/deepindex/index.ts` (event plugin) |
 | DeepSeek Harness | `~/.dsh/cordis.patch.yml` — `dsh-mcp-client` entry |
 
 Every generated command is pinned `npx -y deepindex@<version>` (version read from package.json at install time) — safe for pinned-npx consumers; a bare `deepindex` command would assume a global install.
+
+The Claude Code hooks are:
+
+| Hook | Behavior |
+|------|----------|
+| `SessionStart` | git sync, incremental re-index, staleness-gated embedding, deterministic repair, inside `[hooks] session_budget_ms` |
+| `UserPromptSubmit` | one line: `deepindex: index <age>, health <n>, recall available` — no retrieval, no file list |
+| `PreToolUse` | advisory nudge for `Grep`, `Glob`, and `Bash(grep|rg|find|fd *)`: counts only, never a permission decision, silent without a store or below `health.repair_below`, one nudge per session and normalized query. `DEEPINDEX_GATE=off` disables it |
+| `SessionEnd` | async session summary |
+
+`PostToolUse` is retired from every harness in 0.4.0 (it spawned an npx process per tool call and
+wrote a log nothing read); the module stays in the tree, unwired, for one release.
+
+### Claude Code plugin
+
+Claude Code can also install DeepIndex as a plugin, which adds the same pinned MCP server, the
+hooks above, and a skill that says to call `deepindex_recall` before the first search:
+
+```bash
+claude plugin marketplace add TasosTilsi/deepindex
+claude plugin install deepindex@deepindex
+```
+
+The plugin lives under `plugin/`; its hook commands and pinned version are tested against what
+`deepindex install` writes. Codex, OpenCode and DeepSeek Harness stay on `deepindex install`
+and are documented as skill-only, with no tool interception claimed.
 
 ## Watcher
 

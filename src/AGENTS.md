@@ -17,6 +17,7 @@ Framework source. Turns a repository into an indexed, queryable, self-repairing 
 | `graph/analysis.ts` | Impact, tests-for, dead code, cycles, hotspots, architecture, co-change, similar symbols |
 | `git/history.ts` | Symbol/file history with exact-vs-file-level confidence and entity/requirement links |
 | `explain.ts` | Composite budgeted answer built on query + analysis + history |
+| `recall.ts` | Task-scoped composite: symbols, line-numbered source, call paths, blast radius, knowledge fusion, same token accounting as `explain` |
 | `graph/` | SQLite schema + parse/build/query/resolve (see `graph/AGENTS.md`) |
 | `cache.ts` | Fingerprinted content cache with LRU-by-last-access eviction |
 | `fingerprint.ts` | Content hashing (sha256) + confidence-weighted fingerprint |
@@ -33,7 +34,7 @@ Framework source. Turns a repository into an indexed, queryable, self-repairing 
 |-----------|---------|
 | `graph/` | Graph subsystem — DB schema, tree-sitter parsing, graph build, reference extraction/resolution, BFS query, import resolution (see `graph/AGENTS.md`) |
 | `git/` | Git-history knowledge graph — walker, extract, indexer, search, sanitize, symbol/file history |
-| `mcp/` | MCP stdio server (13 read-only tools, sync-on-read) + install |
+| `mcp/` | MCP stdio server (`deepindex_recall` default; 13 more with `DEEPINDEX_MCP_TOOLS`, sync-on-read) + install |
 | `dashboard/` | Read-only dashboard API endpoints (`/api/symbols/search`, `/api/symbol`, `/api/impact`, `/api/history`, `/api/architecture`, `/api/hotspots`, …) |
 | `semantic/` | Optional local embeddings + hybrid search (degrades to lexical) |
 

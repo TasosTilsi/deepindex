@@ -21,8 +21,9 @@ Self-healing, token-efficient context engineering framework for AI coding harnes
 |-----------|---------|
 | `src/` | Framework source — graph, cache, health, retrieve, repair, reflect, watcher, serve, adapter, git, mcp, hooks, install, registry, dashboard (see `src/AGENTS.md`) |
 | `src/git/` | Git-history knowledge graph — walker, extract, indexer, search, sanitize |
-| `src/mcp/` | MCP server (stdio, 13 read-only tools) + additive install |
-| `src/hooks/` | 4 Claude Code hooks (session-start, user-prompt-submit, post-tool-use, session-end) |
+| `src/mcp/` | MCP server (stdio; `deepindex_recall` listed by default, 13 more behind `DEEPINDEX_MCP_TOOLS`) + additive install |
+| `src/hooks/` | Claude Code hooks (session-start, user-prompt-submit, pre-tool-use advisory gate, session-end; post-tool-use unwired) |
+| `.claude-plugin/`, `plugin/` | Claude Code plugin marketplace entry + plugin (manifest, pinned MCP server, hooks, skill) |
 | `src/dashboard/` | Read-only dashboard API endpoints |
 | `tests/` | Vitest unit suites, one per src module (see `tests/AGENTS.md`) |
 | `scripts/` | Standalone self-check scripts (see `scripts/AGENTS.md`) |

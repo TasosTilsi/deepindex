@@ -34,8 +34,8 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 | **Retrieval** | Hybrid semantic ranking (vector KNN + FTS5 + graph proximity) with lexical fallback, on by default after `deepindex install`; TF-IDF + graph proximity for `retrieve`. |
 | **Repair** | 4-stage pipeline: rebuild → cache invalidate → git-history probe → optional LLM. |
 | **Requirements traceability** | `@req` code annotations linked to requirements; coverage reports. |
-| **MCP server** | 13 read-only tools over the merged store (stdio, stderr-only logging). |
-| **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session start sync, prompt injection, tool-use capture, session summary. |
+| **MCP server** | `deepindex_recall` listed by default (13 more with `DEEPINDEX_MCP_TOOLS`), over the merged store; stdio, stderr-only logging. |
+| **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session start sync, one-line prompt health, advisory pre-search nudge (Claude Code), session summary. |
 | **Web dashboard** | Read-only React dashboard visualizing the whole index + knowledge graphs. |
 
 ---

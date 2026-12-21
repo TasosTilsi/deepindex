@@ -44,7 +44,7 @@ The system is built around a **single SQLite database** (schema v12) that holds 
 | **CLI** | `deepindex` — all verbs (index, retrieve, health, signal, repair, serve, watch, search, mcp, install; code-intelligence verbs `find`/`usages`/`callers`/`callees`/`impact`/`explain`/`history`/`analyze`; `git-index`/`git-sync`/`sync-requirements`/`check-req-coverage`/`build-graph` and the data-flow verbs are hidden helpers — see USAGE). |
 | **HTTP server** | `deepindex serve` — POST `/context` (adapter), GET `/api/*` (dashboard), GET `/` (dashboard static). |
 | **Adapter** | Pure-function `adaptClaudeCode` — returns merged context (symbols + data-flow + entities). |
-| **MCP server** | 13 read-only tools over the merged store (stdio, stderr-only logging, sync-on-read). |
+| **MCP server** | MCP server over the merged store (stdio, stderr-only logging, sync-on-read): `deepindex_recall` is the one tool listed by default, the other 13 come back with `DEEPINDEX_MCP_TOOLS=all`. |
 | **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session lifecycle integration. |
 | **Dashboard** | React + Vite read-only web dashboard (9 views, including an Architecture view and a symbol detail panel opened from Search). |
 

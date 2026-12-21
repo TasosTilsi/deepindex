@@ -418,6 +418,10 @@ export function recall(
       dropped.paths =
         paths.callPaths.length + paths.impact.length + paths.tests.length;
       delete result.paths;
+    } else if (section === 'source') {
+      // The section may already carry unreadable-span drops; report the total.
+      dropped.source = (dropped.source ?? 0) + source.groups.length;
+      delete result.source;
     } else {
       dropped[section] = (value as readonly unknown[]).length;
       delete result[section];

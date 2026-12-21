@@ -10,6 +10,7 @@ Standalone operational scripts — end-to-end smoke checks and self-checks that 
 | File | Description |
 |------|-------------|
 | `selfcheck-phase2.mjs` | Phase-2 E2E: builds `fixtures/sample-repo`, prints getHealth/retrieve/repair output, records a vitest signal and re-prints health |
+| `measure-recall.ts` | Deterministic arm-vs-arm measurement: two-step `find_symbol`+`explain_symbol` against one `deepindex_recall`, plus the `tools/list` payload size for the default and full surfaces. Usage: `tsx scripts/measure-recall.ts <repo> <db> [runs]` |
 
 ## Subdirectories
 None.

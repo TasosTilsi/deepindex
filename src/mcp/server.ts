@@ -90,31 +90,80 @@ function registerReadTool<S extends ReadToolSchema>(
   );
 }
 
-/** Create the MCP server with 14 read-only tools registered. */
+/** The one tool listed by default in 0.4.0. */
+const DEFAULT_LISTED_TOOLS = ['deepindex_recall'] as const;
+
+/** The other 13, re-enableable by name or with `DEEPINDEX_MCP_TOOLS=all`. */
+const OPTIONAL_TOOLS = [
+  'search_knowledge',
+  'semantic_search',
+  'get_entity',
+  'get_backlinks',
+  'get_decisions',
+  'get_bugs',
+  'get_patterns',
+  'find_symbol',
+  'find_usages',
+  'call_graph',
+  'impact',
+  'explain_symbol',
+  'symbol_history',
+] as const;
+
+/**
+ * Which tools this server lists. `deepindex_recall` is always listed; the other
+ * 13 come back from `DEEPINDEX_MCP_TOOLS` (comma-separated names, or `all`).
+ * Unknown names are ignored rather than failing the server.
+ */
+export function listedToolNames(env = process.env.DEEPINDEX_MCP_TOOLS): Set<string> {
+  const listed = new Set<string>(DEFAULT_LISTED_TOOLS);
+  const requested = (env ?? '').trim();
+  if (requested === '') return listed;
+  if (requested.toLowerCase() === 'all') {
+    for (const name of OPTIONAL_TOOLS) listed.add(name);
+    return listed;
+  }
+  for (const raw of requested.split(',')) {
+    const name = raw.trim();
+    if ((OPTIONAL_TOOLS as readonly string[]).includes(name)) listed.add(name);
+  }
+  return listed;
+}
+
+/** Create the MCP server with the listed read-only tools registered. */
 export function createMcpServer(db: Database.Database): McpServer {
+  const listed = listedToolNames();
   const server = new McpServer(
     // N-01: serverInfo must report the real package version (was a stale
     // hardcoded '0.1.0' literal while --version already read package.json).
     { name: 'deepindex', version: readVersion() },
     {
       instructions:
-        'deepindex is an engineering knowledge graph built from this repository. ' +
-        'All tools are read-only: they never modify the working tree, git history, or remotes. ' +
-        'A query tool may first run an incremental git sync, which updates only DeepIndex ' +
-        'index metadata (commits, entities, backlinks) in its local SQLite store. ' +
-        'Use search_knowledge for keyword search, semantic_search for hybrid semantic ' +
-        '(RRF-fused vector + lexical + file) search, get_decisions/get_bugs/get_patterns to browse by category, ' +
-        'get_entity to fetch details by UUID or name, and get_backlinks to explore relationships. ' +
-        'For code intelligence, use find_symbol to locate declarations, find_usages for resolved ' +
-        'references, call_graph for direct callers/callees, impact for blast radius, explain_symbol ' +
-        'for a budgeted composite answer, and symbol_history for symbol or file commit timelines. ' +
-        'These code-intelligence tools are read-only too, and each may sync index metadata on read. ' +
-        'All responses are JSON.',
+        'deepindex is an engineering knowledge graph built from this repository. All tools are ' +
+        'read-only and never modify the working tree, git history, or remotes; a query may first ' +
+        'run an incremental git sync that updates only DeepIndex metadata in its local SQLite ' +
+        'store. Call deepindex_recall({ task }) first for any code question: one call returns ' +
+        'matched symbols with line-numbered source, call paths, blast radius, affected tests, and ' +
+        'the decisions, bug fixes, patterns and requirements tied to them. The other 13 tools are ' +
+        'unlisted by default; set DEEPINDEX_MCP_TOOLS to a comma-separated list of tool names, or ' +
+        'to "all", to restore the previous menu. All responses are JSON.',
     }
   );
 
-  registerReadTool(
-    server,
+  /** Register only when this server lists the tool (0.4.0 surface flip). */
+  const register = <S extends ReadToolSchema>(
+    name: string,
+    title: string,
+    description: string,
+    inputSchema: S,
+    handler: (args: ReadToolArgs<S>) => unknown | Promise<unknown>
+  ): void => {
+    if (!listed.has(name)) return;
+    registerReadTool(server, name, title, description, inputSchema, handler);
+  };
+
+  // Always listed: it is the entry point the instructions name.
+  register(
     'deepindex_recall',
     'Recall task context',
     'One task-scoped call: matched symbols, verbatim line-numbered source, call paths, ' +
@@ -124,8 +173,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => recallTool(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'search_knowledge',
     'Search knowledge',
     'Full-text search across entity names and content (FTS5).',
@@ -136,8 +184,7 @@ export function createMcpServer(db: Database.Database): McpServer {
   // Additive 7th read-only tool (SRSR-02): hybrid RRF ranking over FTS5 +
   // vec KNN + file retrieval; degrades to lexical FTS5 when embeddings are
   // unavailable (SRSR-03). Handler is async — the embedder contract is async.
-  registerReadTool(
-    server,
+  register(
     'semantic_search',
     'Semantic search',
     'Hybrid semantic search: fuses FTS5, vector KNN and file-level retrieval by RRF. ' +
@@ -147,8 +194,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     async (args) => semanticSearch(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'get_entity',
     'Get entity',
     'Fetch a single entity by UUID or exact name, with linked symbols + data-flow.',
@@ -156,8 +202,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => getEntity(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'get_backlinks',
     'Get backlinks',
     'Traverse entity relationships (multi-hop with cycle guard).',
@@ -165,8 +210,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => getBacklinks(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'get_decisions',
     'Get decisions',
     'List decision entities.',
@@ -174,8 +218,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => getDecisions(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'get_bugs',
     'Get bugs',
     'List bug_fix entities.',
@@ -183,8 +226,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => getBugs(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'get_patterns',
     'Get patterns',
     'List pattern entities.',
@@ -194,8 +236,7 @@ export function createMcpServer(db: Database.Database): McpServer {
 
   // v0.4.0 symbol intelligence: six additive read-only tools. Every handler
   // syncs index metadata first (DI-06) and bounds its response.
-  registerReadTool(
-    server,
+  register(
     'find_symbol',
     'Find symbol',
     'Find symbol declarations by name or substring, ranked and bounded.',
@@ -203,8 +244,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => findSymbol(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'find_usages',
     'Find usages',
     'Resolved occurrences of one symbol, with paging, kind filtering and an optional ' +
@@ -213,8 +253,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => findUsages(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'call_graph',
     'Call graph',
     'Direct callers and/or callees of one symbol. Ambiguous or unknown targets return ' +
@@ -223,8 +262,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => callGraph(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'impact',
     'Impact analysis',
     'Blast radius for one symbol: direct/transitive callers, affected files and tests, ' +
@@ -233,8 +271,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => impactTool(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'explain_symbol',
     'Explain symbol',
     'Composite explanation of one symbol: definitions, usages, call graph, impact, ' +
@@ -243,8 +280,7 @@ export function createMcpServer(db: Database.Database): McpServer {
     (args) => explainSymbol(db, args)
   );
 
-  registerReadTool(
-    server,
+  register(
     'symbol_history',
     'Symbol history',
     'Commit timeline for a symbol, or commit history for a file path. Requires exactly ' +

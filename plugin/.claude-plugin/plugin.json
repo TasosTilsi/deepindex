@@ -1,0 +1,14 @@
+{
+  "name": "deepindex",
+  "version": "0.4.0",
+  "description": "One task-scoped call for code context: matched symbols with line-numbered source, call paths, blast radius, affected tests, and the decisions, bug fixes, patterns and requirements tied to them.",
+  "author": {
+    "name": "Tasos Tilsi"
+  },
+  "homepage": "https://github.com/TasosTilsi/deepindex",
+  "repository": "https://github.com/TasosTilsi/deepindex",
+  "license": "MIT",
+  "keywords": ["code-intelligence", "context", "mcp", "code-graph"],
+  "hooks": "./hooks/hooks.json",
+  "mcpServers": "./.mcp.json"
+}

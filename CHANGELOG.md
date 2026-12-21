@@ -75,6 +75,35 @@ substantially faster. Also ships the post-0.3.4 fixes (#3–#17), the pre-releas
 - **Public API** — `src/index.ts` exports the query, analysis, history, and explain surface and
   its types. `tests/cross-surface.test.ts` proves CLI, MCP, dashboard, and library agreement.
 
+### Added — task-scoped recall surface, advisory gate and Claude Code plugin
+
+**MCP surface.** `deepindex_recall` is now the single tool listed by default: one call returns
+matched symbols with verbatim line-numbered source, the call paths between them, blast radius
+and affected tests, and the decisions, bug fixes, patterns and requirements tied to them. The
+previous tool set remains available with `DEEPINDEX_MCP_TOOLS=all`; a comma-separated list
+restores only the named tools. The 14-tool `tools/list` payload costs about 2,066 tokens; the
+default one-tool payload about 182 (measured, `scripts/measure-recall.ts`).
+
+**Claude Code gate.** A `PreToolUse` hook now adds a one-line note when a Grep, Glob or
+grep-like Bash call (`grep`, `rg`, `find`, `fd`) could have been answered by
+`deepindex_recall`. It emits `hookSpecificOutput.additionalContext` only, exits 0 on every
+path, and never sets `permissionDecision`, so a stale or empty index cannot block a tool. It is
+silent without a store or below `health.repair_below`, and nudges once per session and
+normalized query. Disable with `DEEPINDEX_GATE=off`.
+
+**Hook cleanup.** The per-tool-call `PostToolUse` hook no longer ships: it spawned an npx process
+on every tool call and its log had no reader. The module stays in the tree, unwired, for one
+release. `UserPromptSubmit` now emits a single freshness and health line
+(`deepindex: index <age>, health <n>, recall available`) instead of a file pointer list.
+
+**Claude Code plugin.** `claude plugin marketplace add TasosTilsi/deepindex` then
+`claude plugin install deepindex@deepindex` installs the same pinned MCP server, the surviving
+hooks, and a skill that says to call `deepindex_recall` before the first search. `deepindex
+install` continues to cover Codex, OpenCode and DeepSeek Harness, which stay skill-only.
+
+**Measured.** The arm-against-arm run on three local repositories is recorded in
+`docs/release/0.4.0-recall-measurement.md`.
+
 ### Breaking changes — semantic default-on and the streamlined CLI
 
 Semantic search is now the default experience, and the bootstrap/mode flags were collapsed.

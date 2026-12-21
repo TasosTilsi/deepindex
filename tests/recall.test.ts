@@ -167,32 +167,17 @@ describe('recall: knowledge fusion and budget accounting', () => {
 });
 
 describe('recall: MCP surface', () => {
-  it('registers deepindex_recall in addition to the existing 13 tools', () => {
+  it('lists deepindex_recall as the only default tool', () => {
     const db = initDb(join(mkdtempSync(join(tmpdir(), 'deepindex-recall-mcp-')), 'mcp.db'));
     try {
+      const saved = process.env.DEEPINDEX_MCP_TOOLS;
+      delete process.env.DEEPINDEX_MCP_TOOLS;
       const server = createMcpServer(db);
       const names = Object.keys(
         (server as unknown as { _registeredTools: Record<string, unknown> })._registeredTools
       );
-      expect(names).toContain('deepindex_recall');
-      expect(names).toHaveLength(14);
-      for (const name of [
-        'search_knowledge',
-        'semantic_search',
-        'get_entity',
-        'get_backlinks',
-        'get_decisions',
-        'get_bugs',
-        'get_patterns',
-        'find_symbol',
-        'find_usages',
-        'call_graph',
-        'impact',
-        'explain_symbol',
-        'symbol_history',
-      ]) {
-        expect(names).toContain(name);
-      }
+      expect(names).toEqual(['deepindex_recall']);
+      if (saved !== undefined) process.env.DEEPINDEX_MCP_TOOLS = saved;
     } finally {
       db.close();
     }

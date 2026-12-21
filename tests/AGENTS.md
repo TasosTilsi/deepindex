@@ -15,6 +15,10 @@ Vitest unit suites. One test file per src module, exercising parse/build/query, 
 | `graph-query.test.ts`, `graph-queries.test.ts`, `graph-analysis.test.ts` | Target resolution, paging, usages/callers/callees, impact/tests/dead-code/cycles/hotspots/architecture |
 | `git-history.test.ts` | Exact span vs file-level history, shallow/dirty degradation, linked entities |
 | `explain.test.ts` | Section order, budget truncation, skeleton semantics, snippets |
+| `recall.test.ts` | Task-scoped recall: golden output on `fixtures/sample-repo`, knowledge fusion, budget parity with `explain`, default MCP registration |
+| `pre-tool-use.test.ts` | Advisory gate table: no store, healthy, below floor, repeat, malformed, disabled; exact `hookSpecificOutput` shape and no `permissionDecision` |
+| `mcp-surface.test.ts` | Default one-tool surface, `DEEPINDEX_MCP_TOOLS` list/all, shrunken instructions |
+| `plugin.test.ts` | Claude Code plugin: marketplace/manifest/MCP/hooks parse, hook commands match `install.ts`, version matches `package.json` |
 | `cross-surface.test.ts` | CLI ↔ MCP ↔ dashboard ↔ library agreement and determinism on one temp-indexed repo |
 | `cache.test.ts` | cacheSet/Get/Delete/Stats, version bumping, eviction |
 | `fingerprint.test.ts` | sha256 + fingerprint confidence computation |
