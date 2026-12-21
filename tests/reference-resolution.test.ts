@@ -940,10 +940,10 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('b.ts', 'helper').confidence).toBe('exact');
     expect(repo.referenceEdgeCount()).toBe(1);
 
-    // `helper` is no longer exported from the imported file, and a second
-    // unexported definition makes the global fallback ambiguous too.
-    repo.write('a.ts', 'function helper() { return 1; }\n');
-    repo.write('c.ts', 'function helper() { return 2; }\n');
+    // `helper` disappears from the imported file. A same-named definition elsewhere must not
+    // be picked up: the named import is proof only for what its target file still declares.
+    repo.write('a.ts', 'export const other = 1;\n');
+    repo.write('c.ts', 'export function helper() { return 2; }\n');
     await buildGraph(repo.db, repo.dir);
 
     const ref = repo.ref('b.ts', 'helper');
@@ -1705,6 +1705,167 @@ describe('deterministic reference resolution', () => {
 
     expect(bindingsForCaller()).toEqual([]);
     expect(repo.ref('a.ts', 'helper')).toMatchObject({ confidence: 'exact' });
+  });
+});
+
+describe('named-import proofs (v12)', () => {
+  it('never claims exact for a name the named import did not introduce (C1)', async () => {
+    const repo = await makeRepo({
+      'lib.ts': [
+        'export function helper() { return 1; }',
+        'export function other() { return 2; }',
+      ].join('\n'),
+      'use.ts':
+        "import { other } from './lib.js';\n" +
+        'export function f() { return helper(); }\n',
+    });
+
+    const helper = repo.symbolId('lib.ts', 'helper');
+    const ref = repo.ref('use.ts', 'helper');
+    expect(ref.confidence).not.toBe('exact');
+    // The global-unique fallback may still find the only exported `helper`, heuristically.
+    expect(ref.target).toBe(helper);
+    expect(ref.confidence).toBe('heuristic');
+  });
+
+  it('claims exact for an aliased named import', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export function helper() { return 1; }\n',
+      'use.ts':
+        "import { helper as h } from './lib.js';\n" +
+        'export function f() { return h(); }\n',
+    });
+    const helper = repo.symbolId('lib.ts', 'helper');
+    expect(repo.ref('use.ts', 'h')).toMatchObject({ target: helper, confidence: 'exact' });
+  });
+
+  it('leaves a bare default-import call unresolved', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export default function make() { return 1; }\n',
+      'use.ts':
+        "import make from './lib.js';\n" + 'export function f() { return make(); }\n',
+    });
+    expect(repo.ref('use.ts', 'make')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
+  it('claims exact for a Python from-import name', async () => {
+    const repo = await makeRepo({
+      'lib.py': 'def helper():\n    return 1\n',
+      'use.py': 'from lib import helper\n\n\ndef caller():\n    return helper()\n',
+    });
+    const helper = repo.symbolId('lib.py', 'helper');
+    expect(repo.ref('use.py', 'helper')).toMatchObject({ target: helper, confidence: 'exact' });
+  });
+
+  it('claims exact for a Java static import member', async () => {
+    const repo = await makeRepo({
+      'pkg/C.java': [
+        'package pkg;',
+        'public class C {',
+        '  public static int member() { return 1; }',
+        '}',
+      ].join('\n'),
+      'App.java': [
+        'import static pkg.C.member;',
+        'public class App {',
+        '  public int f() { return member(); }',
+        '}',
+      ].join('\n'),
+    });
+    const member = repo.symbolId('pkg/C.java', 'member');
+    expect(repo.ref('App.java', 'member')).toMatchObject({
+      target: member,
+      confidence: 'exact',
+    });
+  });
+
+  it('claims exact for a Java class import used as a type', async () => {
+    const repo = await makeRepo({
+      'pkg/C.java': 'package pkg;\npublic class C {}\n',
+      'App.java': 'import pkg.C;\npublic class App { C field; }\n',
+    });
+    const type = repo.symbolId('pkg/C.java', 'C');
+    expect(repo.ref('App.java', 'C')).toMatchObject({ target: type, confidence: 'exact' });
+  });
+
+  it('claims exact for a Rust use-list item and its alias', async () => {
+    const repo = await makeRepo({
+      'src/lib.rs': [
+        'pub fn helper() -> i32 { 1 }',
+        'pub fn other() -> i32 { 2 }',
+      ].join('\n'),
+      'src/use.rs': [
+        'use crate::lib::{helper, other as o};',
+        'fn caller() -> i32 { helper() + o() }',
+      ].join('\n'),
+    });
+    const helper = repo.symbolId('src/lib.rs', 'helper');
+    const other = repo.symbolId('src/lib.rs', 'other');
+    expect(repo.ref('src/use.rs', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+    expect(repo.ref('src/use.rs', 'o')).toMatchObject({ target: other, confidence: 'exact' });
+  });
+
+  it('claims exact for a private Rust item imported by name', async () => {
+    const repo = await makeRepo({
+      'src/lib.rs': 'fn hidden() -> i32 { 1 }\n',
+      'src/use.rs': 'use crate::lib::hidden;\nfn caller() -> i32 { hidden() }\n',
+    });
+    const hidden = repo.symbolId('src/lib.rs', 'hidden');
+    expect(repo.ref('src/use.rs', 'hidden')).toMatchObject({
+      target: hidden,
+      confidence: 'exact',
+    });
+  });
+
+  it('keeps a Rust module use a namespace alias, not a named proof', async () => {
+    const repo = await makeRepo({
+      'src/use/lib.rs': 'pub fn helper() -> i32 { 1 }\n',
+      'src/use.rs': 'use self::lib;\nfn caller() -> i32 { lib::helper() }\n',
+    });
+    const helper = repo.symbolId('src/use/lib.rs', 'helper');
+    expect(repo.ref('src/use.rs', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+    const binding = repo.db
+      .prepare(
+        `SELECT imported_name FROM import_bindings
+          WHERE file_id = ? AND local_name = 'lib'`
+      )
+      .get(repo.fileId('src/use.rs')) as { imported_name: string | null } | undefined;
+    expect(binding).toEqual({ imported_name: null });
+  });
+
+  it('does not create a bare-name Go proof from a package import', async () => {
+    const repo = await makeRepo({
+      'go.mod': 'module example.com/mod\n\ngo 1.22\n',
+      'lib/lib.go': 'package lib\n\nfunc Helper() int { return 1 }\n',
+      'use/use.go': [
+        'package use',
+        '',
+        'import "example.com/mod/lib"',
+        '',
+        'func Caller() int { return Helper() }',
+        '',
+      ].join('\n'),
+    });
+    // Go imports bind a package qualifier, never a bare name: the reference may fall back to
+    // the global-unique heuristic but must never be claimed exact.
+    const ref = repo.ref('use/use.go', 'Helper');
+    expect(ref.confidence).not.toBe('exact');
+    const binding = repo.db
+      .prepare(
+        `SELECT imported_name FROM import_bindings
+          WHERE file_id = ? AND local_name = 'lib'`
+      )
+      .get(repo.fileId('use/use.go')) as { imported_name: string | null } | undefined;
+    expect(binding).toEqual({ imported_name: null });
   });
 });
 

@@ -1,5 +1,6 @@
 import type Database from 'better-sqlite3';
 import type { ParsedBinding, ParsedImportBinding, ParsedReference } from './parse.js';
+import { LANGUAGE_CONFIGS } from '../parser/languages.js';
 import { INTERNAL_SYMBOL_KINDS, NESTED_TYPE_KINDS } from './taxonomy.js';
 
 /** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
@@ -697,6 +698,22 @@ function importBindingKey(fileId: number, localName: string): string {
   return `${fileId}\u0000${localName}`;
 }
 
+/** One named-import proof: the local alias is known to introduce `importedName` from
+ *  `targetFileId`. */
+interface ImportProof {
+  targetFileId: number;
+  importedName: string;
+}
+
+/** Languages whose import extractor records the exact name each import introduces. A missing
+ *  proof in one of these means the import did not introduce the name, so the file-level
+ *  fallback must not claim it. */
+function hasNamedImportBindings(language: string | null | undefined): boolean {
+  return language !== null && language !== undefined
+    ? LANGUAGE_CONFIGS[language]?.namedImportBindings === true
+    : false;
+}
+
 /**
  * Resolve every stored occurrence to a symbol id with an explicit confidence. Runs on
  * every build (not only changed files): an unchanged caller of a symbol added later must
@@ -749,6 +766,31 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
         WHERE target_file_id IS NOT NULL AND imported_name IS NULL`
     )
     .all() as Array<{ file_id: number; local_name: string; target_file_id: number }>;
+  // Named-import proofs (schema v12): the exact name each import introduced. `default` rows
+  // are kept here so a bare use of a default import is refused rather than guessed.
+  const proofRows = db
+    .prepare(
+      `SELECT file_id, local_name, target_file_id, imported_name
+         FROM import_bindings
+        WHERE target_file_id IS NOT NULL AND imported_name IS NOT NULL`
+    )
+    .all() as Array<{
+    file_id: number;
+    local_name: string;
+    target_file_id: number;
+    imported_name: string;
+  }>;
+  const proofs = new Map<string, ImportProof[]>();
+  for (const row of proofRows) {
+    const key = importBindingKey(row.file_id, row.local_name);
+    const list = proofs.get(key);
+    const proof: ImportProof = {
+      targetFileId: row.target_file_id,
+      importedName: row.imported_name,
+    };
+    if (list) list.push(proof);
+    else proofs.set(key, [proof]);
+  }
   // Ref files need not own a symbol (top-level calls), so read languages from `files`
   // rather than deriving them from the symbol rows.
   const fileRows = db.prepare('SELECT id, language FROM files').all() as Array<{
@@ -841,6 +883,31 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     const inNamedFile = namedFiles.get(symbol.file_id);
     if (inNamedFile) inNamedFile.push(symbol);
     else namedFiles.set(symbol.file_id, [symbol]);
+  }
+
+  // Proof candidates: every module-level symbol in a target file PLUS direct type members.
+  // An explicit named import is proof of access, so `exported` is deliberately not required
+  // (that would hide Java static-import members and private Rust items). Local symbols nested
+  // inside a function stay out: an import cannot reach them.
+  const typeMembers = new Set<number>();
+  for (const container of symbols) {
+    if (!NESTED_TYPE_KINDS.has(container.kind)) continue;
+    const list = byFile.get(container.file_id);
+    if (!list) continue;
+    for (const member of directMembersOf(container, list)) typeMembers.add(member.id);
+  }
+  const proofCandidates = new Map<string, Map<number, ResolvedSymbolRow[]>>();
+  for (const symbol of symbols) {
+    if (INTERNAL_SYMBOL_KINDS.has(symbol.kind)) continue;
+    if (nested.has(symbol.id) && !typeMembers.has(symbol.id)) continue;
+    let byFileForName = proofCandidates.get(symbol.name);
+    if (!byFileForName) {
+      byFileForName = new Map();
+      proofCandidates.set(symbol.name, byFileForName);
+    }
+    const inFile = byFileForName.get(symbol.file_id);
+    if (inFile) inFile.push(symbol);
+    else byFileForName.set(symbol.file_id, [symbol]);
   }
 
   const importsByFile = new Map<number, Set<number>>();
@@ -994,21 +1061,42 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
         }
       }
 
-      // 3. Definition in a file this one imports. Cross-file use requires an export.
-      if (imported) {
-        const exported = (exportedByName.get(ref.name) ?? []).filter((symbol) =>
-          imported.has(symbol.file_id)
-        );
-        const compatible = exported.filter((symbol) =>
-          kindCompatibleForExact(ref.kind, symbol.kind)
-        );
-        if (compatible.length === 1 && exported.length === 1) {
-          resolve(ref.id, compatible[0]!.id, 'exact');
-          continue;
+      // 3. Cross-file binding. A named-import proof decides: the name is exact only when the
+      //    import uniquely names ONE target file and ONE imported name, and that file holds
+      //    exactly one compatible symbol with that name. Anything else stays unresolved —
+      //    never falling through to "some export of some imported file", which is how a call
+      //    could be claimed exact for a name the import never introduced (the C1 fix).
+      const proof = proofs.get(importBindingKey(ref.file_id, ref.name));
+      if (proof) {
+        if (proof.length === 1 && proof[0]!.importedName !== 'default') {
+          const target = proof[0]!;
+          const candidates = (proofCandidates.get(target.importedName)?.get(target.targetFileId) ?? [])
+            .filter((symbol) => kindCompatibleForExact(ref.kind, symbol.kind));
+          if (candidates.length === 1) {
+            resolve(ref.id, candidates[0]!.id, 'exact');
+            continue;
+          }
         }
-        if (compatible.length > 0) {
-          resolve(ref.id, pickCandidate(compatible, ref.kind).id, 'heuristic');
-          continue;
+        // Default exports are not modelled, and multiple proof rows mean no unique target.
+        resolve(ref.id, null, 'unresolved');
+        continue;
+      }
+
+      if (imported) {
+        // A language with named-import extraction that has no proof for this name did not
+        // import it. The file-level fallback would reintroduce the false exact, so skip to
+        // the global-unique heuristic. Other languages keep the fallback, capped at heuristic.
+        if (!hasNamedImportBindings(languageByFile.get(ref.file_id))) {
+          const exported = (exportedByName.get(ref.name) ?? []).filter((symbol) =>
+            imported.has(symbol.file_id)
+          );
+          const compatible = exported.filter((symbol) =>
+            kindCompatibleForExact(ref.kind, symbol.kind)
+          );
+          if (compatible.length > 0) {
+            resolve(ref.id, pickCandidate(compatible, ref.kind).id, 'heuristic');
+            continue;
+          }
         }
       }
 
