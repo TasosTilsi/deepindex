@@ -178,21 +178,25 @@ export function embedStatus(db: Database.Database, repoPath: string): EmbedStatu
  *  lazily, only when stalenessScan finds changed docs (D-26c). `opts.loader`
  *  is a test pass-through to embed() so the gate is observable without a
  *  native model. */
+let warnedMissingModel = false;
+
 export async function autoEmbedStep(
   db: Database.Database,
   repoPath: string,
   opts: { loader?: (m: string) => Promise<Embedder> } = {}
 ): Promise<void> {
   const cfg = loadSemanticConfig(repoPath) ?? DEFAULT_SEMANTIC_CONFIG;
-  if (cfg.enabled && hasCachedModel(resolveModelName(cfg), cfg.modelPath)) {
+  if (!cfg.enabled) return; // never opted in: stay quiet (D-26b)
+  if (hasCachedModel(resolveModelName(cfg), cfg.modelPath)) {
     const scan = stalenessScan(db, repoPath);
     if (scan.stale.length > 0) {
       await embed(db, { rootDir: repoPath, loader: opts.loader });
     }
     // stale.length === 0 → log nothing (D-26b).
-  } else {
-    console.log(
-      `semantic embedding not enabled — run ${FETCH_MODEL_COMMAND} then set [semantic] enabled = true`
+  } else if (!warnedMissingModel) {
+    warnedMissingModel = true;
+    console.error(
+      `deepindex: semantic embedding is enabled but the model is not cached — run ${FETCH_MODEL_COMMAND} to fetch it`
     );
   }
 }

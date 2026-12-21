@@ -182,19 +182,45 @@ describe('semantic embed lifecycle (hash guard + file-scoped re-embed)', () => {
     expect(scan.corpusCounts.doc).toBeGreaterThan(0);
   });
 
-  // (f) D-26b autoEmbedStep gate: enabled=false → hint path, loader never
-  // called (and never any download attempt).
-  it('autoEmbedStep with semantic disabled prints the hint and never loads', async () => {
+  // (f) D-26b autoEmbedStep gate: enabled=false → silent, loader never called
+  // (and never any download attempt).
+  it('autoEmbedStep with semantic disabled prints nothing and never loads', async () => {
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const loader = vi.fn(async (m: string) => fakeEmbedder(m));
     try {
       await autoEmbedStep(db, fixtureCopy, { loader });
-      expect(
-        log.mock.calls.some((c) => String(c[0]).includes('semantic embedding not enabled'))
-      ).toBe(true);
+      expect(log).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
       expect(loader).not.toHaveBeenCalled();
     } finally {
       log.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  // (f2) enabled=true + model missing → one actionable warning per process.
+  it('autoEmbedStep with semantic enabled and no model warns once', async () => {
+    const emptyCache = join(tmpDir, 'empty-model-cache');
+    mkdirSync(emptyCache, { recursive: true });
+    process.env.DEEPINDEX_MODEL_CACHE_DIR = emptyCache;
+    writeFileSync(
+      join(fixtureCopy, '.deepindex.toml'),
+      '[semantic]\nenabled = true\nmodel = minilm\n'
+    );
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const loader = vi.fn(async (m: string) => fakeEmbedder(m));
+    try {
+      await autoEmbedStep(db, fixtureCopy, { loader });
+      await autoEmbedStep(db, fixtureCopy, { loader });
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(String(error.mock.calls[0]![0])).toContain(
+        'enabled but the model is not cached'
+      );
+      expect(loader).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+      delete process.env.DEEPINDEX_MODEL_CACHE_DIR;
     }
   });
 
