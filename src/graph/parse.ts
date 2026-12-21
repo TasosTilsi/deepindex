@@ -555,6 +555,14 @@ function nodeToSymbol(
   for (const field of config.nameFields) {
     const n = node.childForFieldName(field);
     if (n) {
+      // A computed/string/number method name is an expression, not an identifier: emitting its
+      // text created phantom symbols named `['computed']` or `'literal'`.
+      if (
+        n.type === 'computed_property_name' ||
+        ((n.type === 'string' || n.type === 'number') && node.type === 'method_definition')
+      ) {
+        return null;
+      }
       // C/C++: declarator field yields a function_declarator whose .text
       // includes the parameter list (e.g. "my_func()"). Descend to the
       // inner declarator identifier to get the bare name.
@@ -1672,9 +1680,16 @@ function isBindingName(node: SyntaxNode): boolean {
       parent.childForFieldName('type') !== null
     );
   }
-  // Go `x := ...` binds the left-hand identifiers.
-  if (parent.type === 'expression_list' && parent.parent?.type === 'short_var_declaration') {
-    return sameNode(parent.parent.childForFieldName('left'), parent);
+  // Go `x := ...` binds the left-hand identifiers, and so does a `for ... range` clause:
+  // `for key, val := range xs` declares key/val rather than referencing package functions.
+  if (parent.type === 'expression_list') {
+    const container = parent.parent;
+    if (
+      container &&
+      (container.type === 'short_var_declaration' || container.type === 'range_clause')
+    ) {
+      return sameNode(container.childForFieldName('left'), parent);
+    }
   }
 
   // Member/property declarations: object keys, interface/class members, enum members, JSX

@@ -1352,3 +1352,54 @@ describe('lexical scope spans for bindings', () => {
     expect(val.scopeStartLine).toBe(3);
   });
 });
+
+describe('computed method names and Go range bindings', () => {
+  it('emits no symbol for computed, string or numeric method names (C8)', async () => {
+    const { symbols } = await parseFile(
+      'a.ts',
+      [
+        'class K {',
+        "  ['computed']() {}",
+        "  'named'() {}",
+        '  42() {}',
+        '  real() {}',
+        '}',
+      ].join('\n'),
+      '.ts'
+    );
+    const names = symbols.map((symbol) => symbol.name);
+    expect(names).toContain('K');
+    expect(names).toContain('real');
+    expect(names.some((name) => name.includes('computed'))).toBe(false);
+    expect(names).not.toContain('named');
+    expect(names).not.toContain("'named'");
+    expect(names).not.toContain('42');
+  });
+
+  it('treats Go range names as bindings, not references (C9)', async () => {
+    const { references, bindings } = await parseFile(
+      'main.go',
+      [
+        'package main',
+        '',
+        'func f(xs []int) {',
+        '\tfor key, val := range xs {',
+        '\t\tkey()',
+        '\t\tval()',
+        '\t}',
+        '}',
+      ].join('\n'),
+      '.go'
+    );
+    const keyRefs = references.filter((ref) => ref.name === 'key');
+    const valRefs = references.filter((ref) => ref.name === 'val');
+    // Only the calls remain; the range clause declares the names.
+    expect(keyRefs).toHaveLength(1);
+    expect(keyRefs[0]!.kind).toBe('call');
+    expect(valRefs).toHaveLength(1);
+    expect(valRefs[0]!.kind).toBe('call');
+    expect(bindings.map((binding) => binding.name)).toEqual(
+      expect.arrayContaining(['key', 'val'])
+    );
+  });
+});
