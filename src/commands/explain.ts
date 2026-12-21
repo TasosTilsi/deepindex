@@ -4,6 +4,7 @@
 import type Database from 'better-sqlite3';
 import { explain, type ExplainOutcome } from '../explain.js';
 import { getRepoRoot } from '../graph/db.js';
+import { syncSafe } from '../git/indexer.js';
 import type { ExplainResult } from '../types.js';
 import {
   commandError,
@@ -54,6 +55,8 @@ export function runExplain(
   if (isCommandResult(parsedBudget)) return parsedBudget;
 
   const repoRoot = opts.repoPath ?? getRepoRoot(db) ?? process.cwd();
+  // Ingest commits/entities first, so the timeline reflects commits made since the last index.
+  syncSafe(db, repoRoot);
   const outcome: ExplainOutcome = explain(db, repoRoot, opts.symbol, {
     history: opts.history !== false,
     ...(parsedBudget !== undefined ? { budgetTokens: parsedBudget } : {}),
