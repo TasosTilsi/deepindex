@@ -491,7 +491,8 @@ updates DeepIndex's own index metadata — commits, entities, and backlinks in t
 store — never repository contents. Results are bounded: `find_usages` returns
 `{ symbol, usages: Page }` and `call_graph` returns `{ callers?, callees? }` (each a `Page`
 with `total`/`omitted`); `symbol_history` returns `{ history: SymbolHistory }` in
-symbol mode and `{ history: Page<SymbolCommit> }` in `path` mode; `find_symbol` is capped at 200 rows;
+symbol mode and `{ history: Page<SymbolCommit> }` in `path` mode, and defaults to 50 commits
+like the standalone `history` verb; `find_symbol` is capped at 200 rows;
 `impact` caps each array at 200 entries and reports the true totals (`directCallersTotal`,
 `transitiveCallers.total`/`omitted`, `affectedFilesTotal`, `affectedTestsTotal`). The
 `call_graph` tool takes no `depth` — it returns direct caller/callee pages only. All logging

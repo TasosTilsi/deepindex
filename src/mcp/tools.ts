@@ -114,6 +114,9 @@ export const explainSymbolSchema = {
   include_snippets: z.boolean().default(false).optional(),
 };
 
+/** `history` and the standalone verb default to 50 commits; the other tools page at 20. */
+const HISTORY_DEFAULT_LIMIT = 50;
+
 export const symbolHistorySchema = {
   symbol: z
     .union([z.string(), z.number().int()])
@@ -123,7 +126,7 @@ export const symbolHistorySchema = {
     .string()
     .optional()
     .describe('Exactly one of symbol/path: repository-relative file path'),
-  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(HISTORY_DEFAULT_LIMIT).optional(),
 };
 
 // --- Tool implementations ---
@@ -429,7 +432,7 @@ export function symbolHistoryTool(
   const hasPath = args.path !== undefined && args.path !== '';
   if (hasSymbol === hasPath) return { error: 'missing argument' };
 
-  const limit = args.limit ?? DEFAULT_LIMIT;
+  const limit = args.limit ?? HISTORY_DEFAULT_LIMIT;
   if (hasPath) {
     return { history: fileHistory(db, repoRootFor(db), args.path!, { limit }) };
   }

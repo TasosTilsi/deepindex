@@ -463,7 +463,7 @@ describe('mcp symbol intelligence tools', () => {
     expect(explainSymbolSchema.budget.parse(undefined)).toBe(4000);
     expect(explainSymbolSchema.history.parse(undefined)).toBe(true);
     expect(explainSymbolSchema.include_snippets.parse(undefined)).toBe(false);
-    expect(symbolHistorySchema.limit.parse(undefined)).toBe(20);
+    expect(symbolHistorySchema.limit.parse(undefined)).toBe(50);
     expect(z.object(findUsagesSchema).parse({ symbol: 7 })).toMatchObject({ symbol: 7 });
   });
 });
