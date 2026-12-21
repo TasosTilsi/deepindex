@@ -3,7 +3,9 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import type Database from 'better-sqlite3';
+import type { z, ZodTypeAny } from 'zod';
 import { readVersion } from '../version.js';
 import {
   searchKnowledge,
@@ -43,10 +45,7 @@ const DEFAULT_DB = '.deepindex.db';
  * property is a failed lookup, so the protocol result must set `isError` —
  * otherwise clients treat `{ error: ... }` text as a successful call.
  */
-type ToolResult = {
-  content: Array<{ type: 'text'; text: string }>;
-  isError?: true;
-};
+type ToolResult = CallToolResult;
 
 function toolResult(value: unknown): ToolResult {
   const isError =
@@ -56,6 +55,37 @@ function toolResult(value: unknown): ToolResult {
   };
   if (isError) result.isError = true;
   return result;
+}
+
+/** Every read tool carries this suffix; registration appends it once. */
+const READ_ONLY_SUFFIX = 'Read-only; may sync index metadata first.';
+
+type ReadToolSchema = Record<string, ZodTypeAny>;
+
+/** The parsed arguments of a raw zod shape, matching the protocol callback. */
+type ReadToolArgs<S extends ReadToolSchema> = { [K in keyof S]: z.output<S[K]> };
+
+/**
+ * Register one read-only tool. Wraps the handler in the protocol result envelope and
+ * appends the shared read-only note, so a new tool cannot forget either. The handler
+ * keeps its own sync-before-read call: direct callers (tests, embedders) rely on it.
+ */
+function registerReadTool<S extends ReadToolSchema>(
+  server: McpServer,
+  name: string,
+  title: string,
+  description: string,
+  inputSchema: S,
+  handler: (args: ReadToolArgs<S>) => unknown | Promise<unknown>
+): void {
+  // Input and output schema generics are stated concretely: inference cannot see
+  // through this function's abstract `S`, and without them the SDK treats the callback
+  // as zero-argument. The call sites still check the handler against `S`'s output.
+  server.registerTool<ReadToolSchema, ReadToolSchema>(
+    name,
+    { title, description: `${description} ${READ_ONLY_SUFFIX}`, inputSchema },
+    async (args) => toolResult(await handler(args as ReadToolArgs<S>))
+  );
 }
 
 /** Create the MCP server with 13 read-only tools registered. */
@@ -81,132 +111,133 @@ export function createMcpServer(db: Database.Database): McpServer {
     }
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'search_knowledge',
-    { title: 'Search knowledge', description: 'Full-text search across entity names and content (FTS5). Read-only; may sync index metadata first.', inputSchema: searchKnowledgeSchema },
-    (args) => toolResult(searchKnowledge(db, args))
+    'Search knowledge',
+    'Full-text search across entity names and content (FTS5).',
+    searchKnowledgeSchema,
+    (args) => searchKnowledge(db, args)
   );
 
   // Additive 7th read-only tool (SRSR-02): hybrid RRF ranking over FTS5 +
   // vec KNN + file retrieval; degrades to lexical FTS5 when embeddings are
   // unavailable (SRSR-03). Handler is async — the embedder contract is async.
-  server.registerTool(
+  registerReadTool(
+    server,
     'semantic_search',
-    {
-      title: 'Semantic search',
-      description:
-        'Hybrid semantic search: fuses FTS5, vector KNN and file-level retrieval by RRF. ' +
-        'Degrades to lexical FTS5 results when embeddings are unavailable; the result carries ' +
-        '`degraded` and `degraded_reason`, and a degraded answer is not an error. ' +
-        'Read-only; may sync index metadata first.',
-      inputSchema: semanticSearchSchema,
-    },
-    async (args) => toolResult(await semanticSearch(db, args))
+    'Semantic search',
+    'Hybrid semantic search: fuses FTS5, vector KNN and file-level retrieval by RRF. ' +
+      'Degrades to lexical FTS5 results when embeddings are unavailable; the result carries ' +
+      '`degraded` and `degraded_reason`, and a degraded answer is not an error.',
+    semanticSearchSchema,
+    async (args) => semanticSearch(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'get_entity',
-    { title: 'Get entity', description: 'Fetch a single entity by UUID or exact name, with linked symbols + data-flow. Read-only; may sync index metadata first.', inputSchema: getEntitySchema },
-    (args) => toolResult(getEntity(db, args))
+    'Get entity',
+    'Fetch a single entity by UUID or exact name, with linked symbols + data-flow.',
+    getEntitySchema,
+    (args) => getEntity(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'get_backlinks',
-    { title: 'Get backlinks', description: 'Traverse entity relationships (multi-hop with cycle guard). Read-only; may sync index metadata first.', inputSchema: getBacklinksSchema },
-    (args) => toolResult(getBacklinks(db, args))
+    'Get backlinks',
+    'Traverse entity relationships (multi-hop with cycle guard).',
+    getBacklinksSchema,
+    (args) => getBacklinks(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'get_decisions',
-    { title: 'Get decisions', description: 'List decision entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
-    (args) => toolResult(getDecisions(db, args))
+    'Get decisions',
+    'List decision entities.',
+    typeListSchema,
+    (args) => getDecisions(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'get_bugs',
-    { title: 'Get bugs', description: 'List bug_fix entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
-    (args) => toolResult(getBugs(db, args))
+    'Get bugs',
+    'List bug_fix entities.',
+    typeListSchema,
+    (args) => getBugs(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'get_patterns',
-    { title: 'Get patterns', description: 'List pattern entities. Read-only; may sync index metadata first.', inputSchema: typeListSchema },
-    (args) => toolResult(getPatterns(db, args))
+    'Get patterns',
+    'List pattern entities.',
+    typeListSchema,
+    (args) => getPatterns(db, args)
   );
 
   // v0.4.0 symbol intelligence: six additive read-only tools. Every handler
   // syncs index metadata first (DI-06) and bounds its response.
-  server.registerTool(
+  registerReadTool(
+    server,
     'find_symbol',
-    {
-      title: 'Find symbol',
-      description:
-        'Find symbol declarations by name or substring, ranked and bounded. ' +
-        'Read-only; may sync index metadata first.',
-      inputSchema: findSymbolSchema,
-    },
-    (args) => toolResult(findSymbol(db, args))
+    'Find symbol',
+    'Find symbol declarations by name or substring, ranked and bounded.',
+    findSymbolSchema,
+    (args) => findSymbol(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'find_usages',
-    {
-      title: 'Find usages',
-      description:
-        'Resolved occurrences of one symbol, with paging, kind filtering and an optional ' +
-        'unresolved-usage view. Ambiguous or unknown targets return an explicit error. ' +
-        'Read-only; may sync index metadata first.',
-      inputSchema: findUsagesSchema,
-    },
-    (args) => toolResult(findUsages(db, args))
+    'Find usages',
+    'Resolved occurrences of one symbol, with paging, kind filtering and an optional ' +
+      'unresolved-usage view. Ambiguous or unknown targets return an explicit error.',
+    findUsagesSchema,
+    (args) => findUsages(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'call_graph',
-    {
-      title: 'Call graph',
-      description:
-        'Direct callers and/or callees of one symbol. Ambiguous or unknown targets return ' +
-        'an explicit error. Read-only; may sync index metadata first.',
-      inputSchema: callGraphSchema,
-    },
-    (args) => toolResult(callGraph(db, args))
+    'Call graph',
+    'Direct callers and/or callees of one symbol. Ambiguous or unknown targets return ' +
+      'an explicit error.',
+    callGraphSchema,
+    (args) => callGraph(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'impact',
-    {
-      title: 'Impact analysis',
-      description:
-        'Blast radius for one symbol: direct/transitive callers, affected files and tests, ' +
-        'and breaking-change classification. Read-only; may sync index metadata first.',
-      inputSchema: impactSchema,
-    },
-    (args) => toolResult(impactTool(db, args))
+    'Impact analysis',
+    'Blast radius for one symbol: direct/transitive callers, affected files and tests, ' +
+      'and breaking-change classification.',
+    impactSchema,
+    (args) => impactTool(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'explain_symbol',
-    {
-      title: 'Explain symbol',
-      description:
-        'Composite explanation of one symbol: definitions, usages, call graph, impact, ' +
-        'history and risk, fitted to a token budget. Read-only; may sync index metadata first.',
-      inputSchema: explainSymbolSchema,
-    },
-    (args) => toolResult(explainSymbol(db, args))
+    'Explain symbol',
+    'Composite explanation of one symbol: definitions, usages, call graph, impact, ' +
+      'history and risk, fitted to a token budget.',
+    explainSymbolSchema,
+    (args) => explainSymbol(db, args)
   );
 
-  server.registerTool(
+  registerReadTool(
+    server,
     'symbol_history',
-    {
-      title: 'Symbol history',
-      description:
-        'Commit timeline for a symbol, or commit history for a file path. Requires exactly ' +
-        'one of symbol/path. Read-only; may sync index metadata first.',
-      inputSchema: symbolHistorySchema,
-    },
-    (args) => toolResult(symbolHistoryTool(db, args))
+    'Symbol history',
+    'Commit timeline for a symbol, or commit history for a file path. Requires exactly ' +
+      'one of symbol/path.',
+    symbolHistorySchema,
+    (args) => symbolHistoryTool(db, args)
   );
 
   return server;
