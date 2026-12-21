@@ -16,6 +16,7 @@ import { buildGraph } from '../src/graph/build.js';
 import { gitIndex } from '../src/git/indexer.js';
 import { explain } from '../src/explain.js';
 import { recall } from '../src/recall.js';
+import { recallTool } from '../src/mcp/tools.js';
 import { createMcpServer } from '../src/mcp/server.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 
@@ -267,6 +268,14 @@ describe('recall: knowledge fusion and budget accounting', () => {
       'source',
       'symbols',
     ]);
+  });
+
+  it('passes minConfidence through the MCP handler to the confidence floor', () => {
+    const relaxed = recallTool(db, { task: 'counter zzz' });
+    expect(relaxed.fallback).toBeUndefined();
+    const strict = recallTool(db, { task: 'counter zzz', minConfidence: 'exact' });
+    expect(strict.coverage.confidence).toBe('heuristic');
+    expect(strict.fallback).toBeTruthy();
   });
 
   it("measures through explain's exported tokenCost, not a private copy", () => {
