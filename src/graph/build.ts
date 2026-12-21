@@ -158,8 +158,10 @@ export async function buildGraph(
   // The walk is authoritative: a file that disappeared (or is no longer indexed because the
   // ignore rules changed) must not keep its symbols/imports/refs/fingerprints alive. Pruning
   // runs before the parse pass so the filter reflects removals, while `namesBefore` above keeps
-  // the pre-prune set for sweep-change detection.
-  pruneMissingFiles(db, new Set(relPaths), absRoot, opts.force === true);
+  // the pre-prune set for sweep-change detection. `coverageComplete` is false when a guard
+  // refused to prune (or the walk was empty): some stored paths were not walked, so this build
+  // cannot claim the store is fully re-parsed or resolved.
+  const coverageComplete = pruneMissingFiles(db, new Set(relPaths), absRoot, opts.force === true);
 
   const insertFile = db.prepare(
     `INSERT INTO files (path, hash, mtime, size, language, parsed_at)
@@ -532,34 +534,42 @@ export async function buildGraph(
       `deepindex: binding extraction truncated in ${truncatedBindingFiles.size} file(s) (20,000 cap)`
     );
   }
-  // Do not mark a transient empty walk: nothing was extracted, so a later populated build must
-  // still be able to sweep.
-  if (files.length > 0) markReferencesExtracted(db);
+  // Every completion marker is written only for a fully walked store. A partial walk may have
+  // skipped stored files, so claiming extraction/reparse completed would strand them: the next
+  // build would trust the marker and never refill their rows.
+  if (files.length > 0 && coverageComplete) markReferencesExtracted(db);
   // Extraction completed (including the forced backfill pass above): record it so the next
-  // open does not re-parse again. Guard the transient empty walk exactly like the reference
-  // marker: marking it there would strand a populated store with empty bindings forever.
-  if (files.length > 0) markImportBindingsExtracted(db);
+  // open does not re-parse again.
+  if (files.length > 0 && coverageComplete) markImportBindingsExtracted(db);
   // The Go kind correction is a one-time re-parse too. Recording it on every populated build
   // means a fresh store never gets forced through it later, and an upgraded one is left
   // incremental after its first post-change pass.
-  if (files.length > 0) markGoFunctionKindReparsed(db);
-  // Stamp the build that wrote the parsed rows. Written only for a populated build: an empty
-  // walk parsed nothing and must not claim the store is current.
-  if (files.length > 0) markGraphFormat(db);
+  if (files.length > 0 && coverageComplete) markGoFunctionKindReparsed(db);
+  // Stamp the build that wrote the parsed rows. Written only for a fully walked, populated
+  // build: a partial walk must not claim the store is current.
+  if (files.length > 0 && coverageComplete) markGraphFormat(db);
 
-  // Build edges: for each import that resolved, link source file's first symbol
-  // to each exported symbol of target file. Cheap approximation of symbol-level
-  // import resolution; enough for BFS.
-  buildFileLevelEdges(db);
-  // Resolution runs over every stored ref, not only the files parsed this run: an
-  // unchanged caller must pick up a symbol added later. It runs after the import-edge
-  // pass because that pass clears the edge table.
-  resolveReferences(db);
-  buildReferenceEdges(db);
+  // Resolution rewrites stored confidence. During an incomplete walk after a schema upgrade,
+  // local bindings have not been refilled for the files the walk missed, so resolving would
+  // claim false confidence and edge rebuilds would persist it. Leave refs and edges untouched;
+  // the retry after a complete walk resolves them.
+  const resolutionAuthoritative = !(reparseRequired && !coverageComplete);
+  if (resolutionAuthoritative) {
+    // Build edges: for each import that resolved, link source file's first symbol
+    // to each exported symbol of target file. Cheap approximation of symbol-level
+    // import resolution; enough for BFS.
+    buildFileLevelEdges(db);
+    // Resolution runs over every stored ref, not only the files parsed this run: an
+    // unchanged caller must pick up a symbol added later. It runs after the import-edge
+    // pass because that pass clears the edge table.
+    resolveReferences(db);
+    buildReferenceEdges(db);
+  }
 
-  // A transient empty walk must not consume the marker: nothing was re-parsed, and a later
-  // populated build still owes the full pass (same guard as the extraction markers above).
-  if (reparseRequired && files.length > 0) {
+  // A transient empty or partial walk must not consume the marker: nothing (or not everything)
+  // was re-parsed, and a later complete build still owes the full pass (same guard as the
+  // extraction markers above).
+  if (reparseRequired && files.length > 0 && coverageComplete) {
     try {
       db.prepare('DELETE FROM metadata WHERE key = ?').run(REPARSE_REQUIRED_KEY);
     } catch {
@@ -589,31 +599,34 @@ export async function buildGraph(
  * populated store; and a walk that would remove more than half the store (with a floor of 3
  * files) is treated as partial/transient and skipped. `force` (--rebuild) is the explicit
  * override. Deletion is chunked to stay under SQLite's bound-variable limit.
+ *
+ * Returns whether the walk covered every stored path. A refusal leaves stored files that the
+ * walk did not see, so callers must not claim a full re-parse or resolution.
  */
 function pruneMissingFiles(
   db: Database.Database,
   walkedPaths: ReadonlySet<string>,
   absRoot: string,
   force: boolean
-): void {
+): boolean {
   if (!isExistingDirectory(absRoot)) {
     console.error(
       `deepindex: warning: ${absRoot} is not an existing directory; refusing to prune the existing index`
     );
-    return;
+    return false;
   }
 
   const stored = db.prepare('SELECT path FROM files').all() as Array<{ path: string }>;
-  if (stored.length === 0) return;
+  if (stored.length === 0) return true;
   if (walkedPaths.size === 0) {
     console.error(
       'deepindex: warning: the repository walk found no files; refusing to prune the existing index'
     );
-    return;
+    return false;
   }
 
   const missing = stored.map((row) => row.path).filter((path) => !walkedPaths.has(path));
-  if (missing.length === 0) return;
+  if (missing.length === 0) return true;
 
   // A partial walk (wrong cwd, ignored mount, interrupted checkout) must not wipe most of a
   // store, however small. The floor of 3 lets a deliberate handful of deletions through; anything
@@ -624,7 +637,7 @@ function pruneMissingFiles(
         `because the walk found only ${walkedPaths.size}; this looks like a partial or transient ` +
         `walk (re-run with --rebuild to prune anyway)`
     );
-    return;
+    return false;
   }
 
   const CHUNK = 500;
@@ -640,6 +653,7 @@ function pruneMissingFiles(
     }
   });
   prune(missing);
+  return true;
 }
 
 function isExistingDirectory(path: string): boolean {

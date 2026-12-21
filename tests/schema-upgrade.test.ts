@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb } from '../src/graph/db.js';
@@ -512,6 +512,227 @@ describe('graph_format marker', () => {
       await buildGraph(db, repo);
       expect(marker(db)).toBeNull();
       db.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v12 reparse window with an incomplete walk', () => {
+  const FILES = ['lib.ts', 'use.ts', 'f1.ts', 'f2.ts', 'f3.ts', 'f4.ts'];
+
+  function makeShadowRepo(): { dir: string; dbPath: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-partial-'));
+    writeFileSync(join(dir, 'lib.ts'), 'export function helper() { return 1; }\n');
+    writeFileSync(
+      join(dir, 'use.ts'),
+      "import { helper } from './lib.js';\n" +
+        'export function f() { const helper = () => 1; return helper(); }\n'
+    );
+    for (let i = 1; i <= 4; i++) {
+      writeFileSync(join(dir, `f${i}.ts`), `export function fn${i}() { return ${i}; }\n`);
+    }
+    return { dir, dbPath: join(dir, '.deepindex.db') };
+  }
+
+  function moveAside(dir: string, names: string[]): () => void {
+    const aside = join(dir, '.aside');
+    mkdirSync(aside, { recursive: true });
+    for (const name of names) renameSync(join(dir, name), join(aside, name));
+    return () => {
+      for (const name of names) renameSync(join(aside, name), join(dir, name));
+      rmSync(aside, { recursive: true, force: true });
+    };
+  }
+
+  function shadowedCall(db: Database.Database, dbPath: string): { target: number | null; confidence: string } {
+    const file = db.prepare('SELECT id FROM files WHERE path = ?').get('use.ts') as
+      | { id: number }
+      | undefined;
+    expect(file, 'use.ts must still be indexed').toBeDefined();
+    return db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(file!.id) as { target: number | null; confidence: string };
+  }
+
+  function marker(db: Database.Database, key: string): unknown {
+    return db.prepare('SELECT value FROM metadata WHERE key = ?').get(key);
+  }
+
+  /** Build a healthy v12 store, then rewind it to v11 so the next open migrates. */
+  async function agedStore(dbPath: string, dir: string): Promise<Database.Database> {
+    const written = initDb(dbPath);
+    await buildGraph(written, dir);
+    expect(shadowedCall(written, dbPath)).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+    written.prepare("DELETE FROM metadata WHERE key = 'graph_format'").run();
+    written.pragma('user_version = 11');
+    written.close();
+    return initDb(dbPath);
+  }
+
+  it('keeps the reparse pending and does not resolve during a partial walk', async () => {
+    const { dir, dbPath } = makeShadowRepo();
+    try {
+      const db = await agedStore(dbPath, dir);
+      const restore = moveAside(dir, ['lib.ts', 'use.ts', 'f2.ts', 'f3.ts', 'f4.ts']);
+      try {
+        await buildGraph(db, dir);
+      } finally {
+        restore();
+      }
+
+      // The missed files keep their old rows, but local bindings were not refilled. Resolving
+      // here would rewrite the shadowed call as exact and consume the marker.
+      expect(shadowedCall(db, dbPath)).toMatchObject({
+        target: null,
+        confidence: 'unresolved',
+      });
+      expect(marker(db, 'schema_reparse_required')).toBeDefined();
+      expect(marker(db, 'graph_format')).toBeUndefined();
+
+      // A complete retry refills the bindings, resolves, and clears the marker.
+      await buildGraph(db, dir);
+      expect(shadowedCall(db, dbPath)).toMatchObject({
+        target: null,
+        confidence: 'unresolved',
+      });
+      const useFile = db.prepare('SELECT id FROM files WHERE path = ?').get('use.ts') as {
+        id: number;
+      };
+      expect(
+        (
+          db.prepare('SELECT COUNT(*) AS c FROM local_bindings WHERE file_id = ?').get(useFile.id) as {
+            c: number;
+          }
+        ).c
+      ).toBeGreaterThan(0);
+      expect(marker(db, 'schema_reparse_required')).toBeUndefined();
+      expect(marker(db, 'graph_format')).toBeDefined();
+      const incremental = await buildGraph(db, dir);
+      expect(incremental.fileCount).toBe(0);
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the reparse pending when the walk is empty', async () => {
+    const { dir, dbPath } = makeShadowRepo();
+    try {
+      const db = await agedStore(dbPath, dir);
+      const restore = moveAside(dir, FILES);
+      try {
+        await buildGraph(db, dir);
+      } finally {
+        restore();
+      }
+
+      expect(shadowedCall(db, dbPath)).toMatchObject({
+        target: null,
+        confidence: 'unresolved',
+      });
+      expect(marker(db, 'schema_reparse_required')).toBeDefined();
+      expect(marker(db, 'graph_format')).toBeUndefined();
+
+      await buildGraph(db, dir);
+      expect(shadowedCall(db, dbPath)).toMatchObject({
+        target: null,
+        confidence: 'unresolved',
+      });
+      expect(marker(db, 'schema_reparse_required')).toBeUndefined();
+      expect(marker(db, 'graph_format')).toBeDefined();
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('schema migration build paths', () => {
+  const marker = (db: Database.Database, key: string): unknown =>
+    db.prepare('SELECT value FROM metadata WHERE key = ?').get(key);
+
+  it.each([7, 8, 9, 10, 11])(
+    'forces one full build from a v%s store, then goes incremental',
+    async (version) => {
+      const repo = repoWithExternalImport();
+      const dbPath = join(repo, '.deepindex.db');
+      try {
+        const written = initDb(dbPath);
+        await buildGraph(written, repo);
+        if (version < 8) {
+          written.exec('DROP INDEX IF EXISTS idx_edges_unique');
+          written.exec('DROP TABLE IF EXISTS symbol_refs');
+          written.exec('DROP TABLE IF EXISTS symbol_fingerprints');
+        }
+        if (version < 9) {
+          written.exec('DROP TABLE IF EXISTS local_bindings');
+          written.exec('DROP TABLE IF EXISTS import_bindings');
+        }
+        if (version < 10) {
+          written.exec('ALTER TABLE symbols DROP COLUMN start_col');
+          written.exec('ALTER TABLE symbols DROP COLUMN end_col');
+        }
+        written.prepare("DELETE FROM metadata WHERE key = 'graph_format'").run();
+        written.pragma(`user_version = ${version}`);
+        written.close();
+
+        const upgraded = initDb(dbPath);
+        expect(upgraded.pragma('user_version', { simple: true })).toBe(12);
+        const forced = await buildGraph(upgraded, repo);
+        expect(forced.fileCount).toBeGreaterThan(0);
+        const bindings = upgraded.prepare('SELECT COUNT(*) AS c FROM local_bindings').get() as {
+          c: number;
+        };
+        expect(bindings.c).toBeGreaterThan(0);
+        expect(marker(upgraded, 'graph_format')).toBeDefined();
+
+        const incremental = await buildGraph(upgraded, repo);
+        expect(incremental.fileCount).toBe(0);
+        upgraded.close();
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    }
+  );
+
+  it('recovers from a downgraded store with zero spans, no fingerprints, missing refs and no marker', async () => {
+    const repo = repoWithExternalImport();
+    const dbPath = join(repo, '.deepindex.db');
+    try {
+      const written = initDb(dbPath);
+      await buildGraph(written, repo);
+      written.exec('UPDATE symbols SET start_col = 0, end_col = 0');
+      written.exec('DELETE FROM symbol_fingerprints');
+      written.exec('DELETE FROM symbol_refs WHERE id IN (SELECT id FROM symbol_refs LIMIT 1)');
+      written.prepare("DELETE FROM metadata WHERE key = 'graph_format'").run();
+      written.pragma('user_version = 11');
+      written.close();
+
+      const recovered = initDb(dbPath);
+      const forced = await buildGraph(recovered, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+      const read = recovered
+        .prepare("SELECT start_col, end_col FROM symbols WHERE name = 'read'")
+        .get() as { start_col: number; end_col: number };
+      expect(read.end_col).toBeGreaterThan(read.start_col);
+      expect(
+        (recovered.prepare('SELECT COUNT(*) AS c FROM symbol_fingerprints').get() as { c: number }).c
+      ).toBeGreaterThan(0);
+      expect(
+        (recovered.prepare('SELECT COUNT(*) AS c FROM symbol_refs').get() as { c: number }).c
+      ).toBeGreaterThan(0);
+      expect(marker(recovered, 'graph_format')).toBeDefined();
+
+      const incremental = await buildGraph(recovered, repo);
+      expect(incremental.fileCount).toBe(0);
+      recovered.close();
     } finally {
       rmSync(repo, { recursive: true, force: true });
     }
