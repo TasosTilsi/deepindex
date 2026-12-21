@@ -461,79 +461,92 @@ export function initDb(dbPath: string): Database.Database {
   // Read the version BEFORE any pragma or DDL. A store written by a newer deepindex must be
   // refused untouched: switching the journal mode is already a write, and running this
   // package's DDL against an unknown shape could only mis-migrate it.
-  const v = db.pragma('user_version', { simple: true }) as number;
-  if (v > SCHEMA_VERSION) {
+  const initialVersion = db.pragma('user_version', { simple: true }) as number;
+  if (initialVersion > SCHEMA_VERSION) {
     db.close();
-    throw new StoreVersionError(v);
+    throw new StoreVersionError(initialVersion);
   }
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
-  db.exec(SCHEMA);
-  db.exec(SCHEMA_V2);
-  db.exec(SCHEMA_V3);
-  db.exec(SCHEMA_V5);
-  db.exec(SCHEMA_V6);
-  db.exec(SCHEMA_V7);
-  // The v8 DDL includes a full-table dedupe DELETE on `edges` and a unique-index build. Running it
-  // on every open would take a write lock and scan the edge table on each CLI verb, hook, watcher
-  // and dashboard request — and could race concurrent readers with SQLITE_BUSY, since no
-  // busy_timeout is configured. Only migrate when the store is older than the version that
-  // introduced the DDL; a steady-state store performs no v8/v9 DDL/DML here. `checked_at` stays
-  // outside this gate: its table_info guard is a cheap no-op on a migrated store and picks the
-  // column up after an interrupted open.
-  if (v < 8) db.exec(SCHEMA_V8);
-  if (v < 9) db.exec(SCHEMA_V9);
-  // V10: source columns for true span containment. Fresh databases get them from the
-  // base CREATE TABLE above; this idempotent ALTER ladder upgrades existing stores (and
-  // repairs an interrupted open, where user_version is still below 10).
-  // Lazy-migration window: until the forced re-parse below actually rebuilds a row, an
-  // upgraded store's old symbols carry 0/0 here, so containment falls back to the old
-  // line-only rule. The stale marker is what closes that window on the next build.
-  if (v < 10) {
-    addColumnIfMissing(db, 'symbols', 'start_col', 'start_col INTEGER NOT NULL DEFAULT 0');
-    addColumnIfMissing(db, 'symbols', 'end_col', 'end_col INTEGER NOT NULL DEFAULT 0');
-  }
-  // V12: rebuild `local_bindings` with file ownership and scope spans. Idempotent
-  // (DROP IF EXISTS + CREATE), so a crash between the DDL and the version bump simply repeats.
-  if (v < 12) db.transaction(() => db.exec(SCHEMA_V12))();
-  // Idempotent column migration: `complexity` was added to the base CREATE
-  // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
-  // pre-existing .deepindex.db lacks the column. Add it if missing. This is the
-  // seed of a versioned migration ladder — extend per-version below as the
-  // schema grows.
-  const cols = db.pragma('table_info(symbols)') as { name: string }[];
-  if (!cols.some((c) => c.name === 'complexity')) {
-    db.exec('ALTER TABLE symbols ADD COLUMN complexity INTEGER DEFAULT 0');
-  }
-  // Phase 8 (D-27c): docstring captured by the parser, persisted per symbol.
-  // Same idempotent column-add pattern as `complexity` above.
-  if (!cols.some((c) => c.name === 'docstring')) {
-    db.exec("ALTER TABLE symbols ADD COLUMN docstring TEXT NOT NULL DEFAULT ''");
-  }
-  // REVIEW-FIX W3: label/snippet stored at embed time (see SCHEMA_V6 note).
-  addColumnIfMissing(db, 'embeddings_meta', 'label', "label TEXT NOT NULL DEFAULT ''");
-  addColumnIfMissing(db, 'embeddings_meta', 'snippet', "snippet TEXT NOT NULL DEFAULT ''");
-  // Issue #8: import classification. Same idempotent column-add pattern as
-  // above, so an existing database picks the column up on open.
-  addColumnIfMissing(db, 'imports', 'external', 'external INTEGER NOT NULL DEFAULT 0');
-  // Issue #23.2: monotonic freshness. Written for every walked file on every build (changed or
-  // not), so health no longer has to fall back to a neutral freshness value when a build is busy.
-  // Idempotent column-add: existing DBs pick it up on open.
-  addColumnIfMissing(db, 'files', 'checked_at', 'checked_at INTEGER NOT NULL DEFAULT 0');
-  if (v < SCHEMA_VERSION) {
-    // Order matters: the marker goes first. Bumping `user_version` and only then writing it meant
-    // an interruption — or the swallowed failure inside markStoreStale — left a store that claims
-    // to be current and is never re-parsed, so the upgrade path silently did nothing. Written this
-    // way, a failure leaves the version untouched and the migration simply runs again.
-    if (v > 0) markStoreStale(db);
-    db.pragma(`user_version = ${SCHEMA_VERSION}`);
-    // Issues #8/#16, and the upgrade path both release reviews flagged: a schema bump can change
-    // what a STORED value means (imports.external, the resolved flags, a symbol's kind). The hash
-    // cache would otherwise keep the old rows forever — an incremental run re-classifies nothing
-    // and the score stays wrong, while user_version says the store is current. Marking it stale
-    // here lets the next build re-parse once, whichever entry point runs it (the CLI, install, a
-    // hook, the watcher, repair), instead of only when someone remembers `--rebuild`.
-    // RULE: bump SCHEMA_VERSION whenever a stored classification changes meaning.
+  // One immediate transaction around the version read, every migration DDL and the version
+  // bump. Two processes opening an old store serialize here; the second re-reads user_version
+  // after the first commits, sees the new version and skips the DDL (notably the v12 DROP,
+  // which would otherwise wipe the first process's freshly rebuilt local_bindings).
+  try {
+    db.transaction(() => {
+      const v = db.pragma('user_version', { simple: true }) as number;
+      if (v > SCHEMA_VERSION) throw new StoreVersionError(v);
+      db.exec(SCHEMA);
+      db.exec(SCHEMA_V2);
+      db.exec(SCHEMA_V3);
+      db.exec(SCHEMA_V5);
+      db.exec(SCHEMA_V6);
+      db.exec(SCHEMA_V7);
+      // The v8 DDL includes a full-table dedupe DELETE on `edges` and a unique-index build. Running it
+      // on every open would take a write lock and scan the edge table on each CLI verb, hook, watcher
+      // and dashboard request — and could race concurrent readers with SQLITE_BUSY, since no
+      // busy_timeout is configured. Only migrate when the store is older than the version that
+      // introduced the DDL; a steady-state store performs no v8/v9 DDL/DML here. `checked_at` stays
+      // outside this gate: its table_info guard is a cheap no-op on a migrated store and picks the
+      // column up after an interrupted open.
+      if (v < 8) db.exec(SCHEMA_V8);
+      if (v < 9) db.exec(SCHEMA_V9);
+      // V10: source columns for true span containment. Fresh databases get them from the
+      // base CREATE TABLE above; this idempotent ALTER ladder upgrades existing stores (and
+      // repairs an interrupted open, where user_version is still below 10).
+      // Lazy-migration window: until the forced re-parse below actually rebuilds a row, an
+      // upgraded store's old symbols carry 0/0 here, so containment falls back to the old
+      // line-only rule. The stale marker is what closes that window on the next build.
+      if (v < 10) {
+        addColumnIfMissing(db, 'symbols', 'start_col', 'start_col INTEGER NOT NULL DEFAULT 0');
+        addColumnIfMissing(db, 'symbols', 'end_col', 'end_col INTEGER NOT NULL DEFAULT 0');
+      }
+      // V12: rebuild `local_bindings` with file ownership and scope spans. Idempotent
+      // (DROP IF EXISTS + CREATE), so a crash between the DDL and the version bump simply repeats.
+      if (v < 12) db.exec(SCHEMA_V12);
+      // Idempotent column migration: `complexity` was added to the base CREATE
+      // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
+      // pre-existing .deepindex.db lacks the column. Add it if missing. This is the
+      // seed of a versioned migration ladder — extend per-version below as the
+      // schema grows.
+      const cols = db.pragma('table_info(symbols)') as { name: string }[];
+      if (!cols.some((c) => c.name === 'complexity')) {
+        db.exec('ALTER TABLE symbols ADD COLUMN complexity INTEGER DEFAULT 0');
+      }
+      // Phase 8 (D-27c): docstring captured by the parser, persisted per symbol.
+      // Same idempotent column-add pattern as `complexity` above.
+      if (!cols.some((c) => c.name === 'docstring')) {
+        db.exec("ALTER TABLE symbols ADD COLUMN docstring TEXT NOT NULL DEFAULT ''");
+      }
+      // REVIEW-FIX W3: label/snippet stored at embed time (see SCHEMA_V6 note).
+      addColumnIfMissing(db, 'embeddings_meta', 'label', "label TEXT NOT NULL DEFAULT ''");
+      addColumnIfMissing(db, 'embeddings_meta', 'snippet', "snippet TEXT NOT NULL DEFAULT ''");
+      // Issue #8: import classification. Same idempotent column-add pattern as
+      // above, so an existing database picks the column up on open.
+      addColumnIfMissing(db, 'imports', 'external', 'external INTEGER NOT NULL DEFAULT 0');
+      // Issue #23.2: monotonic freshness. Written for every walked file on every build (changed or
+      // not), so health no longer has to fall back to a neutral freshness value when a build is busy.
+      // Idempotent column-add: existing DBs pick it up on open.
+      addColumnIfMissing(db, 'files', 'checked_at', 'checked_at INTEGER NOT NULL DEFAULT 0');
+      if (v < SCHEMA_VERSION) {
+        // Order matters: the marker goes first. Bumping `user_version` and only then writing it meant
+        // an interruption — or the swallowed failure inside markStoreStale — left a store that claims
+        // to be current and is never re-parsed, so the upgrade path silently did nothing. Written this
+        // way, a failure leaves the version untouched and the migration simply runs again.
+        if (v > 0) markStoreStale(db);
+        db.pragma(`user_version = ${SCHEMA_VERSION}`);
+        // Issues #8/#16, and the upgrade path both release reviews flagged: a schema bump can change
+        // what a STORED value means (imports.external, the resolved flags, a symbol's kind). The hash
+        // cache would otherwise keep the old rows forever — an incremental run re-classifies nothing
+        // and the score stays wrong, while user_version says the store is current. Marking it stale
+        // here lets the next build re-parse once, whichever entry point runs it (the CLI, install, a
+        // hook, the watcher, repair), instead of only when someone remembers `--rebuild`.
+        // RULE: bump SCHEMA_VERSION whenever a stored classification changes meaning.
+      }
+    }).immediate();
+  } catch (err) {
+    db.close();
+    throw err;
   }
   _db = db;
   return db;

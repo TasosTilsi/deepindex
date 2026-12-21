@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import { buildGraph, RootMismatchError } from './graph/build.js';
+import { BuildLockedError } from './graph/lock.js';
 import { initDb, StoreVersionError } from './graph/db.js';
 import { cacheStats, cacheDelete } from './cache.js';
 import {
@@ -187,6 +188,10 @@ program
       );
     } catch (err) {
       if (err instanceof RootMismatchError) {
+        console.error(err.message);
+        process.exit(2);
+      }
+      if (err instanceof BuildLockedError) {
         console.error(err.message);
         process.exit(2);
       }

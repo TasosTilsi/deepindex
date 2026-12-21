@@ -228,6 +228,45 @@ describe('schema v8/v9/v10/v11/v12', () => {
     }
   });
 
+  it('serializes migrations so a second open does not drop rows the first wrote', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-ref-schema-'));
+    const dbPath = join(dir, 'test.db');
+    try {
+      const first = initDb(dbPath);
+      // Simulate a store that predates v12. The next open runs the v12 DROP + CREATE.
+      first.pragma('user_version = 11');
+      closeDb();
+
+      const migrated = initDb(dbPath);
+      expect(migrated.pragma('user_version', { simple: true })).toBe(12);
+      migrated
+        .prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts', 'h', 1, 1)")
+        .run();
+      const fileId = (migrated.prepare('SELECT id FROM files').get() as { id: number }).id;
+      migrated
+        .prepare(
+          `INSERT INTO local_bindings
+             (file_id, symbol_id, name, start_line, start_col, end_line, end_col,
+              scope_start_line, scope_start_col, scope_end_line, scope_end_col)
+           VALUES (?, NULL, 'p', 0, 0, 0, 1, 0, 0, 2, 0)`
+        )
+        .run(fileId);
+
+      // A second connection opening the now-v12 store must skip the v12 DDL and keep the row.
+      const second = initDb(dbPath);
+      expect(second.pragma('user_version', { simple: true })).toBe(12);
+      expect(
+        (second.prepare('SELECT COUNT(*) AS c FROM local_bindings').get() as { c: number }).c
+      ).toBe(1);
+
+      migrated.close();
+      second.close();
+    } finally {
+      closeDb();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('cascades refs when a file is deleted', () => {
     const db = initDb(':memory:');
     db.prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts','h',1,1)").run();

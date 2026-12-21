@@ -35,6 +35,7 @@ import {
   writeFingerprints,
   type ReferenceSymbol,
 } from './reference-graph.js';
+import { acquireBuildLock } from './lock.js';
 import { extractSql } from '../parser/sql-extractor.js';
 import { EXT_TO_LANG, langForExt } from '../parser/languages.js';
 
@@ -122,14 +123,29 @@ export async function buildGraph(
   repoPath: string,
   opts: BuildOptions = {}
 ): Promise<BuildStats> {
-  const start = Date.now();
   const absRoot = resolve(repoPath);
+  // Acquire before the walk, root guard and reset: two processes must not both reset or prune
+  // the same store. Released on every throw path by the finally below.
+  const lock = acquireBuildLock(db, absRoot);
+  try {
+    return await buildGraphLocked(db, absRoot, opts);
+  } finally {
+    lock.release();
+  }
+}
+
+async function buildGraphLocked(
+  db: Database.Database,
+  absRoot: string,
+  opts: BuildOptions
+): Promise<BuildStats> {
+  const start = Date.now();
   const storedRoot = getRepoRoot(db);
   const rootChanged = storedRoot !== null && !sameRoot(storedRoot, absRoot);
   // Walk BEFORE touching the store: a --rebuild pointed at an empty, wrong, or transiently
   // unreadable directory must not wipe the old index before discovering there is nothing to
   // index. The walk is read-only, so a refusal leaves every table untouched.
-  const files = walk(absRoot, ignoredDirs(repoPath));
+  const files = walk(absRoot, ignoredDirs(absRoot));
   if (rootChanged) {
     const { n } = db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number };
     if (n > 0) {
