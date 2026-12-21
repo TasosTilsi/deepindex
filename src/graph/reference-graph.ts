@@ -787,13 +787,22 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
   const proofs = new Map<string, ImportProof[]>();
   for (const row of proofRows) {
     const key = importBindingKey(row.file_id, row.local_name);
-    const list = proofs.get(key);
     const proof: ImportProof = {
       targetFileId: row.target_file_id,
       importedName: row.imported_name,
     };
-    if (list) list.push(proof);
-    else proofs.set(key, [proof]);
+    const list = proofs.get(key);
+    if (!list) proofs.set(key, [proof]);
+    else if (
+      // The same import written twice is not an ambiguity; only a different target is.
+      !list.some(
+        (existing) =>
+          existing.targetFileId === proof.targetFileId &&
+          existing.importedName === proof.importedName
+      )
+    ) {
+      list.push(proof);
+    }
   }
   // Ref files need not own a symbol (top-level calls), so read languages from `files`
   // rather than deriving them from the symbol rows.
@@ -891,8 +900,8 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
 
   // Proof candidates: every module-level symbol in a target file PLUS direct type members.
   // An explicit named import is proof of access, so `exported` is deliberately not required
-  // (that would hide Java static-import members and private Rust items). Local symbols nested
-  // inside a function stay out: an import cannot reach them.
+  // (that would hide Java static-import members and private Rust items). Function-local
+  // symbols stay out: an import cannot reach a name declared inside another function.
   const typeMembers = new Set<number>();
   for (const container of symbols) {
     if (!NESTED_TYPE_KINDS.has(container.kind)) continue;
@@ -900,10 +909,28 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     if (!list) continue;
     for (const member of directMembersOf(container, list)) typeMembers.add(member.id);
   }
+  // `nested` only marks direct type members, so a local inside another symbol would otherwise
+  // look module-level. Strict containment in a non-type symbol is what makes it a function local.
+  const functionLocals = new Set<number>();
+  for (const symbol of symbols) {
+    if (typeMembers.has(symbol.id)) continue;
+    const list = byFile.get(symbol.file_id);
+    if (!list) continue;
+    for (const container of list) {
+      if (container.id === symbol.id) continue;
+      if (NESTED_TYPE_KINDS.has(container.kind)) continue;
+      if (strictlyWithinSpan(symbol, container)) {
+        functionLocals.add(symbol.id);
+        break;
+      }
+    }
+  }
   const proofCandidates = new Map<string, Map<number, ResolvedSymbolRow[]>>();
   for (const symbol of symbols) {
     if (INTERNAL_SYMBOL_KINDS.has(symbol.kind)) continue;
-    if (nested.has(symbol.id) && !typeMembers.has(symbol.id)) continue;
+    if ((nested.has(symbol.id) || functionLocals.has(symbol.id)) && !typeMembers.has(symbol.id)) {
+      continue;
+    }
     let byFileForName = proofCandidates.get(symbol.name);
     if (!byFileForName) {
       byFileForName = new Map();

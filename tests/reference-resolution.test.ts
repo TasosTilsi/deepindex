@@ -1871,6 +1871,19 @@ describe('named-import proofs (v12)', () => {
       target: null,
       confidence: 'unresolved',
     });
+    // The import itself resolved, and the proof row is the default marker that makes the
+    // resolver refuse a bare-name claim.
+    const importRow = repo.db
+      .prepare('SELECT resolved, resolved_file_id FROM imports WHERE file_id = ?')
+      .get(repo.fileId('use.ts')) as { resolved: number; resolved_file_id: number | null };
+    expect(importRow.resolved).toBe(1);
+    expect(importRow.resolved_file_id).not.toBeNull();
+    const proof = repo.db
+      .prepare(
+        `SELECT local_name, imported_name FROM import_bindings WHERE file_id = ?`
+      )
+      .get(repo.fileId('use.ts')) as { local_name: string; imported_name: string | null };
+    expect(proof).toEqual({ local_name: 'make', imported_name: 'default' });
   });
 
   it('claims exact for a Python from-import name', async () => {
@@ -1962,6 +1975,62 @@ describe('named-import proofs (v12)', () => {
       )
       .get(repo.fileId('src/use.rs')) as { imported_name: string | null } | undefined;
     expect(binding).toEqual({ imported_name: null });
+  });
+
+  it('ignores a same-named local inside a non-exported function (proof candidates)', async () => {
+    const repo = await makeRepo({
+      'lib.ts': [
+        'export function parse() { return 1; }',
+        'function wrapper() { const parse = 2; return parse; }',
+      ].join('\n'),
+      'use.ts':
+        "import { parse } from './lib.js';\n" +
+        'export function f() { return parse(); }\n',
+    });
+    const parse = repo.symbolId('lib.ts', 'parse');
+    expect(repo.ref('use.ts', 'parse')).toMatchObject({ target: parse, confidence: 'exact' });
+  });
+
+  it('ignores a same-named local inside an exported arrow (proof candidates)', async () => {
+    const repo = await makeRepo({
+      'lib.ts': [
+        'export function parse() { return 1; }',
+        'export const parseAll = () => { const parse = 2; return parse; };',
+      ].join('\n'),
+      'use.ts':
+        "import { parse } from './lib.js';\n" +
+        'export function f() { return parse(); }\n',
+    });
+    const parse = repo.symbolId('lib.ts', 'parse');
+    expect(repo.ref('use.ts', 'parse')).toMatchObject({ target: parse, confidence: 'exact' });
+  });
+
+  it('ignores a Rust fn declared inside another fn (proof candidates)', async () => {
+    const repo = await makeRepo({
+      'src/lib.rs': [
+        'pub fn helper() -> i32 { 1 }',
+        'fn outer() -> i32 { fn helper() -> i32 { 2 } helper() }',
+      ].join('\n'),
+      'src/use.rs': 'use crate::lib::helper;\nfn caller() -> i32 { helper() }\n',
+    });
+    const helper = repo.symbolId('src/lib.rs', 'helper');
+    expect(repo.ref('src/use.rs', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'exact',
+    });
+  });
+
+  it('dedupes identical proof pairs from repeated identical imports', async () => {
+    const repo = await makeRepo({
+      'lib.ts': 'export function helper() { return 1; }\n',
+      'use.ts': [
+        "import { helper } from './lib.js';",
+        "import { helper } from './lib.js';",
+        'export function f() { return helper(); }',
+      ].join('\n'),
+    });
+    const helper = repo.symbolId('lib.ts', 'helper');
+    expect(repo.ref('use.ts', 'helper')).toMatchObject({ target: helper, confidence: 'exact' });
   });
 
   it('does not create a bare-name Go proof from a package import', async () => {
