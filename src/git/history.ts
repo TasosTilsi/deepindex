@@ -8,9 +8,8 @@
 
 import type Database from 'better-sqlite3';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { sha256 } from '../fingerprint.js';
+import { readTextWithin } from '../fs-safe.js';
 import { normalizeOffset, normalizePositiveLimit } from '../graph/paging.js';
 import { resolveSymbolTarget } from '../graph/query.js';
 import type {
@@ -116,7 +115,7 @@ function matchesHead(
   if (!isCleanAtHead(topLevel, repoPath)) return false;
   if (headBlobHash(topLevel, repoPath) === storedHash) return true;
   try {
-    return sha256(readFileSync(join(repoRoot, path))) === storedHash;
+    return sha256(readTextWithin(repoRoot, path)) === storedHash;
   } catch {
     return false;
   }

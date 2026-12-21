@@ -7,10 +7,9 @@
 // budget. Fixed metadata is always included; when it alone exceeds the budget the
 // response reports the truthful cost and `truncated: true`.
 
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type Database from 'better-sqlite3';
 import { hotspots, impact } from './graph/analysis.js';
+import { readTextWithin } from './fs-safe.js';
 import { DEFAULT_LIMIT, MAX_LIMIT } from './graph/paging.js';
 import { resolveSymbolTarget, symbolContext } from './graph/query.js';
 import { weakestConfidence } from './graph/taxonomy.js';
@@ -78,7 +77,7 @@ function withSnippets(repoRoot: string, hits: readonly UsageHit[]): UsageHit[] {
     if (cached !== undefined) return cached;
     let lines: string[] | null = null;
     try {
-      const content = readFileSync(join(repoRoot, path), 'utf8');
+      const content = readTextWithin(repoRoot, path);
       lines = content.split('\n');
       if (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
     } catch {
