@@ -1121,6 +1121,56 @@ describe('deterministic reference resolution', () => {
     expect(repo.ref('a.kt', 'm')).toMatchObject({ target: m, confidence: 'heuristic' });
   });
 
+  it('resolves a Java implicit-this call to a direct member (C5)', async () => {
+    const repo = await makeRepo({
+      'A.java': [
+        'public class A {',
+        '  void helper() {}',
+        '  void caller() { helper(); }',
+        '}',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('A.java', 'helper');
+    const caller = repo.symbolId('A.java', 'caller');
+    expect(repo.ref('A.java', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'heuristic',
+    });
+    expect(repo.callEdges(caller)).toContainEqual({ to: helper, kind: 'calls' });
+  });
+
+  it('resolves a C++ implicit-this call to an in-class member', async () => {
+    const repo = await makeRepo({
+      'a.cpp': ['class A {', ' public:', '  void helper() {}', '  void caller() { helper(); }', '};'].join(
+        '\n'
+      ),
+    });
+
+    const helper = repo.symbolId('a.cpp', 'helper');
+    expect(repo.ref('a.cpp', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'heuristic',
+    });
+  });
+
+  it('resolves a Swift implicit-this call to a direct member', async () => {
+    const repo = await makeRepo({
+      'a.swift': [
+        'class A {',
+        '  func helper() {}',
+        '  func caller() { helper() }',
+        '}',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.swift', 'helper');
+    expect(repo.ref('a.swift', 'helper')).toMatchObject({
+      target: helper,
+      confidence: 'heuristic',
+    });
+  });
+
   it('keeps a nested/inner type resolvable', async () => {
     const repo = await makeRepo({
       'a.cs': [

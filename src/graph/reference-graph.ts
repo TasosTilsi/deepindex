@@ -533,6 +533,10 @@ const IMPLICIT_THIS_LANGUAGES: ReadonlySet<string> = new Set([
   'kotlin',
   'ruby',
   'scala',
+  // Java, C++ and Swift resolve an unqualified member call against the enclosing type.
+  'java',
+  'cpp',
+  'swift',
 ]);
 
 /** Innermost type-like container of `symbol` in the same file. */
