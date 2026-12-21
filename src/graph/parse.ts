@@ -1943,7 +1943,7 @@ function bindingScope(
 ): Pick<
   ParsedBinding,
   'scopeStartLine' | 'scopeStartCol' | 'scopeEndLine' | 'scopeEndCol'
-> {
+> & { lexical: boolean } {
   let scope: SyntaxNode | null = null;
   const fnScope = nearestAncestorOfType(node, functionTypes);
   if (fnScope && isParameterOccurrence(node, fnScope)) {
@@ -1962,6 +1962,7 @@ function bindingScope(
       scopeStartCol: scope.startPosition.column,
       scopeEndLine: scope.endPosition.row,
       scopeEndCol: scope.endPosition.column,
+      lexical: true,
     };
   }
   return {
@@ -1969,6 +1970,7 @@ function bindingScope(
     scopeStartCol: owner?.startCol ?? root.startPosition.column,
     scopeEndLine: owner?.endLine ?? root.endPosition.row,
     scopeEndCol: owner?.endCol ?? root.endPosition.column,
+    lexical: false,
   };
 }
 
@@ -2008,6 +2010,9 @@ function collectBindings(
     ...(config?.blockScopeNodes ?? DEFAULT_BLOCK_SCOPE_NODES),
     ...functionTypes,
   ]);
+  // A module-scope declaration's own name is not a shadow: it IS the symbol a same-file
+  // reference resolves to. Recording it with a file-wide scope would mark every use unresolved.
+  const declarationNames = new Set(symbols.map((symbol) => `${symbol.nameLine - 1}:${symbol.nameStartCol}`));
   const seen = new Set<string>();
   let truncated = false;
   const visit = (node: SyntaxNode): boolean => {
@@ -2026,22 +2031,29 @@ function collectBindings(
         functionTypes,
         blockTypes
       );
-      const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
-      if (!seen.has(key)) {
-        if (out.length >= max) {
-          truncated = true;
-          return false;
+      const isOwnModuleDeclaration =
+        symbolIndex < 0 &&
+        !scope.lexical &&
+        declarationNames.has(`${node.startPosition.row}:${node.startPosition.column}`);
+      if (!isOwnModuleDeclaration) {
+        const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
+        if (!seen.has(key)) {
+          if (out.length >= max) {
+            truncated = true;
+            return false;
+          }
+          seen.add(key);
+          const { lexical: _lexical, ...span } = scope;
+          out.push({
+            name: node.text,
+            startLine: node.startPosition.row,
+            startCol: node.startPosition.column,
+            endLine: node.endPosition.row,
+            endCol: node.endPosition.column,
+            ...span,
+            symbolIndex,
+          });
         }
-        seen.add(key);
-        out.push({
-          name: node.text,
-          startLine: node.startPosition.row,
-          startCol: node.startPosition.column,
-          endLine: node.endPosition.row,
-          endCol: node.endPosition.column,
-          ...scope,
-          symbolIndex,
-        });
       }
     }
     for (const child of node.namedChildren) {

@@ -404,6 +404,8 @@ interface RefRow {
   file_id: number;
   name: string;
   kind: string;
+  start_line: number;
+  start_col: number;
   receiver: string | null;
   receiver_type: string | null;
   from_symbol_id: number | null;
@@ -450,6 +452,16 @@ function isWithinSpan(inner: Span, outer: Span): boolean {
     inner.end_line < outer.end_line ||
     (inner.end_line === outer.end_line && inner.end_col <= outer.end_col);
   return startsAfter && endsBefore;
+}
+
+/** Whether a 0-based (row, column) position sits inside a stored binding scope. Scope spans are
+ *  end-exclusive, unlike symbol spans: a scope ending at row 3 column 0 contains nothing on
+ *  row 3. */
+function positionInScope(scope: Span, row: number, col: number): boolean {
+  if (row < scope.start_line || row > scope.end_line) return false;
+  if (row === scope.end_line && col >= scope.end_col) return false;
+  if (row === scope.start_line && col < scope.start_col) return false;
+  return true;
 }
 
 /**
@@ -713,7 +725,8 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     .all() as ResolvedSymbolRow[];
   const refs = db
     .prepare(
-      `SELECT id, file_id, name, kind, receiver, receiver_type, from_symbol_id
+      `SELECT id, file_id, name, kind, start_line, start_col, receiver, receiver_type,
+              from_symbol_id
          FROM symbol_refs
         ORDER BY id`
     )
@@ -742,18 +755,48 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     id: number;
     language: string | null;
   }>;
-  // Parameter/local names per owning symbol. A bare occurrence whose name is bound
-  // in the enclosing symbol's scope is that local, not a reference to a same-named
-  // function elsewhere.
+  // Parameter/local bindings per file (schema v12). A bare occurrence is shadowed only when
+  // the binding's lexical scope contains it, so a callback parameter no longer shadows the
+  // rest of the symbol that contains the callback.
   const bindingRows = db
-    .prepare('SELECT symbol_id, name FROM local_bindings')
-    .all() as Array<{ symbol_id: number; name: string }>;
-  const shadowedBySymbol = new Map<number, Set<string>>();
+    .prepare(
+      `SELECT file_id, name, scope_start_line, scope_start_col, scope_end_line, scope_end_col
+         FROM local_bindings`
+    )
+    .all() as Array<{
+    file_id: number;
+    name: string;
+    scope_start_line: number;
+    scope_start_col: number;
+    scope_end_line: number;
+    scope_end_col: number;
+  }>;
+  const bindingsByFile = new Map<number, Map<string, Span[]>>();
   for (const row of bindingRows) {
-    const names = shadowedBySymbol.get(row.symbol_id);
-    if (names) names.add(row.name);
-    else shadowedBySymbol.set(row.symbol_id, new Set([row.name]));
+    let byName = bindingsByFile.get(row.file_id);
+    if (!byName) {
+      byName = new Map();
+      bindingsByFile.set(row.file_id, byName);
+    }
+    const scopes = byName.get(row.name);
+    const scope: Span = {
+      start_line: row.scope_start_line,
+      start_col: row.scope_start_col,
+      end_line: row.scope_end_line,
+      end_col: row.scope_end_col,
+    };
+    if (scopes) scopes.push(scope);
+    else byName.set(row.name, [scope]);
   }
+  /** Whether a binding of `name` in `fileId` lexically contains the reference position.
+   *  `symbol_refs.start_line` is 1-based; binding scopes are 0-based and end-exclusive. */
+  const isShadowed = (fileId: number, name: string, ref: RefRow): boolean => {
+    const scopes = bindingsByFile.get(fileId)?.get(name);
+    if (!scopes) return false;
+    const row = ref.start_line - 1;
+    const col = ref.start_col;
+    return scopes.some((scope) => positionInScope(scope, row, col));
+  };
 
   // Name-based resolution only considers module-level symbols: a free call must never
   // bind to a class/type member. `byFile` keeps every symbol so receiver-typed lookups
@@ -843,23 +886,14 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     for (const ref of refs) {
       const imported = importsByFile.get(ref.file_id);
 
-      // 0. Shadowing. A bare occurrence whose name is a parameter/local of its
-      //    enclosing symbol is a local usage, never a call to a same-named
-      //    function. This runs before every name-matching rule (including the
-      //    implicit-`this` member rule) so a shadowed name cannot bind anywhere.
-      //    Value bindings do not shadow TYPE names in TS/Java/C#/Rust, so `type`
-      //    occurrences keep resolving. Receiver-qualified occurrences follow the
-      //    receiver rule instead: a local named like the member does not make
-      //    `s.foo()` a local call. Scope is intentionally per owning symbol, so
-      //    lexical capture from an outer symbol is not modelled (and a block
-      //    binding is treated as shadowing the whole owner).
-      if (
-        ref.kind !== 'type' &&
-        !ref.receiver &&
-        !ref.receiver_type &&
-        ref.from_symbol_id !== null &&
-        shadowedBySymbol.get(ref.from_symbol_id)?.has(ref.name) === true
-      ) {
+      // 0. Shadowing. A bare occurrence whose position is inside a same-file binding's
+      //    lexical scope is that local, never a call to a same-named function elsewhere.
+      //    This runs before every name-matching rule (including the implicit-`this` member
+      //    rule) so a shadowed name cannot bind anywhere. Value bindings do not shadow TYPE
+      //    names in TS/Java/C#/Rust, so `type` occurrences keep resolving. Receiver-qualified
+      //    occurrences follow the receiver rule instead: a local named like the member does
+      //    not make `s.foo()` a local call.
+      if (ref.kind !== 'type' && !ref.receiver && !ref.receiver_type && isShadowed(ref.file_id, ref.name, ref)) {
         resolve(ref.id, null, 'unresolved');
         continue;
       }
@@ -926,13 +960,10 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
           // 1b. Namespace/package membership. The receiver names an import alias
           //     (`import * as lib`, Python `import lib`, Rust `use ... as ns`), so the
           //     imported file's unique exported member with this name is the target.
-          //     A local/parameter that shadows the alias is that local, not the import,
+          //     A local/parameter whose lexical scope contains this use shadows the alias,
           //     so the alias rule is skipped. A missing or ambiguous member stays
           //     unresolved instead of falling through to a same-named free function.
-          const shadowed =
-            ref.from_symbol_id !== null &&
-            shadowedBySymbol.get(ref.from_symbol_id)?.has(ref.receiver) === true;
-          const targets = shadowed
+          const targets = isShadowed(ref.file_id, ref.receiver, ref)
             ? undefined
             : importTargets.get(importBindingKey(ref.file_id, ref.receiver));
           if (targets?.size === 1) {

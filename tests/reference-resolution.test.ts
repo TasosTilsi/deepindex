@@ -805,14 +805,13 @@ describe('deterministic reference resolution', () => {
           WHERE file_id = ? AND name = 'localRun' AND receiver IS NULL ORDER BY id`
       )
       .all(repo.fileId('a.ts')) as Array<{ target: number | null; confidence: string }>;
-    // Both bare calls name the local const: the in-scope one by its own span and
-    // the out-of-scope one through module-level name matching (locals nested in a
-    // method are not direct members, so they stay in the name index). This is the
-    // known module-level-local limitation documented in the release notes.
+    // The in-scope call is shadowed by the local binding (v12: the binding's scope is the
+    // method body, so it no longer leaks to the sibling method). The out-of-scope call still
+    // binds the local through module-level name matching — the documented one-line limitation:
+    // locals nested in a method are not direct members, so they stay in the name index.
     expect(bareCalls).toHaveLength(2);
-    for (const row of bareCalls) {
-      expect(row).toMatchObject({ target: local, confidence: 'exact' });
-    }
+    expect(bareCalls[0]).toMatchObject({ target: null, confidence: 'unresolved' });
+    expect(bareCalls[1]).toMatchObject({ target: local, confidence: 'exact' });
 
     // A receiver access is not a bare call: `localRun` is not a member of `A`.
     const receiverRef = repo.db
@@ -1400,6 +1399,113 @@ describe('deterministic reference resolution', () => {
         ext
       ).toBe(true);
     }
+  });
+
+  it('scopes a callback parameter to the callback, not its enclosing function', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function outer(cb) {',
+        '  [cb].map((helper) => helper());',
+        '  return helper();',
+        '}',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.ts', 'helper');
+    const refs = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call' ORDER BY id`
+      )
+      .all(repo.fileId('a.ts')) as Array<{ target: number | null; confidence: string }>;
+
+    expect(refs).toHaveLength(2);
+    // Inside the callback the parameter shadows the module function...
+    expect(refs[0]).toMatchObject({ target: null, confidence: 'unresolved' });
+    // ...but the sibling call in the enclosing function is outside that scope.
+    expect(refs[1]).toMatchObject({ target: helper, confidence: 'exact' });
+
+    // The persisted binding carries its arrow scope, not the enclosing symbol's span.
+    const binding = repo.db
+      .prepare(
+        `SELECT symbol_id, scope_start_line, scope_end_line FROM local_bindings
+          WHERE file_id = ? AND name = 'helper'`
+      )
+      .get(repo.fileId('a.ts')) as {
+      symbol_id: number | null;
+      scope_start_line: number;
+      scope_end_line: number;
+    };
+    expect(binding.scope_start_line).toBe(2);
+    expect(binding.scope_end_line).toBe(2);
+  });
+
+  it('lets a symbol-less top-level callback parameter shadow only the callback', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        '(helper) => helper();',
+        'export function caller() { return helper(); }',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.ts', 'helper');
+    const refs = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call' ORDER BY id`
+      )
+      .all(repo.fileId('a.ts')) as Array<{ target: number | null; confidence: string }>;
+    expect(refs).toHaveLength(2);
+    expect(refs[0]).toMatchObject({ target: null, confidence: 'unresolved' });
+    expect(refs[1]).toMatchObject({ target: helper, confidence: 'exact' });
+
+    const binding = repo.db
+      .prepare(
+        `SELECT symbol_id, scope_start_line, scope_end_line FROM local_bindings
+          WHERE file_id = ? AND name = 'helper'`
+      )
+      .get(repo.fileId('a.ts')) as {
+      symbol_id: number | null;
+      scope_start_line: number;
+      scope_end_line: number;
+    };
+    expect(binding.symbol_id).toBeNull();
+    expect(binding.scope_start_line).toBe(1);
+    expect(binding.scope_end_line).toBe(1);
+  });
+
+  it('ends a block-scoped const shadow at the block boundary', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller(flag) {',
+        '  if (flag) { const helper = () => 2; }',
+        '  return helper();',
+        '}',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.ts', 'helper');
+    expect(repo.ref('a.ts', 'helper')).toMatchObject({ target: helper, confidence: 'exact' });
+  });
+
+  it('keeps a var binding shadowing the whole function', async () => {
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function helper() { return 1; }',
+        'export function caller(flag) {',
+        '  if (flag) { var helper = 2; }',
+        '  return helper();',
+        '}',
+      ].join('\n'),
+    });
+
+    expect(repo.ref('a.ts', 'helper')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
   });
 
   it('leaves calls shadowed by Rust for/if-let/match bindings unresolved', async () => {
