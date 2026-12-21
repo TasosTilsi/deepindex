@@ -69,6 +69,19 @@ describe('build lock', () => {
     }
   });
 
+  it('does not fail when the repo root no longer exists', () => {
+    const { dir } = makeRepo();
+    try {
+      // A build pointed at a deleted checkout must reach the "not an existing directory"
+      // warning, not fail on the lock path.
+      const missing = join(dir, 'missing', 'x.db');
+      const lock = acquireBuildLock({ name: missing } as Database.Database, dir);
+      expect(() => lock.release()).not.toThrow();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a fresh lock held by a live process', async () => {
     const { dir, dbPath } = makeRepo();
     try {

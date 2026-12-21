@@ -108,7 +108,11 @@ export function acquireBuildLock(db: Database.Database, root: string): BuildLock
         },
       };
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      const code = (err as NodeJS.ErrnoException).code;
+      // The database directory is gone (a missing repo root, or a deleted checkout). There
+      // is no store to contend with; buildGraph's own existence check reports the real problem.
+      if (code === 'ENOENT') return { release: () => {} };
+      if (code !== 'EEXIST') throw err;
       const holder = readHolder(lockPath);
       if (!isStale(lockPath, holder)) {
         throw new BuildLockedError(lockPath, holder);
