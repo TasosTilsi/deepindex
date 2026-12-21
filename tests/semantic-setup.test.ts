@@ -86,7 +86,41 @@ describe('semantic setup/status/on/off', { timeout: 30_000 }, () => {
       expect(r.output).toContain('embedded 4');
       const cfg = loadSemanticConfig(repo);
       expect(cfg).toMatchObject({ enabled: true, model: 'minilm', modelPath });
+      // An in-repo model directory is persisted relative to the repo root, not as an
+      // absolute path, so the config survives a checkout move.
+      expect(readFileSync(join(repo, '.deepindex.toml'), 'utf8')).toContain(
+        'model_path = "models/minilm"'
+      );
     } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('uses an external model_path for this run without persisting it', async () => {
+    const repo = tempRepo();
+    const external = mkdtempSync(join(tmpdir(), 'deepindex-external-model-'));
+    for (const rel of ['config.json', 'tokenizer.json', 'onnx/model.onnx']) {
+      mkdirSync(dirname(join(external, rel)), { recursive: true });
+      writeFileSync(join(external, rel), '{}');
+    }
+    try {
+      const fetchModel = vi.fn(async () => {});
+      const r = await semanticSetup({
+        repoPath: repo,
+        dbPath: join(repo, 'none.db'),
+        modelPath: external,
+        fetchModel,
+        embed: async () => ({ embedded: 0 }),
+      });
+      expect(r.exitCode).toBe(0);
+      expect(fetchModel).not.toHaveBeenCalled();
+      expect(r.output).toContain(`DEEPINDEX_MODEL_PATH=${external}`);
+      // The loader refuses an out-of-repo model_path, so persisting it would silently
+      // do nothing. The run uses it; later runs use the env var named in the message.
+      expect(loadSemanticConfig(repo).modelPath).toBeUndefined();
+      expect(readFileSync(join(repo, '.deepindex.toml'), 'utf8')).not.toContain('model_path');
+    } finally {
+      rmSync(external, { recursive: true, force: true });
       rmSync(repo, { recursive: true, force: true });
     }
   });

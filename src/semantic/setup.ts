@@ -2,7 +2,7 @@
 // only command besides `install` that may fetch; status reports the degradation
 // contract; on/off edit only the config.
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type Database from 'better-sqlite3';
 import { initDb } from '../graph/db.js';
 import { commandError, commandOk, type CommandResult } from '../commands/result.js';
@@ -65,6 +65,20 @@ export async function semanticSetup(opts: SemanticSetupOptions): Promise<Command
     const check = checkModelPath(modelPath);
     if (!check.ok) return commandError(`deepindex semantic setup: ${check.message}`);
   }
+  // The config loader deliberately ignores a model_path outside the repository (a cloned
+  // repo must not point the embedder at arbitrary host paths). Persist only an in-repo path,
+  // relative, so it also survives checkout moves; an external directory stays this-run-only
+  // and is used through DEEPINDEX_MODEL_PATH thereafter.
+  const insideRepo =
+    cliPath === undefined
+      ? undefined
+      : (() => {
+          const rel = relative(repoPath, cliPath);
+          return rel !== '' && !rel.startsWith('..') && !isAbsolute(rel)
+            ? rel.split(sep).join('/')
+            : undefined;
+        })();
+  const externalPath = cliPath !== undefined && insideRepo === undefined;
 
   if (!modelPath && !hasCachedModel(model)) {
     const fetchFn = opts.fetchModel ?? fetchModel;
@@ -80,7 +94,7 @@ export async function semanticSetup(opts: SemanticSetupOptions): Promise<Command
     updateSemanticConfig(repoPath, {
       enabled: true,
       model: modelKey,
-      ...(cliPath ? { modelPath: cliPath } : {}),
+      ...(insideRepo ? { modelPath: insideRepo } : {}),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -88,10 +102,14 @@ export async function semanticSetup(opts: SemanticSetupOptions): Promise<Command
   }
 
   const where = modelPath ? `local ${modelPath}` : `cache ${modelCacheDir()}`;
+  const externalNote =
+    externalPath && modelPath
+      ? `; set DEEPINDEX_MODEL_PATH=${modelPath} so later runs use this local model`
+      : '';
   const dbPath = resolve(opts.dbPath ?? '.deepindex.db');
   if (!existsSync(dbPath)) {
     return commandOk(
-      `semantic ready — model ${model} (${where}); no index at ${dbPath} — run \`deepindex index ${repoPath}\` to embed`
+      `semantic ready — model ${model} (${where}); no index at ${dbPath} — run \`deepindex index ${repoPath}\` to embed${externalNote}`
     );
   }
 
@@ -105,7 +123,7 @@ export async function semanticSetup(opts: SemanticSetupOptions): Promise<Command
       modelPath,
     });
     return commandOk(
-      `semantic ready — model ${model} (${where}); embedded ${result.embedded}`
+      `semantic ready — model ${model} (${where}); embedded ${result.embedded}${externalNote}`
     );
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
