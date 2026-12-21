@@ -179,7 +179,7 @@ export function backupFiles(
 
 /** Adds the index artifact and the backup directory to .gitignore. Idempotent. */
 export function ensureGitignore(repoRoot: string, dryRun: boolean): string[] {
-  const wanted = ['.deepindex.db', '.deepindex.db-*', `${BACKUP_ROOT}/`];
+  const wanted = ['.deepindex.db', '.deepindex.db-*', '*.build.lock', `${BACKUP_ROOT}/`];
   const path = join(repoRoot, '.gitignore');
   if (refuseSymlinkedTarget(path, repoRoot)) return [];
   const text = existsSync(path) ? readFileSync(path, 'utf8') : '';

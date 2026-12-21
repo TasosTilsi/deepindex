@@ -176,7 +176,7 @@ describe('the files install creates or edits', () => {
     try {
       writeFileSync(join(repo, '.gitignore'), 'node_modules\n');
       const added = ensureGitignore(repo, false);
-      expect(added).toEqual(['.deepindex.db', '.deepindex.db-*', `${BACKUP_ROOT}/`]);
+      expect(added).toEqual(['.deepindex.db', '.deepindex.db-*', '*.build.lock', `${BACKUP_ROOT}/`]);
 
       const text = readFileSync(join(repo, '.gitignore'), 'utf8');
       expect(text).toContain('node_modules');
@@ -270,7 +270,7 @@ describe('the envelope as a whole', () => {
       const actions = scaffoldRepo(repo, { dryRun: true, guidance: 'codex' });
       expect(actions).toEqual([
         'would write .deepindex.toml',
-        'would add .deepindex.db, .deepindex.db-*, .deepindex-backup/ to .gitignore',
+        'would add .deepindex.db, .deepindex.db-*, *.build.lock, .deepindex-backup/ to .gitignore',
         'would add npm scripts: di:index, di:health, di:serve, di:retrieve',
         'would document deepindex in AGENTS.md',
       ]);
