@@ -792,7 +792,7 @@ Expected: FAIL — current code uses `parsed_at` and returns `0.5`.
 **Files:**
 - Test: `tests/cli.test.ts`
 
-- [ ] **Step 1: Add tests** for `index` (repo not found → 2), `retrieve` (bad `--top-k` → 2), `search` (bad `--limit`/`--mode` → 2), `install` (unknown harness → 2), `mcp serve` (no index → 2).
+- [ ] **Step 1: Add tests** for `index` (repo not found → 2), `retrieve` (bad `--top-k` → 2), `search` (bad `--limit` → 2; the removed `--mode` → 2 with a migration hint), `install` (unknown harness → 2), `mcp serve` (no index → 2).
 - [ ] **Step 2: Run and fix** any mismatches.
 - [ ] **Step 3: Commit** (`test(cli): assert documented exit codes`).
 

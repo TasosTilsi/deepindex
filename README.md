@@ -31,7 +31,7 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 | **Data-flow analysis** | SQL/data-flow extraction (CREATE TABLE, queries, ORM, config mappings), Table↔Query↔Service projection, impact analysis, parallel-storage detection. |
 | **Git-history knowledge graph** | Walk git history, extract typed entities (decision, bug_fix, pattern, tech_debt, concept, breaking_change, security_fix, workflow) with bidirectional backlinks + FTS5 search. |
 | **Health scoring** | Deterministic health score (freshness/consistency/coverage/confidence) that gates LLM calls. |
-| **Retrieval** | Hybrid ranking (TF-IDF + graph proximity) + FTS5 entity search. |
+| **Retrieval** | Hybrid semantic ranking (vector KNN + FTS5 + graph proximity) with lexical fallback, on by default after `deepindex install`; TF-IDF + graph proximity for `retrieve`. |
 | **Repair** | 4-stage pipeline: rebuild → cache invalidate → git-history probe → optional LLM. |
 | **Requirements traceability** | `@req` code annotations linked to requirements; coverage reports. |
 | **MCP server** | 13 read-only tools over the merged store (stdio, stderr-only logging). |
@@ -46,6 +46,7 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 - **One database** — a single SQLite store (schema v12) holds the symbol/import/reference graph, data-flow graph, and temporal knowledge graph.
 - **Deterministic code intelligence** — reference extraction and resolution run at index time. `explain <symbol>` returns definitions, usages, callers, callees, impact, risk, and history in one budgeted call; nothing is silently claimed as exact.
 - **Local-first** — no SaaS, no API key, no cloud. Runs entirely on your machine.
+- **Semantic by default, no silent network** — install enables the vector layer and fetches the pinned model once on a terminal; a pipe fetches nothing. Only install (TTY) and `deepindex semantic setup` touch the network; every other command degrades to lexical.
 - **Multi-harness** — MCP + hooks for Claude Code, Codex, OpenCode, and DeepSeek Harness.
 - **Self-healing** — health scoring + a repair pipeline that re-resolves imports, invalidates cache, probes git history, and (optionally) consults an LLM. Sessions auto-repair deterministically (repair stages 1-3) whenever the health score drops below the configured threshold; the stage-4 LLM consultation stays manual/optional.
 - **Token-efficient** — retrieval assembles minimal context; health gates LLM calls; cache avoids re-computation. Measured ~85% fewer context tokens per task than grep-fallback on this repo (method + caveats: [USAGE → Measured token savings](docs/USAGE.md#measured-token-savings)).
@@ -78,8 +79,13 @@ deepindex serve
 # Index git history into the knowledge graph
 deepindex git-index <repo>
 
-# Search the knowledge graph
+# Search the knowledge graph — hybrid when vectors are ready, lexical fallback
 deepindex search "auth"
+deepindex search "auth" --lexical
+
+# Semantic layer: on by default after install; bootstrap it manually here
+deepindex semantic setup
+deepindex semantic status
 
 # Code intelligence: find, usages, callers, impact, explain, history, analyze
 deepindex find "parseConfig"

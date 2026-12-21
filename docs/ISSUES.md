@@ -10,7 +10,7 @@ Fixes landed in this checkout (0.3.4-dev), each driven red→green: a failing te
 
 ### DI-01 — `@huggingface/transformers` is not a published dependency (HIGH)
 
-- **Evidence:** `src/semantic/embedder.ts` imports `@huggingface/transformers` at runtime (`importTransformers()`); `package.json` `dependencies`/`optionalDependencies` do not contain it (still true on 0.3.4-dev). `embed --fetch-model` exits 0 with a warning: "semantic layer unavailable … (install hint: pnpm add @huggingface/transformers)".
+- **Evidence:** `src/semantic/embedder.ts` imports `@huggingface/transformers` at runtime (`importTransformers()`); `package.json` `dependencies`/`optionalDependencies` do not contain it (still true on 0.3.4-dev). The bootstrap (then `embed --fetch-model`, removed in 0.4.0 in favor of `deepindex semantic setup`) exits with a warning: "semantic layer unavailable … (install hint: pnpm add @huggingface/transformers)".
 - **Impact:** the entire vector layer (embeddings, vec KNN in hybrid search, the markdown `doc` corpus) is unreachable for any pinned-npx consumer — which is the documented recommended install path. Hybrid `semantic_search` degrades to FTS5+file fusion (still functional, weaker).
 - **Fix:** ship it in `dependencies` (or `optionalDependencies` with a clean install-time message). One-line package.json change; doubles the effective value of the npm distribution.
 - **Status:** FIXED in 0.3.4-dev — ships in `optionalDependencies` pinned to `"3.8.1"` (exact): default installs get the vector layer, `--omit=optional` is the escape hatch, and the existing `SemanticUnavailableError` stays the fallback message. This reverses the recorded EMBD-07 decision; the embedder comment and USAGE document the new posture.
@@ -33,10 +33,10 @@ Fixes landed in this checkout (0.3.4-dev), each driven red→green: a failing te
 
 ### DI-04 — Model weights are invisible to dependency audits (LOW-MEDIUM, supply chain)
 
-- **Evidence:** weights arrive via an out-of-band runtime download; no checksum verification; not part of any SBOM a consumer's audit tooling (CycloneDX, osv-scanner) can see. The explicit opt-in gate (`--fetch-model`) and local-only inference are good — keep them.
+- **Evidence:** weights arrive via an out-of-band runtime download; no checksum verification; not part of any SBOM a consumer's audit tooling (CycloneDX, osv-scanner) can see. The explicit bootstrap gate (then `--fetch-model`, now `deepindex semantic setup`) and local-only inference are good — keep them.
 - **Impact:** governance/framework consumers that run dependency-audit gates cannot account for the fetched artifact; tampering would be undetectable.
 - **Fix:** checksum-verify the download, document the model's license (Apache-2.0) and origin in USAGE, and keep the download opt-in.
-- **Status:** FIXED in 0.3.4-dev — fetch-time sha256 verification of present LFS weights against the HuggingFace tree listing; digests recorded in the marker file. USAGE "Semantic mode" documents origin, license, cache location, and an explicit SBOM/audit note (the fetched artifact is out-of-band for CycloneDX/osv-scanner). The `--fetch-model` opt-in gate is unchanged.
+- **Status:** FIXED in 0.3.4-dev — fetch-time sha256 verification of present LFS weights against the HuggingFace tree listing; digests recorded in the marker file. USAGE "Semantic mode" documents origin, license, cache location, and an explicit SBOM/audit note (the fetched artifact is out-of-band for CycloneDX/osv-scanner). The explicit bootstrap gate continues as `deepindex semantic setup` (`--fetch-model` was removed in 0.4.0).
 
 ### DI-05 — `deepindex install` writes bare `deepindex` (MEDIUM)
 
@@ -154,7 +154,7 @@ measured evidence. Branch `fix/backlog-v0.3.5`.
 ### DI-15 — The auto-embed gate suite depended on the machine (LOW)
 
 - **Evidence:** the suite asserted the "model uncached" branch without controlling the cache location, so
-  it only held where `embed --fetch-model` had never run. With a warm cache the gate opened, the `vi.fn()`
+  it only held where the model-fetch bootstrap had never run. With a warm cache the gate opened, the `vi.fn()`
   loader returned undefined, and the run failed with
   `embed failed: Cannot read properties of undefined (reading 'embed')`.
 - **Fix:** `tests/hooks.test.ts` pins `DEEPINDEX_MODEL_CACHE_DIR` to an empty directory for that describe

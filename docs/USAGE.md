@@ -34,8 +34,9 @@ Sanctioned meaning changes in 0.4.0 (each documented and tested):
 - **Method symbols are now captured** (TypeScript/JavaScript, Go, and where a grammar exposes
   them), so symbol counts, retrieve seeds, dashboard counts, and call edges rise.
 
-Existing `retrieve`, `search`, `semantic_search`, CLI, MCP, and dashboard output shapes stay
-backward compatible; the new fields and surfaces are additive.
+Existing `retrieve`, `search` text output, MCP, and dashboard shapes stay backward compatible;
+new fields are additive. The 0.4.0 semantic CLI intentionally breaks three flags and the search
+JSON shape — see [Semantic mode](#semantic-mode) and the CHANGELOG migration table.
 
 The older note about import classification still applies if you jump from a pre-0.3.5 store:
 that fix is also covered by the forced re-parse above, so no separate `--rebuild` is required.
@@ -208,8 +209,10 @@ deepindex git-sync <repo>
 # Force a full reindex
 deepindex git-sync <repo> --full
 
-# Search the knowledge graph (FTS5)
+# Search the knowledge graph — hybrid by default when vectors are ready,
+# lexical fallback otherwise; --lexical forces the lexical page
 deepindex search "auth"
+deepindex search "auth" --lexical
 ```
 
 Entities are typed: `decision`, `bug_fix`, `pattern`, `tech_debt`, `concept`, `breaking_change`, `security_fix`, `workflow`. They have bidirectional backlinks with typed relationships (`fixes`, `implements`, `depends_on`, `relates_to`, `breaks`).
@@ -323,20 +326,34 @@ Caveats — read before quoting these numbers:
 
 ## Semantic mode
 
-```bash
-# Explicit opt-in bootstrap — downloads the embedding model (the ONLY network path)
-deepindex embed --fetch-model
+Semantic search is **on by default**. `deepindex install` enables it, fetches the pinned model
+once when a terminal is attached, and embeds the first index. A pipe or CI run writes
+`enabled = true`, fetches nothing, and prints one line telling you to run
+`deepindex semantic setup`.
 
-# Enable per repo (.deepindex.toml)
-[semantic]
-enabled = true
-# model = bge   # optional: Xenova/bge-small-en-v1.5 (default: minilm)
-```
+| Command | What it does |
+|---|---|
+| `deepindex semantic setup [repo] [-d db] [--model minilm\|bge] [--model-path <dir>] [--full]` | The explicit bootstrap: validate the model, fetch the pinned revision (or use a local export), write `enabled = true` and the chosen model, embed the current index. Exit 2 for usage/config, 1 for fetch/verify/load/embed failures. |
+| `deepindex semantic status [repo] [--json]` | Report `ready` / `lexical-disabled` / `lexical-uncached` / `degraded`, the model and revision, cache and marker state, vector coverage and reason. Always exits 0. |
+| `deepindex semantic on\|off [repo]` | Edit only the config. `on` prints the setup command when the model is missing. |
+| `deepindex install --no-semantic` | Write `enabled = false`; never fetch. |
+| `deepindex install --semantic` | Force enable + fetch even when the config said `false` (including without a TTY). |
+| `deepindex search <q>` | Hybrid by default when the layer is ready; lexical fallback otherwise. |
+| `deepindex search <q> --lexical` | Force the lexical page. |
+| `deepindex embed [repo] [--full]` | Advanced incremental embedding (hash-guarded). Never fetches. |
 
-- **Dependency**: `@huggingface/transformers` ships as an `optionalDependency` — installed by default, so pinned `npx -y deepindex@<version>` consumers get the vector layer. Escape hatch: `npm i --omit=optional` / `pnpm i --no-optional`. Without it every semantic feature degrades to a warning + lexical fallback — never a crash.
+`search --json` emits `{ mode, degraded, degraded_reason?, results }`. MCP `semantic_search`
+keeps `mode` and adds `degraded` / `degraded_reason`; a degraded answer is a successful result,
+not `isError`.
+
+- **Network guarantee**: only `deepindex install` (TTY, unless `--no-semantic`) and
+  `deepindex semantic setup` may access the network, and only for the pinned model revision plus
+  its tree listing (checksums). `index`, `search`, `retrieve`, `status`, MCP tools, the
+  dashboard, hooks, and every model load never fetch.
+- **Dependency**: `@huggingface/transformers` ships as an `optionalDependency` — installed by default, so pinned `npx -y deepindex@<version>` consumers get the vector layer. Escape hatch: `npm i --omit=optional` / `pnpm i --no-optional`. Without it every semantic feature degrades to a warning + lexical fallback — never a crash. A default install is roughly 827 MB (the native stack dominates); core-only via `--omit=optional` is roughly 242 MB.
 - **Audit advisories**: `npm audit` can report findings against `sharp` and `onnxruntime-node`, the transitive native dependencies of the optional `@huggingface/transformers` package. Core indexing, health scoring, and lexical retrieval never load them. MCP tools other than `semantic_search` never do either; `semantic_search` reaches them only when the semantic layer is enabled and its embedder is available. If those advisories are unacceptable to your policy, install with `--omit=optional` (or `pnpm i --no-optional`): the vector layer degrades to the documented lexical fallback, and no native binary is installed.
-- **Model**: `Xenova/all-MiniLM-L6-v2` (Apache-2.0, [huggingface.co/Xenova/all-MiniLM-L6-v2](https://huggingface.co/Xenova/all-MiniLM-L6-v2)) — 384-dim MiniLM; `Xenova/bge-small-en-v1.5` is selectable. Inference is local-only — code snippets never leave the machine; only the one-time model fetch touches the network.
-- **Reproducibility pin**: the model revision is pinned per release (commit sha recorded in `MODEL_CONFIGS` in the source) and passed to every pipeline fetch/load — two machines running the same deepindex version fetch identical weights. A cached model fetched under a different revision triggers a stderr warning on load; re-run `deepindex embed --fetch-model` to re-pin.
+- **Model**: `Xenova/all-MiniLM-L6-v2` (Apache-2.0, [huggingface.co/Xenova/all-MiniLM-L6-v2](https://huggingface.co/Xenova/all-MiniLM-L6-v2)) — 384-dim MiniLM; `Xenova/bge-small-en-v1.5` is selectable. Inference is local-only — code snippets never leave the machine; only the bootstrap touches the network.
+- **Reproducibility pin**: the model revision is pinned per release (commit sha recorded in `MODEL_CONFIGS` in the source) and passed to every pipeline fetch/load — two machines running the same deepindex version fetch identical weights. A cached model fetched under a different revision triggers a stderr warning on load; re-run `deepindex semantic setup` to re-pin.
 - **Supply chain**: fetched LFS weight files are sha256-verified against the HuggingFace tree listing at fetch time; the verified digests + revision are recorded in `<cache>/<model>/.deepindex-model.json`. NOTE for audit tooling: the weights arrive via this explicit out-of-band download and are NOT visible to CycloneDX / osv-scanner SBOMs — account for the artifact via the marker file. Cache location: `~/.deepindex/models` (override: `DEEPINDEX_MODEL_CACHE_DIR`).
 
 ### Offline / air-gapped use (`model_path`)
@@ -350,8 +367,11 @@ model_path = "/opt/models/all-MiniLM-L6-v2"
 ```
 
 ```bash
-# or inject it in CI without touching committed config
-DEEPINDEX_MODEL_PATH=/opt/models/all-MiniLM-L6-v2 deepindex embed
+# Validate + embed from a local export; no network call
+deepindex semantic setup --model-path /opt/models/all-MiniLM-L6-v2
+
+# Or inject it in CI without touching committed config
+DEEPINDEX_MODEL_PATH=/opt/models/all-MiniLM-L6-v2 deepindex semantic setup
 ```
 
 The directory is a standard HuggingFace / `optimum-cli export onnx` layout:
@@ -365,9 +385,20 @@ all-MiniLM-L6-v2/
   onnx/model_quantized.onnx  # quantized; selected automatically with dtype q8
 ```
 
-- `DEEPINDEX_MODEL_PATH` wins over the TOML value; a relative value resolves against the repository root (against the cwd for the environment variable).
-- `deepindex embed --fetch-model` with a valid `model_path` prints `model_path … set — skipping download` and exits without a network call. With an invalid one it reports what is missing and exits **2**: you asked for the model, the configuration points somewhere wrong, and a silent success would tell CI the bootstrap worked.
-- **No load path fetches.** `allowRemoteModels` is forced off on every load, not only for `model_path`: a partially populated cache used to be able to fall through to a silent download, contradicting the "no auto-download" guarantee.
+- Precedence: CLI `--model-path` > `DEEPINDEX_MODEL_PATH` > `[semantic] model_path` > the
+  fetched cache. A relative TOML value resolves against the repository root; the environment
+  variable and the CLI flag resolve against the cwd.
+- A local directory skips the download and cached-weight checksum verification. A missing
+  `config.json`, `tokenizer.json`, or ONNX weight is a usage error (exit **2**).
+- **No load path fetches.** `allowRemoteModels` is forced off on every load, not only for
+  `model_path`: a partially populated cache cannot fall through to a silent download.
+
+### Environment
+
+| Variable | Meaning |
+|---|---|
+| `DEEPINDEX_MODEL_PATH` | Local model directory; wins over `[semantic] model_path`, loses to `--model-path`. Relative values resolve against the cwd. |
+| `DEEPINDEX_MODEL_CACHE_DIR` | Where fetched models live. Default `~/.deepindex/models`. |
 
 ## Data-Flow & Requirements
 
@@ -477,7 +508,7 @@ The MCP server exposes **13 read-only tools**.
 | Tool | Purpose |
 |------|---------|
 | `search_knowledge` | FTS5 keyword search over entities. |
-| `semantic_search` | Hybrid semantic (vector + lexical + file) search. |
+| `semantic_search` | Hybrid semantic (vector + lexical + file) search. `mode` stays as an escape hatch; a lexical fallback returns `degraded: true` + `degraded_reason`, not an error. |
 | `get_entity`, `get_backlinks`, `get_decisions`, `get_bugs`, `get_patterns` | Entity detail, relationship traversal, and category browsing. |
 | `find_symbol` | Ranked symbol declarations. |
 | `find_usages` | Paged resolved occurrences of one symbol. |
@@ -516,6 +547,10 @@ deepindex install --harness deepseek-harness
 
 # See what it would do, and write nothing
 deepindex install --harness claude-code --dry-run
+
+# Semantic opt-out / force (default: on; a TTY fetches the pinned model once)
+deepindex install --no-semantic
+deepindex install --semantic
 ```
 
 Beyond the harness wiring it creates or updates, so the repository is usable the moment the
@@ -523,7 +558,8 @@ command returns:
 
 | Step | Detail |
 | --- | --- |
-| `.deepindex.toml` | created when absent — `repair_below`, the hooks session budget, the semantic flag, an `[index] ignore` placeholder. An existing file is never touched |
+| `.deepindex.toml` | created when absent — `repair_below`, the hooks session budget, `[semantic] enabled = true`, an `[index] ignore` placeholder. An existing file is untouched except by `--no-semantic` / `--semantic`, which update only the `[semantic]` keys and preserve the rest |
+| Semantic bootstrap | default-on: a TTY fetches the pinned model once and embeds the first index. A pipe performs no network call and prints one line pointing at `deepindex semantic setup`. `--no-semantic` never fetches; a fetch failure warns once and still exits 0 |
 | `.gitignore` | `.deepindex.db`, its WAL/SHM siblings and the backup root. Idempotent |
 | `package.json` | `di:index`, `di:health`, `di:serve`, `di:retrieve`, pinned to the same `npx -y deepindex@<version>` the wiring uses. Skip with `--no-scripts` |
 | Backup | every file it may rewrite is copied to `.deepindex-backup/<timestamp>/` first |
@@ -581,17 +617,20 @@ deepindex watch --debounce 250
 | `index <repo>` | indexed (warnings may appear on stderr) | parse/build error | repo path not found |
 | `health <repo>` | score ≥ `repair_below` | score **below** `repair_below` | **no index** (`--db` file missing) or repo path not found |
 | `retrieve <query>` | results printed (possibly none) | query error | no index, or invalid `--top-k` |
-| `search <query>` | results printed (possibly none) | query error | no index, or invalid `--limit`/`--mode` |
+| `search <query>` | results printed (possibly none; lexical fallback may warn once) | query error | no index, invalid `--limit`, or a removed flag (`--mode`/`--semantic`) |
+| `semantic setup [repo]` | ready and embedded | fetch/verify/load/embed failure | bad repo, invalid `--model`, or an invalid `model_path` |
+| `semantic status [repo]` | always (the state is in the output) | — | — |
+| `semantic on\|off [repo]` | config updated | — | repo path not found |
 | `find <query>` | results printed (possibly none) | runtime error | no index, or invalid `--limit` |
 | `usages` / `callers` / `callees` | results printed (possibly none) | runtime error | no index, unknown/ambiguous symbol, or invalid `--limit`/`--offset` |
 | `impact <symbol>` | report printed | runtime error | no index, unknown/ambiguous symbol, or invalid `--depth` |
 | `explain <symbol>` | report printed | runtime error | no index, unknown/ambiguous symbol, or invalid `--budget` |
 | `history <target>` | timeline or file history printed (possibly none) | runtime error | no index, unknown/ambiguous symbol, or invalid `--limit` |
 | `analyze <kind> [target]` | report printed (possibly none) | runtime error | no index, unknown kind, unknown/ambiguous target, or invalid `--limit`/`--offset` |
-| `embed [repo]` | embedded — **or semantic layer unavailable** (deliberate: a missing optional dependency is a warning + lexical fallback, never a failure) | other errors | repo path not found / no index |
+| `embed [repo]` | embedded — **or semantic layer unavailable** (deliberate: a missing optional dependency is a warning + lexical fallback, never a failure) | other errors | repo path not found / no index / `--fetch-model` (removed: use `deepindex semantic setup`) |
 | `git-index` / `git-sync <repo>` | synced | sync error | repo path not found |
 | `mcp serve` | runs until stdin closes | server error | no index |
-| `install` | installed | — | unknown harness |
+| `install` | installed (semantic may be degraded; a failed fetch still exits 0) | a harness/repo write was refused | unknown harness |
 
 **Preconditions:** `index` accepts any existing directory — git history is optional. Outside a git repo the knowledge-graph layer is skipped with a loud stderr warning (`not a git repository — knowledge-graph layer skipped`); the symbol/import graph is still fully built, and `git-sync`/`search`/MCP entity tools will be empty for that repo. The `health` 1-vs-2 distinction: 1 means the index exists but scored below `repair_below` (run `deepindex repair`); 2 means there is nothing to score yet (run `deepindex index <repo>`).
 
@@ -602,6 +641,20 @@ Health thresholds are configurable via a `.deepindex.toml` file in the repo root
 ```toml
 [health]
 repair_below = 80
+
+[semantic]
+enabled = true             # default; `deepindex semantic off` to disable
+model = minilm             # or bge
+# model_path = "/opt/models/all-MiniLM-L6-v2"   # offline path
+
+[hooks]
+session_budget_ms = 10000
+
+[index]
+# ignore = ["vendor", "generated"]
 ```
+
+Semantic environment variables: `DEEPINDEX_MODEL_PATH` (local model directory) and
+`DEEPINDEX_MODEL_CACHE_DIR` (fetched-model cache, default `~/.deepindex/models`).
 
 LLM enrichment (repair fallback, batch extraction) is never required and never configured: a caller that wants it supplies its own client (`repair({ llm })`), and no config key turns it on. Earlier text here promised an `llm.enabled` flag that does not exist in the code.

@@ -2,40 +2,80 @@
 
 - **Status:** Accepted
 - **Date:** 2026-09-09
-- **Phase:** 08 v3 — Semantic Retrieval & Embeddings (decisions D-20..D-29, requirements EMBD/SRSR/KSRC/HOOK-04/DASH)
+- **Updated:** 2026-12-21 (v0.4.0 — default-on, one bootstrap command, explicit network guarantee)
+- **Phase:** 08 v3 (decisions D-20..D-29) and v0.4.0 Phase 4 (issue #31)
 
 ## Context
 
-Retrieval was lexical-only: FTS5 bm25 at the entity level (`searchEntities`) and TF-IDF + graph proximity at the file level (`retrieve()`), never merged. A paraphrase — a query that shares no token with an entity's name or content — could not find that entity. A POC on branch `poc/semantic-search` (merged into `phase-8`; `poc/semantic/{embed.mjs,search.mjs,RESULTS.md}` are evidence-only) proved the full pattern end-to-end on this repo's own index: 628 docs embedded in 7.2s, re-run 0/628 with a hash guard, 1ms/query embed+KNN with a q8 MiniLM.
+Lexical retrieval alone misses paraphrase: a query that shares no token with an entity's name or content cannot find it. The 0.3.x line shipped a working vector layer behind an opt-in that most users never reached: install wrote `enabled = false`, the model was fetched only by `deepindex embed --fetch-model`, and search needed `--mode hybrid` to use vectors at all. A default install therefore paid the optional dependency's footprint without getting any vector value.
 
-Two empirical facts — verified by running code, not reading docs — shaped the design:
+Two constraints shaped the change:
 
-1. **sqlite-vec 0.1.9 rejects declared primary keys** on vec0 virtual tables (`Only integers are allows for primary key values on t_pk`) and **rejects the `distance_metric=cosine` table option** (`vec0 constructor error: Unknown table option: distance_metric`). The official docs site documents `distance_metric` only for the 0.1.10-alpha line — do not chase it.
-2. **`@huggingface/transformers` drags a heavyweight native stack** (`onnxruntime-node`, `sharp`) into every install; a semantic layer that silently downloads models on first use would break CI and betray the local-first, no-surprises contract.
+1. **No silent network surprises.** The model is an 87 MB download; CI and air-gapped machines must never trigger it by indexing or searching.
+2. **Degradation is normal.** The vector layer depends on an optional native package (`@huggingface/transformers`) and a local model cache. Every read path must keep working, without crashing, when either is absent.
 
 ## Decision
 
-Add a semantic retrieval layer inside the existing per-project SQLite store — no standalone vector DB (LanceDB/Qdrant rejected, D-20):
+### Default-on, one opt-out
 
-- **Schema v6 (D-21):** `embeddings_meta` is a plain table created by `initDb`; the vec0 tables (`entity_vecs`, `symbol_vecs`, `doc_vecs`, `embedding float[384]`) are created **lazily** by `ensureVecTables(db)`, which loads the sqlite-vec extension **per connection**. `initDb` never requires the extension — readonly cache readers and serve db copies keep working. Declared-PK inserts are broken at this pin, so vec tables use **auto-rowid** and `embeddings_meta` maps each doc to its `(kind, vec_rowid)`; every lookup filters on `(kind, vec_rowid)` because each table has its own rowid sequence. Both MiniLM and bge-small are 384d, so one vec dim serves all models; model+dim are recorded per row and a mismatch triggers a full re-embed with a warning (D-21b).
-- **Pluggable embedder (D-22/D-24):** interface `{ model, dim, embed(texts) }` in `src/semantic/embedder.ts`; transformers.js is a **dynamic import, not a core dep** (D-24b) — absence raises `SemanticUnavailableError` with an install hint and index/search are unaffected. Model selection is config-aware: `[semantic].model` in `.deepindex.toml` resolves through `resolveModelName(loadSemanticConfig(repoPath))` — surfaces never thread model names. Default `Xenova/all-MiniLM-L6-v2`; `Xenova/bge-small-en-v1.5` optional (both 384d; v1.5 needs no query-side instruction — embed queries and documents identically).
-- **Explicit fetch bootstrap (D-23):** no auto-download. The model is fetched only on `deepindex embed --fetch-model`, cached at `~/.deepindex/models`; offline or uncached → the layer disables itself with a warning pointing at the exact command.
-- **Hash-guarded lifecycle (D-25/D-26):** embedded text is chunked per knowledge source (symbol spans + docstrings, entity type+name+content, module cards, markdown heading-chunks); sha256 per row; re-runs embed 0 unchanged docs; a changed file re-embeds only its affected docs. Auto-embed runs after index/git-sync when the model is cached and `semantic.enabled` (D-26b), budget-capped inside the sessionStart hook chain (D-26c, D-29: sessionStart = auto-sync point; the watcher stays invalidate-only).
-- **Hybrid search (D-28):** typed `HybridHit { kind, id, label, path?, score, snippet?, source }` — RRF fusion with k=60 (Cormack/Clarke/Buettcher, SIGIR 2009) over FTS5 entity hits, vec KNN, and `retrieve()` file hits (which keep `source: 'graph'`; `retrieve()` itself is untouched). `source` discriminates provenance: `vec` / `lexical` / `graph`.
+`[semantic] enabled` defaults to `true`, and `deepindex install` writes it explicitly. An existing `.deepindex.toml` with `enabled = false` is honored: a plain install does not override an explicit choice.
+
+| Intent | Command |
+|---|---|
+| Default install (TTY) | `deepindex install` — enables, fetches the pinned model once, embeds after the first index |
+| Default install (pipe/CI) | `deepindex install` — enables, **fetches nothing**, prints one line: run `deepindex semantic setup` |
+| Opt out | `deepindex install --no-semantic` (writes `enabled = false`) |
+| Force even after `enabled = false` | `deepindex install --semantic` (enables and fetches, even without a TTY) |
+| Fetch/validate later | `deepindex semantic setup [repo] [-d db] [--model minilm\|bge] [--model-path <dir>] [--full]` |
+| Inspect | `deepindex semantic status [repo] [--json]` (always exits 0) |
+| Config edit only | `deepindex semantic on\|off [repo]` |
+
+A fetch failure during install warns once, keeps `enabled = true`, and exits 0. The installed index is fully usable lexically.
+
+### The only network paths
+
+Only two commands may access the network:
+
+- `deepindex install` when a TTY is present and semantic is enabled (or `--semantic` forces it);
+- `deepindex semantic setup`.
+
+Both fetch only the pinned model revision and its HuggingFace tree listing (for sha256 verification of LFS weights). `index`, `search`, `retrieve`, `status`, MCP tools, the dashboard, hooks, and every model *load* path never fetch — `allowRemoteModels` is forced off on every load. Escape hatches: `--no-semantic`, `deepindex semantic off`, `--omit=optional`, and a local `model_path` / `DEEPINDEX_MODEL_PATH`.
+
+### Model selection and the offline path
+
+Default `minilm` (`Xenova/all-MiniLM-L6-v2`); `bge` (`Xenova/bge-small-en-v1.5`) is opt-in via `semantic setup --model bge`. Both are 384-dimensional and revision-pinned.
+
+Path precedence: CLI `--model-path` > `DEEPINDEX_MODEL_PATH` > `[semantic] model_path` > the fetched cache. A local HuggingFace/`optimum-cli` export is validated for `config.json`, `tokenizer.json`, and one ONNX weight; that path downloads nothing and skips cached-weight checksum verification. A model change triggers a full re-embed (recorded per row in `embeddings_meta`).
+
+### One degradation contract
+
+| State | Condition | Behavior |
+|---|---|---|
+| `ready` | enabled, model available, vec extension loads, `embeddings_meta` and vec rows non-empty | hybrid search |
+| `lexical-disabled` | `enabled = false` | lexical, silent |
+| `lexical-uncached` | enabled, model missing | lexical; warn once per process with `deepindex semantic setup` |
+| `degraded` | enabled, model present, but extension/load/checksum fails or vectors are empty | lexical; warn once; MCP reports `degraded: true` |
+
+`deepindex search` is hybrid by default when `ready` and otherwise returns the legacy lexical page; `--lexical` forces lexical. The JSON form is `{ mode, degraded, degraded_reason?, results }`. MCP `semantic_search` keeps `mode` as a machine escape hatch and returns `degraded`/`degraded_reason` as a successful result, never `isError`. The dashboard keeps `mode` server-side, defaults the view to hybrid, and shows a fallback badge when the layer is not ready.
+
+Exit codes: `semantic setup` returns 2 for usage/config (bad repo or model, invalid `model_path`) and 1 for fetch/verify/load/embed failures; `semantic status` always returns 0; `install` returns 0 when the core install succeeded even if semantic degraded; `search`/`index` return 0 in every semantic state.
+
+### Config writing
+
+`enabled`, `model`, and `model_path` are edited by an idempotent `[semantic]` section editor that preserves the rest of the file, other keys, comments, and ordering, and creates the section when absent. No new dependency.
 
 ## Consequences
 
-- **Positive:** paraphrase recall at zero token cost; degradation is total — `semantic.enabled=false` or empty vec tables returns the lexical path **byte-identical**, pinned by test (SRSR-03). L2 distance on normalized vectors is monotonic with cosine, so ranking is correct and display converts via `cos = 1 − d²/2`.
-- **Version pin:** sqlite-vec is pinned at **0.1.9** (npm latest stable, POC-verified against better-sqlite3 11.10.0). The auto-rowid + meta-mapping shape is mandatory at this pin; upgrading past 0.1.9 must re-verify vec0 semantics before touching the store layer.
-- **Async search contract:** `hybridSearch` and `handleApi` are `async` because the embedder contract is async — every call site (CLI, MCP, serve) awaits them. Phase-9 work must keep this shape.
-- **Score semantics (UI):** hybrid-mode scores are RRF sums (max 3/61 ≈ 0.049 when a hit tops all three fused lists — never cosine scale), so UI `rrf` badges are never accent-thresholded; `cos` badges with the ≥0.35 accent apply only in semantic mode.
-- **Phase-9 ATTACH note (SRSR-04):** the extension loads per connection, so vec0 KNN over ATTACHed project DBs works automatically once `ensureVecTables` ran on that connection — build nothing now; the design already carries it.
-- **Negative:** one more native-ish dependency (`sqlite-vec`, tiny, 5-platform optionalDeps) and a `~/.deepindex/models` cache to reason about; the real-model path is exercised only by manual smoke (CI uses fake-embedder injection), so model behaviour changes surface outside CI first.
+- **Positive:** a default install delivers vector value without documentation archaeology. The explicit TTY gate keeps CI and pipes network-free while the config stays default-on. Failure is total across surfaces: one state classification drives CLI, MCP, dashboard, status, and index.
+- **Install footprint:** the optional transformers stack makes a default install roughly 827 MB (`onnxruntime-node` 536 MB plus transformers 49 MB among dependencies); core-only via `--omit=optional` is roughly 242 MB. The vector layer degrades to lexical without it.
+- **Supply chain:** fetched LFS weights are sha256-verified against the pin's tree listing, and the marker at `<cache>/<model>/.deepindex-model.json` records the revision and digests. The artifact is out of band for CycloneDX/osv-scanner SBOMs; the marker is the audit record.
+- **Negative:** status and readiness load the sqlite-vec extension on the index connection; a store whose extension cannot load reports `degraded` and searches lexically. The real-model path is still exercised only by manual smoke (CI injects fakes), so model behavior changes surface outside CI first.
+- **Breaking:** `embed --fetch-model`, `search --mode`, and `search --semantic` are removed with migration messages in 0.4.0; `search --json` now returns the mode envelope. See CHANGELOG.
 
 ## Alternatives considered
 
-- **Standalone vector DB (LanceDB / Qdrant):** rejected — a second store to run, back up, and keep consistent with the `.deepindex.db` source of truth; sqlite-vec keeps vectors transactional with the graph rows they mirror (D-20).
-- **`@huggingface/transformers` as a core dependency:** rejected — its dependency tree (`onnxruntime-node` 1.24.3, `sharp`) would tax every install for an optional enrichment layer; dynamic import + explicit fetch keeps CI download-free (D-24b/D-23).
-- **Upgrading sqlite-vec for the `distance_metric=cosine` option:** rejected — that option exists only on the 0.1.10-alpha line; alpha vec0 semantics may break the POC-verified auto-rowid pattern, and normalized L2 already ranks identically.
-- **LLM-side embeddings (OpenAI-compatible API):** moved to backlog (EMBD-03) — violates local-first/no-API-key and adds per-call cost to a deterministic pipeline.
-- **Auto-embed as a separate CLI step only:** rejected in discussion — embedding inside the index/git-sync pipeline (budget-capped in hooks) keeps vec tables fresh without a new ritual (D-26b/D-29).
+- **Keep semantic opt-in:** rejected — the default install paid the dependency footprint and returned nothing.
+- **Fetch the model on `index`/first search:** rejected — silent network access in CI and air-gapped machines is the exact surprise this ADR prevents.
+- **Auto-detect a TTY in CI via an environment allowlist:** rejected — `process.stdin.isTTY` plus an explicit `--semantic` is one rule, not a policy list.
+- **Standalone vector DB (LanceDB / Qdrant):** rejected — a second store to run and keep consistent; sqlite-vec keeps vectors transactional with the graph rows they mirror.
+- **`@huggingface/transformers` as a core dependency:** rejected — its native tree taxes every install for an optional enrichment layer; the dynamic import keeps `--omit=optional` viable.

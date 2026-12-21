@@ -73,6 +73,29 @@ recorded below.
 - **Public API** — `src/index.ts` exports the query, analysis, history, and explain surface and
   its types. `tests/cross-surface.test.ts` proves CLI, MCP, dashboard, and library agreement.
 
+### Breaking changes — semantic default-on and the streamlined CLI
+
+Semantic search is now the default experience, and the bootstrap/mode flags were collapsed.
+A migration table:
+
+| Removed / changed in 0.4.0 | Replacement |
+|---|---|
+| `[semantic] enabled = false` as the scaffold default | `enabled = true`; opt out with `deepindex install --no-semantic` or `deepindex semantic off` |
+| `deepindex embed --fetch-model` | `deepindex semantic setup [--model minilm\|bge] [--model-path <dir>]` (and `deepindex install` on a TTY) |
+| `deepindex search q --semantic` | `deepindex search q` — hybrid by default, lexical fallback |
+| `deepindex search q --mode lexical` | `deepindex search q --lexical` |
+| `deepindex search q --mode hybrid` | `deepindex search q` |
+| `deepindex search q --mode semantic` | removed (no replacement; hybrid is the default) |
+| `search --json` returning a bare hits array | `{ mode, degraded, degraded_reason?, results }` |
+
+New verbs: `deepindex semantic setup`, `semantic status [--json]`, `semantic on`, `semantic off`.
+MCP `semantic_search` keeps `mode` and adds `degraded` / `degraded_reason`; degradation is a
+successful result, not `isError`. Network surface is now exactly two commands: `install` (TTY,
+unless `--no-semantic`) and `semantic setup`, both pinned to the model revision plus its tree
+listing. `index`, `search`, `status`, MCP, the dashboard and hooks never fetch; failures warn
+once and degrade to the lexical path. Exit codes: `semantic setup` 2 usage/config, 1
+fetch/verify/load/embed; `semantic status` always 0; `install` 0 even when semantic degraded.
+
 ### Changed — sanctioned meaning changes in 0.4.0
 
 - `health.dimensions.freshness` reads `files.checked_at` (share checked within 24h; empty
