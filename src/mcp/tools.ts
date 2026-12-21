@@ -152,17 +152,37 @@ export function searchKnowledge(db: Database.Database, args: { query: string; li
 /** semantic_search — hybrid RRF search (D-28b). ASYNC: the embedder contract
  *  is async (ONNX inference). The embedder model resolves inside hybridSearch
  *  from the [semantic] config at the repo (D-24) — no model threading. */
+export interface SemanticSearchResult {
+  results: HybridHit[] | SearchHit[];
+  /** The mode the caller asked for (the machine escape hatch stays). */
+  mode: 'lexical' | 'semantic' | 'hybrid';
+  /** True when the server answered lexically because semantic was not ready. */
+  degraded: boolean;
+  degraded_reason?: string;
+}
+
 export async function semanticSearch(
   db: Database.Database,
   args: { query: string; limit?: number; mode?: 'lexical' | 'semantic' | 'hybrid' }
-): Promise<{ results: HybridHit[] | SearchHit[] }> {
+): Promise<SemanticSearchResult> {
   syncSafe(db, repoRootFor(db));
+  const mode = args.mode ?? 'hybrid';
+  let degradedReason: string | undefined;
+  const results = await hybridSearch(db, args.query, {
+    mode,
+    limit: args.limit ?? DEFAULT_LIMIT,
+    repoPath: repoRootFor(db),
+    onDegrade: (reason) => {
+      degradedReason = reason;
+    },
+  });
+  // Degradation is a successful result with flags — never an `error`, so the
+  // MCP envelope is not isError.
   return {
-    results: await hybridSearch(db, args.query, {
-      mode: args.mode,
-      limit: args.limit ?? DEFAULT_LIMIT,
-      repoPath: repoRootFor(db),
-    }),
+    results,
+    mode,
+    degraded: degradedReason !== undefined,
+    ...(degradedReason !== undefined ? { degraded_reason: degradedReason } : {}),
   };
 }
 

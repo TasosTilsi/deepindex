@@ -96,7 +96,8 @@ export function createMcpServer(db: Database.Database): McpServer {
       title: 'Semantic search',
       description:
         'Hybrid semantic search: fuses FTS5, vector KNN and file-level retrieval by RRF. ' +
-        'Degrades to lexical FTS5 results when embeddings are unavailable. ' +
+        'Degrades to lexical FTS5 results when embeddings are unavailable; the result carries ' +
+        '`degraded` and `degraded_reason`, and a degraded answer is not an error. ' +
         'Read-only; may sync index metadata first.',
       inputSchema: semanticSearchSchema,
     },

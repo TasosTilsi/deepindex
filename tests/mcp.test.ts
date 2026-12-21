@@ -124,11 +124,41 @@ describe('mcp', () => {
     const first = r.results[0] as HybridHit;
     expect(first.source).toBe('lexical');
     expect(first.kind).toBe('entity');
+    expect(r.mode).toBe('semantic');
+    expect(r.degraded).toBe(true);
+    expect(r.degraded_reason).toMatch(/semantic|model|embedded/);
+  });
+
+  it('semantic_search reports degraded flags without isError', async () => {
+    const server = createMcpServer(db);
+    const tools = (server as unknown as {
+      _registeredTools: Record<
+        string,
+        { handler: (args: unknown, extra: unknown) => Promise<unknown> }
+      >;
+    })._registeredTools;
+    const res = (await tools['semantic_search']!.handler(
+      { query: 'error', mode: 'semantic' },
+      {}
+    )) as { isError?: boolean; content: { type: string; text: string }[] };
+
+    // Degradation is a successful answer: the envelope must not be an error.
+    expect(res.isError).toBeUndefined();
+    const payload = JSON.parse(res.content[0]!.text) as {
+      mode: string;
+      degraded: boolean;
+      degraded_reason?: string;
+    };
+    expect(payload.mode).toBe('semantic');
+    expect(payload.degraded).toBe(true);
+    expect(payload.degraded_reason).toMatch(/semantic|model|embedded/);
   });
 
   it('semanticSearch default mode returns HybridHit-shaped results', async () => {
     const r = await semanticSearch(db, { query: 'error' });
     expect(r.results.length).toBeGreaterThan(0);
+    expect(r.mode).toBe('hybrid');
+    expect(r.degraded).toBe(true);
     for (const key of ['kind', 'id', 'label', 'score', 'source']) {
       expect(r.results[0]).toHaveProperty(key);
     }
