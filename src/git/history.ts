@@ -435,19 +435,15 @@ export function symbolHistory(
 }
 
 /**
- * File-level commit history, newest first, as a truthful page.
- *
- * `repoRoot` is accepted for symmetry with `symbolHistory`; this path reads the
- * indexed git knowledge graph only, so the same result is returned for a
- * non-git directory (an empty page when nothing was indexed).
+ * File-level commit history, newest first, as a truthful page. This path reads the
+ * indexed git knowledge graph only, so the same result is returned for a non-git
+ * directory (an empty page when nothing was indexed).
  */
 export function fileHistory(
   db: Database.Database,
-  repoRoot: string,
   path: string,
   opts: { limit?: number; offset?: number } = {}
 ): Page<SymbolCommit> {
-  void repoRoot;
   const limit = normalizePositiveLimit(opts.limit, DEFAULT_LIMIT, MAX_LIMIT);
   const offset = normalizeOffset(opts.offset);
   const total = countFileCommits(db, path);

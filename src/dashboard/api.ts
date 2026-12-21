@@ -13,7 +13,7 @@ import {
   hotspots,
   impact,
 } from '../graph/analysis.js';
-import { getRepoRoot } from '../graph/db.js';
+import { repoRootFor } from '../graph/db.js';
 import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
 import { findSymbols, symbolContext } from '../graph/query.js';
 import { symbolHistory } from '../git/history.js';
@@ -455,10 +455,10 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     // searchEntities shape is preserved for unknown values.
     const rawMode = q.get('mode');
     const mode = rawMode === 'lexical' || rawMode === 'semantic' || rawMode === 'hybrid' ? rawMode : undefined;
-    return { status: 200, body: await apiSearch(db, query, limit, mode, rootDir ?? getRepoRoot(db) ?? process.cwd()) };
+    return { status: 200, body: await apiSearch(db, query, limit, mode, repoRootFor(db, rootDir)) };
   }
   if (path === '/api/embed-status') {
-    return { status: 200, body: apiEmbedStatus(db, rootDir ?? getRepoRoot(db) ?? process.cwd()) };
+    return { status: 200, body: apiEmbedStatus(db, repoRootFor(db, rootDir)) };
   }
   if (path === '/api/symbols') {
     const limit = limitParam(q.get('limit'), 500);
@@ -487,7 +487,7 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     const id = idParam();
     if (id === null) return { status: 400, body: { error: 'invalid id' } };
     const limit = Math.min(limitParam(q.get('limit'), 50), MAX_LIMIT);
-    const body = apiHistory(db, rootDir ?? getRepoRoot(db) ?? process.cwd(), id, limit);
+    const body = apiHistory(db, repoRootFor(db, rootDir), id, limit);
     if (!body) return { status: 404, body: { error: 'symbol not found' } };
     return { status: 200, body };
   }

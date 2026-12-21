@@ -7,7 +7,7 @@ import { searchEntities, getRelatedRecursive, type SearchHit } from '../git/sear
 import { syncSafe } from '../git/indexer.js';
 import { projectFullGraph } from '../graph/projection.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
-import { getRepoRoot } from '../graph/db.js';
+import { repoRootFor } from '../graph/db.js';
 import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
 import { findSymbols, resolveTarget, symbolContext, callers, callees } from '../graph/query.js';
 import { impact } from '../graph/analysis.js';
@@ -24,11 +24,6 @@ import type {
   SymbolHistory,
   UsageHit,
 } from '../types.js';
-
-/** The indexed repository root, falling back to cwd for older stores. */
-function repoRootFor(db: Database.Database): string {
-  return getRepoRoot(db) ?? process.cwd();
-}
 
 /** The MCP shape for an unresolvable target. */
 type McpTargetError =
@@ -462,7 +457,7 @@ export function symbolHistoryTool(
 
   const limit = args.limit ?? HISTORY_DEFAULT_LIMIT;
   if (hasPath) {
-    return { history: fileHistory(db, repoRootFor(db), args.path!, { limit }) };
+    return { history: fileHistory(db, args.path!, { limit }) };
   }
 
   const target = resolveMcpTarget(db, args.symbol!);

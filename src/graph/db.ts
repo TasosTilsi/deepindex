@@ -333,6 +333,12 @@ export function getRepoRoot(db: Database.Database): string | null {
   }
 }
 
+/** The indexed repository root, honoring a caller override and falling back to cwd for
+ *  stores that predate the metadata root. */
+export function repoRootFor(db: Database.Database, override?: string): string {
+  return override ?? getRepoRoot(db) ?? process.cwd();
+}
+
 /** Record the indexed repository root. Never fatal for pre-metadata stores. */
 export function setRepoRoot(db: Database.Database, repoRoot: string): void {
   try {

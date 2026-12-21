@@ -401,7 +401,7 @@ describe('symbolHistory / fileHistory', () => {
     expect(history!.commits).toEqual([]);
     expect(history!.firstSeen).toBeNull();
     expect(history!.lastChanged).toBeNull();
-    expect(fileHistory(db, plain, 'plain.ts')).toEqual({ total: 0, items: [], omitted: 0 });
+    expect(fileHistory(db,'plain.ts')).toEqual({ total: 0, items: [], omitted: 0 });
   });
 
   it('caps symbol history at limit and pages file history with truthful totals', async () => {
@@ -429,7 +429,7 @@ describe('symbolHistory / fileHistory', () => {
     // A positive sub-1 fraction must round up to 1, never become LIMIT 0.
     expect(symbolHistory(db, repo, 'thing', { limit: 0.5 })!.commits).toHaveLength(1);
 
-    const firstPage = fileHistory(db, repo, 'src/thing.ts', { limit: 2 });
+    const firstPage = fileHistory(db,'src/thing.ts', { limit: 2 });
     expect(firstPage.total).toBe(5);
     expect(firstPage.items).toHaveLength(2);
     expect(firstPage.omitted).toBe(3);
@@ -437,18 +437,18 @@ describe('symbolHistory / fileHistory', () => {
     expect(firstPage.items.every((c) => c.confidence === 'file-level')).toBe(true);
 
     // `omitted` counts every row not on this page, including rows before offset.
-    const tail = fileHistory(db, repo, 'src/thing.ts', { limit: 2, offset: 4 });
+    const tail = fileHistory(db,'src/thing.ts', { limit: 2, offset: 4 });
     expect(tail.total).toBe(5);
     expect(tail.items).toHaveLength(1);
     expect(tail.omitted).toBe(4);
 
-    const beyond = fileHistory(db, repo, 'src/thing.ts', { limit: 2, offset: 10 });
+    const beyond = fileHistory(db,'src/thing.ts', { limit: 2, offset: 10 });
     expect(beyond.total).toBe(5);
     expect(beyond.items).toEqual([]);
     expect(beyond.omitted).toBe(5);
 
     // Fractional limits promote to 1 on the page path too.
-    const fractional = fileHistory(db, repo, 'src/thing.ts', { limit: 0.5 });
+    const fractional = fileHistory(db,'src/thing.ts', { limit: 0.5 });
     expect(fractional.total).toBe(5);
     expect(fractional.items).toHaveLength(1);
     expect(fractional.omitted).toBe(4);
@@ -587,7 +587,7 @@ describe('symbolHistory / fileHistory', () => {
       'feat: add compute',
     ]);
 
-    const file = fileHistory(db, sub, 'src/foo.ts');
+    const file = fileHistory(db,'src/foo.ts');
     expect(file.total).toBe(2);
     expect(file.items.map((c) => c.message)).toEqual(['fix: tweak compute', 'feat: add compute']);
   });

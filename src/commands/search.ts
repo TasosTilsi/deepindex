@@ -3,7 +3,7 @@
 // src/cli.ts; read-only.
 
 import type Database from 'better-sqlite3';
-import { getRepoRoot } from '../graph/db.js';
+import { repoRootFor } from '../graph/db.js';
 import { syncSafe } from '../git/indexer.js';
 import { searchEntities, type SearchHit } from '../git/search.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
@@ -62,7 +62,7 @@ export async function runSearch(
     return commandError(`deepindex search: invalid --limit: ${String(opts.limit)}`);
   }
   const limit = parsedLimit ?? 10;
-  const repoPath = opts.repoPath ?? getRepoRoot(db) ?? process.cwd();
+  const repoPath = repoRootFor(db, opts.repoPath);
 
   // Hybrid is the default only when the vector layer is ready; otherwise the
   // legacy lexical page is returned, matching the documented fallback state.

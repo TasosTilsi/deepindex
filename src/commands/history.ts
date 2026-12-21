@@ -3,7 +3,7 @@
 // span history is unavailable.
 
 import type Database from 'better-sqlite3';
-import { getRepoRoot } from '../graph/db.js';
+import { repoRootFor } from '../graph/db.js';
 import { syncSafe } from '../git/indexer.js';
 import { fileHistory, symbolHistory } from '../git/history.js';
 import type { Page, SymbolCommit, SymbolHistory } from '../types.js';
@@ -58,12 +58,12 @@ export function runHistory(
   const parsedLimit = parseOptionOrError('history', 'limit', opts.limit, 1);
   if (isCommandResult(parsedLimit)) return parsedLimit;
   const limit = parsedLimit ?? DEFAULT_LIMIT;
-  const repoRoot = opts.repoPath ?? getRepoRoot(db) ?? process.cwd();
+  const repoRoot = repoRootFor(db, opts.repoPath);
   // Ingest commits/entities first, so a commit made since the last index is visible here.
   syncSafe(db, repoRoot);
 
   if (opts.path) {
-    const page: Page<SymbolCommit> = fileHistory(db, repoRoot, opts.target, { limit });
+    const page: Page<SymbolCommit> = fileHistory(db, opts.target, { limit });
     if (opts.json) return commandOk(JSON.stringify(page, null, 2));
     return commandOk(renderCommits(page.items, false));
   }
