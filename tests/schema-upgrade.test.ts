@@ -102,6 +102,24 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
+  it('keeps the reparse marker when the walk is empty', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'deepindex-empty-walk-'));
+    const db = initDb(join(repo, '.deepindex.db'));
+    try {
+      db.prepare(
+        "INSERT OR REPLACE INTO metadata (key, value) VALUES ('schema_reparse_required', '1')"
+      ).run();
+      await buildGraph(db, repo);
+      const marker = db
+        .prepare("SELECT value FROM metadata WHERE key = 'schema_reparse_required'")
+        .get();
+      expect(marker).toBeDefined();
+    } finally {
+      db.close();
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
   it('migrates a v8 store through v9, v10 and v11, creating both binding tables and the symbol columns', async () => {
     const repo = repoWithExternalImport();
     const dbPath = join(repo, '.deepindex.db');

@@ -504,7 +504,9 @@ export async function buildGraph(
   resolveReferences(db);
   buildReferenceEdges(db);
 
-  if (reparseRequired) {
+  // A transient empty walk must not consume the marker: nothing was re-parsed, and a later
+  // populated build still owes the full pass (same guard as the extraction markers above).
+  if (reparseRequired && files.length > 0) {
     try {
       db.prepare('DELETE FROM metadata WHERE key = ?').run(REPARSE_REQUIRED_KEY);
     } catch {
