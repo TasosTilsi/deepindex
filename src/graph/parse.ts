@@ -96,6 +96,9 @@ export interface ParseResult {
   bindings: ParsedBinding[];
   /** Whether the per-file binding cap was hit. */
   bindingsTruncated: boolean;
+  /** True when parsing could not produce a tree. Callers must keep the file's existing rows
+   *  and hash instead of treating the empty arrays as a successful parse. */
+  failed: boolean;
 }
 
 /**
@@ -123,7 +126,7 @@ export interface ParsedBinding {
   symbolIndex: number;
 }
 
-function emptyParseResult(): ParseResult {
+function emptyParseResult(failed = false): ParseResult {
   return {
     symbols: [],
     imports: [],
@@ -131,6 +134,7 @@ function emptyParseResult(): ParseResult {
     referencesTruncated: false,
     bindings: [],
     bindingsTruncated: false,
+    failed,
   };
 }
 
@@ -198,7 +202,7 @@ export async function parseFile(
     const tree = parser.parse(content);
     if (!tree) {
       if (opts.strict) throw new Error(`No parse tree for ${filePath} (${langKey})`);
-      return emptyParseResult();
+      return emptyParseResult(true);
     }
     if (opts.strict && tree.rootNode.hasError) {
       throw new Error(`Parse error for ${filePath} (${langKey})`);
@@ -234,15 +238,23 @@ export async function parseFile(
       langKey
     );
 
-    return { symbols, imports, references, referencesTruncated, bindings, bindingsTruncated };
+    return {
+      symbols,
+      imports,
+      references,
+      referencesTruncated,
+      bindings,
+      bindingsTruncated,
+      failed: false,
+    };
   } catch (e) {
     // Missing grammar (e.g. a language whose .wasm isn't vendored) is not an
     // error — skip the file silently. Real parse errors are logged. `strict`
     // callers (tests, one-shot analysis) get the failure instead.
     if (opts.strict) throw e;
-    if (e instanceof GrammarUnavailableError) return emptyParseResult();
+    if (e instanceof GrammarUnavailableError) return emptyParseResult(true);
     console.error(`Parsing error for ${filePath} (${langKey}):`, e);
-    return emptyParseResult();
+    return emptyParseResult(true);
   }
 }
 

@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3';
 import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
-import { parseFile, type ParsedReference } from './parse.js';
+import { parseFile, type ParseResult } from './parse.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
 import { ignoredDirs } from './ignore.js';
 import { readDirSafe } from './walk.js';
@@ -163,15 +163,17 @@ export async function buildGraph(
   // cannot claim the store is fully re-parsed or resolved.
   const coverageComplete = pruneMissingFiles(db, new Set(relPaths), absRoot, opts.force === true);
 
-  const insertFile = db.prepare(
+  // A changed file's hash is written only after its rows are rebuilt in one transaction. Until
+  // then an existing row keeps its old hash (so a crash retries it), and a newly seen file gets
+  // this sentinel so import resolution still has a target row.
+  const PENDING_HASH = '__pending__';
+  const insertFilePending = db.prepare(
     `INSERT INTO files (path, hash, mtime, size, language, parsed_at)
-     VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(path) DO UPDATE SET
-       hash = excluded.hash,
-       mtime = excluded.mtime,
-       size = excluded.size,
-       language = excluded.language,
-       parsed_at = excluded.parsed_at`
+     VALUES (?, ?, ?, ?, ?, NULL)
+     ON CONFLICT(path) DO NOTHING`
+  );
+  const updateFileParsed = db.prepare(
+    `UPDATE files SET hash = ?, mtime = ?, size = ?, language = ?, parsed_at = ? WHERE id = ?`
   );
   const insertSymbol = db.prepare(
     `INSERT INTO symbols
@@ -254,13 +256,16 @@ export async function buildGraph(
   // once at the end of the build rather than per file.
   const truncatedReferenceFiles = new Set<string>();
   const truncatedBindingFiles = new Set<string>();
-  const needsParse: Array<{ relPath: string; fileId: number; content: string; absPath: string; ext: string }> = [];
-  // References are extracted unfiltered during the parse pass and inserted only after the
-  // final symbol-name set exists, so a fresh/forced build never reparses just to filter.
-  const pendingReferences: Array<{
+  const needsParse: Array<{
+    relPath: string;
     fileId: number;
-    refs: ParsedReference[];
-    symbols: ReferenceSymbol[];
+    content: string;
+    absPath: string;
+    ext: string;
+    hash: string;
+    mtime: number;
+    size: number;
+    language: string;
   }> = [];
 
   // First pass: insert/upsert all file rows so imports can resolve to them.
@@ -286,12 +291,25 @@ export async function buildGraph(
     }
 
     const lang = extToLang(file.ext);
-    insertFile.run(relPath, hash, file.mtime, file.size, lang, Date.now());
+    // Do not advance the hash yet: a failed or interrupted parse must keep the old rows and
+    // the old hash so the next build retries this file. A new file still needs a row now so
+    // imports can resolve to it during this pass.
+    if (!existing) {
+      insertFilePending.run(relPath, PENDING_HASH, file.mtime, file.size, lang);
+    }
     const row = getFileByPath.get(relPath) as { id: number } | undefined;
     if (!row) continue;
-    needsParse.push({ relPath, fileId: row.id, content, absPath: file.absPath, ext: file.ext });
-    changedFiles.push(relPath);
-    fileCount++;
+    needsParse.push({
+      relPath,
+      fileId: row.id,
+      content,
+      absPath: file.absPath,
+      ext: file.ext,
+      hash,
+      mtime: file.mtime,
+      size: file.size,
+      language: lang,
+    });
   }
 
   // Freshness (issue #23.2): every walked file was checked this run, including the ones the hash
@@ -311,11 +329,48 @@ export async function buildGraph(
   // reference, not a dependency, and the module path is what tells the two apart.
   const goModule = goModulePath(absRoot);
 
-  // Second pass: parse + extract symbols/imports. All file rows exist now. References are
-  // extracted without a name filter (all call/heritage kinds were already unfiltered) and
-  // filtered against the FINAL symbol-name set after the loop, removing the fresh-build
-  // reparse that the growing incremental filter used to force.
-  for (const { relPath, fileId, content, absPath, ext } of needsParse) {
+  // Second pass: parse every changed file into memory before touching the store. A file that
+  // failed keeps its old rows and old hash, so the next build retries it; nothing is deleted
+  // until its replacement is ready.
+  const parsedFiles: Array<(typeof needsParse)[number] & { result: ParseResult }> = [];
+  const failedFiles = new Set<string>();
+  for (const file of needsParse) {
+    const result = await parseFile(file.absPath, file.content, file.ext);
+    if (result.failed) {
+      failedFiles.add(file.relPath);
+      continue;
+    }
+    parsedFiles.push({ ...file, result });
+  }
+
+  // The name set the reference filter sees after the rebuild: stored names for files this run
+  // does not re-parse (including failed ones), plus every name parsed above. References are
+  // filtered against this final set, which is why parsing must finish before insertion.
+  const reparsedIds = new Set(parsedFiles.map((file) => file.fileId));
+  const namesAfter = new Set<string>();
+  for (const row of db.prepare('SELECT file_id, name FROM symbols').all() as Array<{
+    file_id: number;
+    name: string;
+  }>) {
+    if (!reparsedIds.has(row.file_id)) namesAfter.add(row.name);
+  }
+  for (const { result } of parsedFiles) {
+    for (const symbol of result.symbols) namesAfter.add(symbol.name);
+  }
+
+  // One transaction per file around every delete and insert, with the hash advanced LAST. A
+  // throw rolls the whole file back, leaving its previous rows and previous hash in place.
+  const rebuildFile = db.transaction((file: (typeof parsedFiles)[number]) => {
+    const { relPath, fileId, content, ext } = file;
+    const {
+      symbols,
+      imports,
+      references,
+      referencesTruncated,
+      bindings,
+      bindingsTruncated,
+    } = file.result;
+
     // Occurrences with a NULL enclosing symbol do not cascade when symbols are deleted.
     deleteRefsForFile(db, fileId);
     // Local bindings normally cascade with their symbols; the explicit prune also
@@ -329,17 +384,6 @@ export async function buildGraph(
     // CASCADE only fires when the file row is removed, not on re-parse, so
     // stale sql_queries/query_tables rows would accumulate across rebuilds.
     deleteQueriesForFile.run(fileId);
-
-    const {
-      symbols,
-      imports,
-      references,
-      referencesTruncated,
-      bindings,
-      bindingsTruncated,
-    } = await parseFile(absPath, content, ext);
-    if (referencesTruncated) truncatedReferenceFiles.add(relPath);
-    if (bindingsTruncated) truncatedBindingFiles.add(relPath);
     // Capture inserted symbol ids so @req annotations, reference attribution and
     // fingerprints can link back to them.
     const insertedSymbols: {
@@ -369,7 +413,6 @@ export async function buildGraph(
         nameLine: s.nameLine,
         nameStartCol: s.nameStartCol,
       });
-      symbolCount++;
     }
 
     // Persist shadowing information for the resolver (schema v9). `insertedSymbols`
@@ -393,6 +436,7 @@ export async function buildGraph(
       }
     }
 
+    let broken = 0;
     for (const imp of imports) {
       // Resolve first, classify second (issues #5 and #8). Order matters: for Java a
       // non-relative specifier may be an in-tree FQN, so classifying before the resolver
@@ -430,7 +474,7 @@ export async function buildGraph(
           // Resolved to a path the walk did not index: we cannot link it, so it counts
           // as broken rather than silently disappearing.
           insertImport.run(fileId, imp.source, null, 0, 0);
-          brokenImportCount++;
+          broken++;
         }
         continue;
       }
@@ -447,7 +491,7 @@ export async function buildGraph(
           (language === 'go' && goModule !== null && goImportIsInModule(goModule, imp.source))
         ) {
           insertImport.run(fileId, imp.source, null, 0, 0);
-          brokenImportCount++;
+          broken++;
           continue;
         }
         // No in-repo target exists by definition. Recorded as resolved AND flagged
@@ -458,11 +502,15 @@ export async function buildGraph(
       }
 
       insertImport.run(fileId, imp.source, null, 0, 0);
-      brokenImportCount++;
+      broken++;
     }
 
-    // Defer insertion until the final name set is known; fingerprints don't depend on it.
-    pendingReferences.push({ fileId, refs: references, symbols: insertedSymbols });
+    // Filter against the final name set (call/heritage kinds are always kept) and insert in
+    // the same transaction, so a file never exposes a half-rebuilt occurrence set.
+    const kept = references.filter(
+      (ref) => NON_FILTERABLE_KINDS.has(ref.kind) || namesAfter.has(ref.name)
+    );
+    insertReferences(db, fileId, kept, insertedSymbols);
     writeFingerprints(db, fileId, content, insertedSymbols);
 
     // SQL extraction: only run on code files (which may embed SQL strings) and
@@ -480,21 +528,26 @@ export async function buildGraph(
         }
       }
     }
-  }
 
-  // Filter the deferred occurrences against the complete, post-parse name set, then persist
-  // them. Call/heritage kinds are always kept so unchanged callers of a later symbol survive;
-  // plain reference/type/decorator kinds are kept only when their name exists somewhere.
-  const namesAfter = new Set<string>(
-    (db.prepare('SELECT DISTINCT name FROM symbols').all() as { name: string }[]).map(
-      (row) => row.name
-    )
-  );
-  for (const pending of pendingReferences) {
-    const kept = pending.refs.filter(
-      (ref) => NON_FILTERABLE_KINDS.has(ref.kind) || namesAfter.has(ref.name)
-    );
-    insertReferences(db, pending.fileId, kept, pending.symbols);
+    // Hash LAST: every row above is committed or rolled back with this update.
+    updateFileParsed.run(file.hash, file.mtime, file.size, file.language, Date.now(), fileId);
+
+    return {
+      symbolCount: insertedSymbols.length,
+      broken,
+      referencesTruncated,
+      bindingsTruncated,
+    };
+  });
+
+  for (const file of parsedFiles) {
+    const written = rebuildFile(file);
+    symbolCount += written.symbolCount;
+    brokenImportCount += written.broken;
+    fileCount++;
+    changedFiles.push(file.relPath);
+    if (written.referencesTruncated) truncatedReferenceFiles.add(file.relPath);
+    if (written.bindingsTruncated) truncatedBindingFiles.add(file.relPath);
   }
 
   // Reference-only sweep, for partial builds only. The hash cache means unchanged files keep
@@ -503,7 +556,7 @@ export async function buildGraph(
   // every walked file already inserted complete, correctly filtered refs, so it never sweeps.
   // The persisted marker covers an upgraded/interrupted store that has file rows but no
   // reference rows.
-  const allParsed = needsParse.length === files.length;
+  const allParsed = parsedFiles.length === files.length;
   const namesChanged =
     namesBefore.size !== namesAfter.size ||
     [...namesBefore].some((name) => !namesAfter.has(name));
@@ -534,29 +587,34 @@ export async function buildGraph(
       `deepindex: binding extraction truncated in ${truncatedBindingFiles.size} file(s) (20,000 cap)`
     );
   }
-  // Every completion marker is written only for a fully walked store. A partial walk may have
-  // skipped stored files, so claiming extraction/reparse completed would strand them: the next
-  // build would trust the marker and never refill their rows.
-  if (files.length > 0 && coverageComplete) markReferencesExtracted(db);
+  // Every completion marker is written only for a fully walked store whose files all parsed.
+  // A partial walk may have skipped stored files, and a failed parse left rows the next build
+  // still owes, so claiming completion would strand them.
+  const buildComplete = files.length > 0 && coverageComplete && failedFiles.size === 0;
+  if (buildComplete) markReferencesExtracted(db);
   // Extraction completed (including the forced backfill pass above): record it so the next
   // open does not re-parse again.
-  if (files.length > 0 && coverageComplete) markImportBindingsExtracted(db);
+  if (buildComplete) markImportBindingsExtracted(db);
   // The Go kind correction is a one-time re-parse too. Recording it on every populated build
   // means a fresh store never gets forced through it later, and an upgraded one is left
   // incremental after its first post-change pass.
-  if (files.length > 0 && coverageComplete) markGoFunctionKindReparsed(db);
+  if (buildComplete) markGoFunctionKindReparsed(db);
   // Stamp the build that wrote the parsed rows. Written only for a fully walked, populated
-  // build: a partial walk must not claim the store is current.
-  if (files.length > 0 && coverageComplete) markGraphFormat(db);
+  // build whose every file parsed: a partial walk or a failed parse must not claim the store
+  // is current.
+  if (buildComplete) markGraphFormat(db);
 
-  // Resolution rewrites stored confidence. During an incomplete walk after a schema upgrade,
-  // local bindings have not been refilled for the files the walk missed, so resolving would
+  // Resolution rewrites stored confidence. During an incomplete walk or after a failed parse
+  // in a schema-upgrade pass, local bindings may not have been refilled, so resolving would
   // claim false confidence and edge rebuilds would persist it. Skip resolution and edge
   // rebuilds for this build: files parsed this pass already had their refs replaced (and their
   // edges cascade-deleted), files the walk missed keep their previous rows, and the retry
   // after a complete walk resolves everything. The store is deliberately left in that
   // partially-refreshed state rather than claiming a resolved graph.
-  const resolutionAuthoritative = !(reparseRequired && !coverageComplete);
+  const resolutionAuthoritative = !(
+    reparseRequired &&
+    (!coverageComplete || failedFiles.size > 0)
+  );
   if (resolutionAuthoritative) {
     // Build edges: for each import that resolved, link source file's first symbol
     // to each exported symbol of target file. Cheap approximation of symbol-level
@@ -569,10 +627,10 @@ export async function buildGraph(
     buildReferenceEdges(db);
   }
 
-  // A transient empty or partial walk must not consume the marker: nothing (or not everything)
-  // was re-parsed, and a later complete build still owes the full pass (same guard as the
-  // extraction markers above).
-  if (reparseRequired && files.length > 0 && coverageComplete) {
+  // A transient empty or partial walk, or a failed parse, must not consume the marker: nothing
+  // (or not everything) was re-parsed, and a later complete build still owes the full pass
+  // (same guard as the extraction markers above).
+  if (reparseRequired && buildComplete) {
     try {
       db.prepare('DELETE FROM metadata WHERE key = ?').run(REPARSE_REQUIRED_KEY);
     } catch {
@@ -700,8 +758,9 @@ async function sweepReferences(
       continue;
     }
 
-    const { symbols, references, referencesTruncated, bindings, bindingsTruncated } =
+    const { symbols, references, referencesTruncated, bindings, bindingsTruncated, failed } =
       await parseFile(file.absPath, content, file.ext, { nameFilter });
+    if (failed) continue;
     if (referencesTruncated) truncated.push(relative(absRoot, file.absPath));
     if (bindingsTruncated) truncatedBindingFiles.add(relative(absRoot, file.absPath));
 
