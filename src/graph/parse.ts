@@ -105,9 +105,19 @@ export interface ParsedBinding {
   name: string;
   /** 0-based tree-sitter row of the binding name. */
   startLine: number;
+  /** 0-based tree-sitter column of the binding name. */
+  startCol: number;
   /** 0-based tree-sitter row where the binding name ends. */
   endLine: number;
-  /** Index into `ParseResult.symbols` of the innermost enclosing declaration. */
+  /** 0-based tree-sitter column one past the binding name. */
+  endCol: number;
+  /** 0-based lexical scope this binding lives in, end-exclusive (schema v12). */
+  scopeStartLine: number;
+  scopeStartCol: number;
+  scopeEndLine: number;
+  scopeEndCol: number;
+  /** Index into `ParseResult.symbols` of the innermost enclosing declaration, or -1 when no
+   *  symbol owns the binding (a top-level callback parameter). */
   symbolIndex: number;
 }
 
@@ -1898,21 +1908,28 @@ function collectBindings(
     // `_` is a discard (Go), never a name a call can refer to.
     if (node.text !== '_' && isLocalBindingName(node)) {
       const symbolIndex = enclosingSymbolIndex(node, byLine);
-      if (symbolIndex >= 0) {
-        const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
-        if (!seen.has(key)) {
-          if (out.length >= max) {
-            truncated = true;
-            return false;
-          }
-          seen.add(key);
-          out.push({
-            name: node.text,
-            startLine: node.startPosition.row,
-            endLine: node.endPosition.row,
-            symbolIndex,
-          });
+      // A binding outside every symbol (a top-level callback parameter) is still recorded;
+      // the owner span is the scope until lexical scopes arrive, then the file span.
+      const owner = symbolIndex >= 0 ? symbols[symbolIndex] : undefined;
+      const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
+      if (!seen.has(key)) {
+        if (out.length >= max) {
+          truncated = true;
+          return false;
         }
+        seen.add(key);
+        out.push({
+          name: node.text,
+          startLine: node.startPosition.row,
+          startCol: node.startPosition.column,
+          endLine: node.endPosition.row,
+          endCol: node.endPosition.column,
+          scopeStartLine: owner?.startLine ?? root.startPosition.row,
+          scopeStartCol: owner?.startCol ?? root.startPosition.column,
+          scopeEndLine: owner?.endLine ?? root.endPosition.row,
+          scopeEndCol: owner?.endCol ?? root.endPosition.column,
+          symbolIndex,
+        });
       }
     }
     for (const child of node.namedChildren) {

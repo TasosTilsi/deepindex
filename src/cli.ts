@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
 import { buildGraph, RootMismatchError } from './graph/build.js';
-import { initDb } from './graph/db.js';
+import { initDb, StoreVersionError } from './graph/db.js';
 import { cacheStats, cacheDelete } from './cache.js';
 import {
   DEFAULT_HEALTH_CONFIG,
@@ -1273,6 +1273,12 @@ if (process.argv.slice(2).length === 0) {
 }
 
 program.parseAsync(process.argv).catch((err) => {
+  // A store written by a newer deepindex is not a crash: the user has to choose a newer
+  // binary or a different --db. Exit 2 is the CLI's "cannot use this store" code.
+  if (err instanceof StoreVersionError) {
+    console.error(`deepindex: ${err.message}`);
+    process.exit(2);
+  }
   console.error(err);
   process.exit(1);
 });

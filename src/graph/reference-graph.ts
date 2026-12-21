@@ -40,36 +40,49 @@ export function deleteRefsForFile(db: Database.Database, fileId: number): void {
   db.prepare('DELETE FROM symbol_refs WHERE file_id = ?').run(fileId);
 }
 
-/** Remove every local binding owned by a symbol in the file. A symbol re-insert already
- *  cascades them, but direct/partial callers need the explicit prune. */
+/** Remove every local binding recorded for a file. Bindings belong to the file row (v12), so
+ *  this covers the ones with no owning symbol too. */
 export function deleteLocalBindingsForFile(db: Database.Database, fileId: number): void {
-  db.prepare(
-    `DELETE FROM local_bindings
-      WHERE symbol_id IN (SELECT id FROM symbols WHERE file_id = ?)`
-  ).run(fileId);
+  db.prepare('DELETE FROM local_bindings WHERE file_id = ?').run(fileId);
 }
 
 /**
- * Persist parsed parameter/local bindings (schema v9). `symbolIds` is parallel to the
- * parse result's `symbols` array (parse-order index -> inserted row id); a binding whose
- * owner was not inserted (e.g. a filter dropped it) is skipped.
+ * Persist parsed parameter/local bindings (schema v12). `symbolIds` is parallel to the parse
+ * result's `symbols` array (parse-order index -> inserted row id); a binding whose owner was not
+ * inserted is stored with `symbol_id = NULL` rather than dropped, so a top-level callback
+ * parameter still shadows inside its own scope.
  */
 export function insertLocalBindings(
   db: Database.Database,
+  fileId: number,
   bindings: readonly ParsedBinding[],
   symbolIds: readonly (number | undefined)[]
 ): number {
   if (bindings.length === 0) return 0;
   const insert = db.prepare(
-    'INSERT INTO local_bindings (symbol_id, name, start_line, end_line) VALUES (?, ?, ?, ?)'
+    `INSERT INTO local_bindings
+       (file_id, symbol_id, name, start_line, start_col, end_line, end_col,
+        scope_start_line, scope_start_col, scope_end_line, scope_end_col)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   );
 
   let inserted = 0;
   const writeAll = db.transaction(() => {
     for (const binding of bindings) {
-      const symbolId = symbolIds[binding.symbolIndex];
-      if (symbolId === undefined) continue;
-      insert.run(symbolId, binding.name, binding.startLine, binding.endLine);
+      const symbolId = symbolIds[binding.symbolIndex] ?? null;
+      insert.run(
+        fileId,
+        symbolId,
+        binding.name,
+        binding.startLine,
+        binding.startCol ?? 0,
+        binding.endLine,
+        binding.endCol ?? 0,
+        binding.scopeStartLine ?? binding.startLine,
+        binding.scopeStartCol ?? 0,
+        binding.scopeEndLine ?? binding.endLine,
+        binding.scopeEndCol ?? 0
+      );
       inserted++;
     }
   });

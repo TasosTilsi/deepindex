@@ -2,10 +2,11 @@ import Database from 'better-sqlite3';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 
-// v11: `symbol_fingerprints.hash` changed meaning. The v8-v10 SimHash collapsed every
-// identifier-majority body onto fnv1a64('I'), so pre-v11 hashes are not comparable with
-// post-v11 ones; the version bump forces the one-time re-parse that rewrites them.
-const SCHEMA_VERSION = 11;
+// v12: `local_bindings` is rebuilt with file ownership and lexical scope spans, and a
+// `graph_format` marker (below) records which build wrote the parsed rows. The table is
+// disposable: the version bump forces one re-parse that refills it from source.
+const SCHEMA_VERSION = 12;
+export { SCHEMA_VERSION };
 
 const SCHEMA_V2 = `
 CREATE TABLE IF NOT EXISTS health_signals (
@@ -226,6 +227,47 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_meta_source
   ON embeddings_meta(source_path) WHERE source_path IS NOT NULL;
 `;
 
+/**
+ * V12: lexical-scope bindings. The table is DISPOSABLE — the forced re-parse that follows a
+ * schema bump rebuilds it from source, so there is nothing to preserve. `symbol_id` is nullable
+ * so a binding declared outside every symbol (a top-level callback parameter) is still recorded;
+ * `file_id` is the authoritative owner and what re-parsing deletes by.
+ *
+ * Scope rows/columns are 0-based tree-sitter positions, end-exclusive. `symbol_refs.start_line`
+ * is 1-based, so the resolver compares `ref.startLine - 1`.
+ */
+const SCHEMA_V12 = `
+DROP TABLE IF EXISTS local_bindings;
+CREATE TABLE local_bindings (
+  id               INTEGER PRIMARY KEY,
+  file_id          INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  symbol_id        INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
+  name             TEXT NOT NULL,
+  start_line       INTEGER NOT NULL,
+  start_col        INTEGER NOT NULL,
+  end_line         INTEGER NOT NULL,
+  end_col          INTEGER NOT NULL,
+  scope_start_line INTEGER NOT NULL,
+  scope_start_col  INTEGER NOT NULL,
+  scope_end_line   INTEGER NOT NULL,
+  scope_end_col    INTEGER NOT NULL
+);
+CREATE INDEX idx_local_bindings_file_name ON local_bindings(file_id, name);
+CREATE INDEX idx_local_bindings_symbol ON local_bindings(symbol_id);
+`;
+
+/** A store was written by a newer deepindex than this binary understands. The caller must not
+ *  run migrations against it: the version block below would otherwise claim an unknown shape. */
+export class StoreVersionError extends Error {
+  constructor(readonly version: number) {
+    super(
+      `store schema v${version} is newer than this deepindex (supports v${SCHEMA_VERSION}); ` +
+        `use a newer deepindex or a separate --db`
+    );
+    this.name = 'StoreVersionError';
+  }
+}
+
 // Phase 8 REVIEW-FIX (finding 3): label + snippet are persisted AT EMBED TIME
 // so the search request path resolves hits from embeddings_meta alone — no
 // corpus rebuild per query. Same lifecycle as the vector: refreshed on every
@@ -233,6 +275,47 @@ CREATE INDEX IF NOT EXISTS idx_embeddings_meta_source
 // from the CREATE TABLE above; pre-existing v6 DBs via the idempotent ladder.
 /** Consumed by buildGraph: the store's stored classifications predate the current code. */
 export const REPARSE_REQUIRED_KEY = 'schema_reparse_required';
+
+/** Metadata key: `${schemaVersion}@${setAtMs}` for the build that wrote the parsed rows. An old
+ *  binary that parses a file updates `files.parsed_at` but cannot update this marker, so a build
+ *  sees `parsed_at > setAt` and re-parses once. */
+export const GRAPH_FORMAT_KEY = 'graph_format';
+
+export interface GraphFormat {
+  version: number;
+  setAt: number;
+}
+
+/** The marker the last populated build wrote, or null for a store without one. */
+export function getGraphFormat(db: Database.Database): GraphFormat | null {
+  try {
+    const row = db
+      .prepare('SELECT value FROM metadata WHERE key = ?')
+      .get(GRAPH_FORMAT_KEY) as { value: string } | undefined;
+    if (!row) return null;
+    const [version, setAt] = row.value.split('@');
+    const parsedVersion = Number(version);
+    const parsedSetAt = Number(setAt);
+    if (!Number.isFinite(parsedVersion) || !Number.isFinite(parsedSetAt)) return null;
+    return { version: parsedVersion, setAt: parsedSetAt };
+  } catch {
+    // no metadata table: pre-metadata store
+    return null;
+  }
+}
+
+/** Record the build that wrote the parsed rows. `setAt` must be at least every stored
+ *  `parsed_at`, or the next build would see its own older marker and re-parse forever. */
+export function setGraphFormat(db: Database.Database, setAt: number): void {
+  try {
+    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      GRAPH_FORMAT_KEY,
+      `${SCHEMA_VERSION}@${setAt}`
+    );
+  } catch {
+    // no metadata table: nothing to record
+  }
+}
 
 /** Absolute repository root recorded by the last build. */
 export const REPO_ROOT_KEY = 'repo_root';
@@ -377,13 +460,16 @@ export function initDb(dbPath: string): Database.Database {
   const db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  // Read the version BEFORE any DDL. A store written by a newer deepindex must be refused
+  // untouched: running this package's DDL against an unknown shape could only mis-migrate it.
+  const v = db.pragma('user_version', { simple: true }) as number;
+  if (v > SCHEMA_VERSION) throw new StoreVersionError(v);
   db.exec(SCHEMA);
   db.exec(SCHEMA_V2);
   db.exec(SCHEMA_V3);
   db.exec(SCHEMA_V5);
   db.exec(SCHEMA_V6);
   db.exec(SCHEMA_V7);
-  const v = db.pragma('user_version', { simple: true }) as number;
   // The v8 DDL includes a full-table dedupe DELETE on `edges` and a unique-index build. Running it
   // on every open would take a write lock and scan the edge table on each CLI verb, hook, watcher
   // and dashboard request — and could race concurrent readers with SQLITE_BUSY, since no
@@ -403,6 +489,9 @@ export function initDb(dbPath: string): Database.Database {
     addColumnIfMissing(db, 'symbols', 'start_col', 'start_col INTEGER NOT NULL DEFAULT 0');
     addColumnIfMissing(db, 'symbols', 'end_col', 'end_col INTEGER NOT NULL DEFAULT 0');
   }
+  // V12: rebuild `local_bindings` with file ownership and scope spans. Idempotent
+  // (DROP IF EXISTS + CREATE), so a crash between the DDL and the version bump simply repeats.
+  if (v < 12) db.transaction(() => db.exec(SCHEMA_V12))();
   // Idempotent column migration: `complexity` was added to the base CREATE
   // TABLE, but CREATE TABLE IF NOT EXISTS is a no-op on existing DBs, so a
   // pre-existing .deepindex.db lacks the column. Add it if missing. This is the

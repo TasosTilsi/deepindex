@@ -14,7 +14,15 @@ import {
 } from './package-resolve.js';
 import { rustMissesInCrate, rustSourceNamesModule } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
-import { getRepoRoot, REPARSE_REQUIRED_KEY, resetStore, setRepoRoot } from './db.js';
+import {
+  getGraphFormat,
+  getRepoRoot,
+  REPARSE_REQUIRED_KEY,
+  resetStore,
+  SCHEMA_VERSION,
+  setGraphFormat,
+  setRepoRoot,
+} from './db.js';
 import {
   buildReferenceEdges,
   deleteImportBindingsForFile,
@@ -231,6 +239,13 @@ export async function buildGraph(
     console.error(
       'deepindex: Go function kinds changed — re-parsing every file once so receiver calls do not bind package functions'
     );
+  } else if (needsGraphFormatReparse(db)) {
+    // A store written by another deepindex build (or by pre-marker code that parsed files
+    // after ours) cannot be trusted to match this parser; re-parse once and stamp it.
+    reparseRequired = true;
+    console.error(
+      'deepindex: the store was written by a different deepindex build — re-parsing every file once'
+    );
   }
   const changedFiles: string[] = [];
   // Files whose reference or binding extraction hit the parser's per-file cap. Reported
@@ -360,6 +375,7 @@ export async function buildGraph(
     // maps straight to the persisted row id.
     insertLocalBindings(
       db,
+      fileId,
       bindings,
       insertedSymbols.map((symbol) => symbol.id)
     );
@@ -519,6 +535,9 @@ export async function buildGraph(
   // means a fresh store never gets forced through it later, and an upgraded one is left
   // incremental after its first post-change pass.
   if (files.length > 0) markGoFunctionKindReparsed(db);
+  // Stamp the build that wrote the parsed rows. Written only for a populated build: an empty
+  // walk parsed nothing and must not claim the store is current.
+  if (files.length > 0) markGraphFormat(db);
 
   // Build edges: for each import that resolved, link source file's first symbol
   // to each exported symbol of target file. Cheap approximation of symbol-level
@@ -688,7 +707,7 @@ async function sweepReferences(
       byDeclaration.get(symbolKey(symbol.name, symbol.startLine))
     );
     deleteLocalBindingsForFile(db, fileRow.id);
-    insertLocalBindings(db, bindings, ownerIds);
+    insertLocalBindings(db, fileRow.id, bindings, ownerIds);
     insertReferences(db, fileRow.id, references, spans);
   }
   return truncated;
@@ -767,6 +786,29 @@ function needsGoFunctionKindReparse(db: Database.Database): boolean {
   }
   const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
   return files.c > 0;
+}
+
+/** Whether a populated store was written by a different build than this one. The `graph_format`
+ *  marker carries the schema version and the time it was written; a missing/mismatched marker,
+ *  or a file parsed after it, means some other binary wrote rows this parser cannot trust. */
+function needsGraphFormatReparse(db: Database.Database): boolean {
+  const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
+  if (files.c === 0) return false;
+  const marker = getGraphFormat(db);
+  if (!marker || marker.version !== SCHEMA_VERSION) return true;
+  const maxParsed = db.prepare('SELECT MAX(parsed_at) AS max FROM files').get() as {
+    max: number | null;
+  };
+  return maxParsed.max !== null && maxParsed.max > marker.setAt;
+}
+
+/** Record the build that wrote the parsed rows. `setAt` is never older than any stored
+ *  `parsed_at`, so this build's own files cannot make the next build re-parse. */
+function markGraphFormat(db: Database.Database): void {
+  const maxParsed = db.prepare('SELECT MAX(parsed_at) AS max FROM files').get() as {
+    max: number | null;
+  };
+  setGraphFormat(db, Math.max(Date.now(), maxParsed.max ?? 0));
 }
 
 /** Record that Go symbols were re-parsed after the function/method kind split. */

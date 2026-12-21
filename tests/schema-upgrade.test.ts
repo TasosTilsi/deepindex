@@ -133,7 +133,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written.close();
 
       const upgraded = initDb(dbPath);
-      expect(upgraded.pragma('user_version', { simple: true })).toBe(11);
+      expect(upgraded.pragma('user_version', { simple: true })).toBe(12);
 
       const tables = (
         upgraded
@@ -183,7 +183,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written.close();
 
       const upgraded = initDb(dbPath);
-      expect(upgraded.pragma('user_version', { simple: true })).toBe(11);
+      expect(upgraded.pragma('user_version', { simple: true })).toBe(12);
       const symbolCols = (
         upgraded.pragma('table_info(symbols)') as Array<{ name: string }>
       ).map((column) => column.name);
@@ -204,7 +204,7 @@ describe('upgrading a store written by an older deepindex', () => {
       // Reopening an already-migrated store changes nothing and forces no extra pass.
       upgraded.close();
       const reopened = initDb(dbPath);
-      expect(reopened.pragma('user_version', { simple: true })).toBe(11);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(12);
       const stillIncremental = await buildGraph(reopened, repo);
       expect(stillIncremental.fileCount).toBe(0);
       const reopenedCols = (
@@ -240,7 +240,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written
         .prepare("DELETE FROM metadata WHERE key = 'import_bindings_extracted_at'")
         .run();
-      expect(written.pragma('user_version', { simple: true })).toBe(11);
+      expect(written.pragma('user_version', { simple: true })).toBe(12);
       written.close();
 
       const reopened = initDb(dbPath);
@@ -281,11 +281,11 @@ describe('upgrading a store written by an older deepindex', () => {
       written
         .prepare("DELETE FROM metadata WHERE key = 'go_function_kind_reparsed_at'")
         .run();
-      expect(written.pragma('user_version', { simple: true })).toBe(11);
+      expect(written.pragma('user_version', { simple: true })).toBe(12);
       written.close();
 
       const reopened = initDb(dbPath);
-      expect(reopened.pragma('user_version', { simple: true })).toBe(11);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(12);
       const forced = await buildGraph(reopened, repo);
       expect(forced.fileCount).toBeGreaterThan(0);
 
@@ -410,24 +410,109 @@ describe('upgrading a store written by an older deepindex', () => {
          VALUES (?, ?, 'function', 0, 1, 1)`
       );
       const insertBinding = db.prepare(
-        'INSERT INTO local_bindings (symbol_id, name, start_line, end_line) VALUES (?, ?, 0, 0)'
+        `INSERT INTO local_bindings
+           (file_id, symbol_id, name, start_line, start_col, end_line, end_col,
+            scope_start_line, scope_start_col, scope_end_line, scope_end_col)
+         VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0, 1, 0)`
       );
       const bindingCount = (): number =>
         (db.prepare('SELECT COUNT(*) AS c FROM local_bindings').get() as { c: number }).c;
 
       const symbolId = Number(insertSymbol.run(fileId, 'first').lastInsertRowid);
-      insertBinding.run(symbolId, 'x');
+      insertBinding.run(fileId, symbolId, 'x');
       expect(bindingCount()).toBe(1);
       db.prepare('DELETE FROM symbols WHERE id = ?').run(symbolId);
       expect(bindingCount()).toBe(0);
 
       const secondId = Number(insertSymbol.run(fileId, 'second').lastInsertRowid);
-      insertBinding.run(secondId, 'y');
+      insertBinding.run(fileId, secondId, 'y');
       expect(bindingCount()).toBe(1);
       db.prepare('DELETE FROM files WHERE id = ?').run(fileId);
       expect(bindingCount()).toBe(0);
     } finally {
       db.close();
+    }
+  });
+});
+
+describe('graph_format marker', () => {
+  const marker = (db: Database.Database): { version: number; setAt: number } | null => {
+    const row = db
+      .prepare("SELECT value FROM metadata WHERE key = 'graph_format'")
+      .get() as { value: string } | undefined;
+    if (!row) return null;
+    const [version, setAt] = row.value.split('@').map(Number);
+    return { version: version!, setAt: setAt! };
+  };
+
+  it('stamps the build that wrote the parsed rows, never older than parsed_at', async () => {
+    const repo = repoWithExternalImport();
+    try {
+      const db = initDb(join(repo, '.deepindex.db'));
+      await buildGraph(db, repo);
+      const stamped = marker(db);
+      expect(stamped?.version).toBe(12);
+      const maxParsed = (
+        db.prepare('SELECT MAX(parsed_at) AS max FROM files').get() as { max: number }
+      ).max;
+      expect(stamped!.setAt).toBeGreaterThanOrEqual(maxParsed);
+      db.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('re-parses when a file was written after the marker', async () => {
+    const repo = repoWithExternalImport();
+    try {
+      const db = initDb(join(repo, '.deepindex.db'));
+      await buildGraph(db, repo);
+      const first = marker(db)!;
+      // Simulate an older binary that parsed a file after our marker was written.
+      db.prepare('UPDATE files SET parsed_at = ?').run(first.setAt + 5000);
+
+      const forced = await buildGraph(db, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+      const maxParsed = (
+        db.prepare('SELECT MAX(parsed_at) AS max FROM files').get() as { max: number }
+      ).max;
+      const restamped = marker(db)!;
+      expect(restamped.setAt).toBeGreaterThanOrEqual(maxParsed);
+
+      // The marker now covers every parsed row, so the next pass is incremental again.
+      const incremental = await buildGraph(db, repo);
+      expect(incremental.fileCount).toBe(0);
+      db.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('re-parses a populated store that has no marker', async () => {
+    const repo = repoWithExternalImport();
+    try {
+      const db = initDb(join(repo, '.deepindex.db'));
+      await buildGraph(db, repo);
+      db.prepare("DELETE FROM metadata WHERE key = 'graph_format'").run();
+
+      const forced = await buildGraph(db, repo);
+      expect(forced.fileCount).toBeGreaterThan(0);
+      expect(marker(db)).not.toBeNull();
+      db.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('does not stamp an empty walk', async () => {
+    const repo = mkdtempSync(join(tmpdir(), 'deepindex-empty-marker-'));
+    try {
+      const db = initDb(join(repo, '.deepindex.db'));
+      await buildGraph(db, repo);
+      expect(marker(db)).toBeNull();
+      db.close();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
     }
   });
 });

@@ -1,14 +1,57 @@
 import { describe, it, expect, afterEach } from 'vitest';
+import Database from 'better-sqlite3';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { initDb, closeDb } from '../src/graph/db.js';
+import { initDb, closeDb, StoreVersionError } from '../src/graph/db.js';
 
-describe('schema v8/v9/v10/v11', () => {
+const OLD_LOCAL_BINDINGS_DDL = `
+CREATE TABLE local_bindings (
+  id         INTEGER PRIMARY KEY,
+  symbol_id  INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+  name       TEXT NOT NULL,
+  start_line INTEGER NOT NULL,
+  end_line   INTEGER NOT NULL
+);
+`;
+
+/** Rewinds a v12 store to the given older version, removing what that version did not have. */
+function ageStore(db: ReturnType<typeof initDb>, version: number): void {
+  if (version < 8) {
+    db.exec('DROP INDEX IF EXISTS idx_edges_unique');
+    db.exec('DROP TABLE IF EXISTS symbol_refs');
+    db.exec('DROP TABLE IF EXISTS symbol_fingerprints');
+  }
+  db.exec('DROP TABLE IF EXISTS local_bindings');
+  db.exec('DROP TABLE IF EXISTS import_bindings');
+  if (version < 10) {
+    db.exec('ALTER TABLE symbols DROP COLUMN start_col');
+    db.exec('ALTER TABLE symbols DROP COLUMN end_col');
+  }
+  if (version >= 9) {
+    // A pre-v12 store has the old symbol-owned shape; v12 must drop it and rebuild.
+    db.exec(OLD_LOCAL_BINDINGS_DDL);
+    db.prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts','h',1,1)").run();
+    const fileId = (db.prepare('SELECT id FROM files').get() as { id: number }).id;
+    const symbolId = Number(
+      db
+        .prepare(
+          "INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, 'owned', 'function', 0, 1, 1)"
+        )
+        .run(fileId).lastInsertRowid
+    );
+    db.prepare(
+      'INSERT INTO local_bindings (symbol_id, name, start_line, end_line) VALUES (?, ?, 0, 0)'
+    ).run(symbolId, 'local');
+  }
+  db.pragma(`user_version = ${version}`);
+}
+
+describe('schema v8/v9/v10/v11/v12', () => {
   afterEach(() => closeDb());
-  it('creates reference tables, symbol columns, checked_at, and the unique edge index', () => {
+  it('creates reference tables, symbol columns, checked_at, the unique edge index and v12 bindings', () => {
     const db = initDb(':memory:');
-    expect((db.pragma('user_version', { simple: true }))).toBe(11);
+    expect((db.pragma('user_version', { simple: true }))).toBe(12);
     const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all() as { name: string }[])
       .map((r) => r.name);
     expect(tables).toContain('symbol_refs');
@@ -20,7 +63,35 @@ describe('schema v8/v9/v10/v11', () => {
     expect(symbolCols.some((c) => c.name === 'end_col')).toBe(true);
     const indexes = db.prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as { name: string }[];
     expect(indexes.some((i) => i.name === 'idx_edges_unique')).toBe(true);
+
+    // v12: file-owned bindings with nullable symbol ownership and end-exclusive scope spans.
+    const bindingCols = db.pragma('table_info(local_bindings)') as {
+      name: string;
+      notnull: number;
+    }[];
+    expect(bindingCols.map((c) => c.name)).toEqual(
+      expect.arrayContaining([
+        'id',
+        'file_id',
+        'symbol_id',
+        'name',
+        'start_line',
+        'start_col',
+        'end_line',
+        'end_col',
+        'scope_start_line',
+        'scope_start_col',
+        'scope_end_line',
+        'scope_end_col',
+      ])
+    );
+    expect(bindingCols.find((c) => c.name === 'file_id')?.notnull).toBe(1);
+    expect(bindingCols.find((c) => c.name === 'symbol_id')?.notnull).toBe(0);
+    expect(indexes.map((i) => i.name)).toEqual(
+      expect.arrayContaining(['idx_local_bindings_file_name', 'idx_local_bindings_symbol'])
+    );
   });
+
   it('keeps one edge when the same idempotent write runs twice', () => {
     const db = initDb(':memory:');
     db.prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts','h',1,1)").run();
@@ -38,6 +109,7 @@ describe('schema v8/v9/v10/v11', () => {
     insert.run(Number(from.lastInsertRowid), Number(to.lastInsertRowid));
     expect((db.prepare('SELECT COUNT(*) c FROM edges').get() as { c: number }).c).toBe(1);
   });
+
   it('migrates a v7 store with duplicate edges and recreates the v8 schema', () => {
     const dir = mkdtempSync(join(tmpdir(), 'deepindex-ref-schema-'));
     const dbPath = join(dir, 'test.db');
@@ -73,12 +145,80 @@ describe('schema v8/v9/v10/v11', () => {
         .prepare("SELECT name FROM sqlite_master WHERE type='index'")
         .all() as { name: string }[];
       expect(indexes.some((i) => i.name === 'idx_edges_unique')).toBe(true);
-      expect(migrated.pragma('user_version', { simple: true })).toBe(11);
+      expect(migrated.pragma('user_version', { simple: true })).toBe(12);
     } finally {
       closeDb();
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it.each([7, 8, 9, 10, 11])('migrates a v%s store to the v12 binding shape', (version) => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-ref-schema-'));
+    const dbPath = join(dir, 'test.db');
+    try {
+      const db = initDb(dbPath);
+      ageStore(db, version);
+      closeDb();
+
+      const migrated = initDb(dbPath);
+      expect(migrated.pragma('user_version', { simple: true })).toBe(12);
+      const cols = (migrated.pragma('table_info(local_bindings)') as { name: string }[]).map(
+        (column) => column.name
+      );
+      expect(cols).toEqual(
+        expect.arrayContaining([
+          'file_id',
+          'symbol_id',
+          'start_col',
+          'end_col',
+          'scope_start_line',
+          'scope_start_col',
+          'scope_end_line',
+          'scope_end_col',
+        ])
+      );
+      // The v12 DDL drops the old table, so no pre-v12 row survives the rebuild.
+      expect(
+        (migrated.prepare('SELECT COUNT(*) AS c FROM local_bindings').get() as { c: number }).c
+      ).toBe(0);
+
+      // Idempotent: reopening a current store runs no DDL and creates no duplicate columns.
+      closeDb();
+      const reopened = initDb(dbPath);
+      const reopenedCols = (
+        reopened.pragma('table_info(local_bindings)') as { name: string }[]
+      ).map((column) => column.name);
+      expect(reopenedCols.filter((name) => name === 'file_id')).toHaveLength(1);
+      expect(reopened.pragma('user_version', { simple: true })).toBe(12);
+    } finally {
+      closeDb();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a store newer than this binary before running any DDL', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-ref-schema-'));
+    const dbPath = join(dir, 'test.db');
+    try {
+      const db = initDb(dbPath);
+      db.pragma('user_version = 13');
+      db.exec('DROP TABLE IF EXISTS local_bindings');
+      closeDb();
+
+      expect(() => initDb(dbPath)).toThrow(StoreVersionError);
+      // The guard ran before the v12 DDL: the dropped table was not recreated.
+      const raw = new Database(dbPath, { readonly: true });
+      const tables = raw
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'local_bindings'")
+        .all();
+      expect(tables).toHaveLength(0);
+      raw.close();
+    } finally {
+      closeDb();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('cascades refs when a file is deleted', () => {
     const db = initDb(':memory:');
     db.prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts','h',1,1)").run();
@@ -87,5 +227,21 @@ describe('schema v8/v9/v10/v11', () => {
       .run(fileId, 'x', 'call', 1, 0, 1, 1, 'unresolved');
     db.prepare('DELETE FROM files WHERE id = ?').run(fileId);
     expect((db.prepare('SELECT COUNT(*) c FROM symbol_refs').get() as { c: number }).c).toBe(0);
+  });
+
+  it('cascades local bindings by file, with or without an owning symbol', () => {
+    const db = initDb(':memory:');
+    db.prepare("INSERT INTO files (path, hash, mtime, size) VALUES ('a.ts','h',1,1)").run();
+    const fileId = (db.prepare('SELECT id FROM files').get() as { id: number }).id;
+    const insert = db.prepare(
+      `INSERT INTO local_bindings
+         (file_id, symbol_id, name, start_line, start_col, end_line, end_col,
+          scope_start_line, scope_start_col, scope_end_line, scope_end_col)
+       VALUES (?, NULL, 'p', 0, 0, 0, 3, 0, 0, 5, 1)`
+    );
+    insert.run(fileId);
+    expect((db.prepare('SELECT COUNT(*) c FROM local_bindings').get() as { c: number }).c).toBe(1);
+    db.prepare('DELETE FROM files WHERE id = ?').run(fileId);
+    expect((db.prepare('SELECT COUNT(*) c FROM local_bindings').get() as { c: number }).c).toBe(0);
   });
 });
