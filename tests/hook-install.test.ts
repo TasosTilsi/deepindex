@@ -26,7 +26,10 @@ function tempProj(): string {
 function readSettings(proj: string): {
   hooks: Record<
     string,
-    Array<{ hooks: Array<{ type?: string; command?: string; async?: boolean }>; matcher?: string }>
+    Array<{
+      hooks: Array<{ type?: string; command?: string; async?: boolean; if?: string }>;
+      matcher?: string;
+    }>
   >;
 } {
   return JSON.parse(readFileSync(join(proj, '.claude', 'settings.json'), 'utf8'));
@@ -38,7 +41,7 @@ describe('installClaudeSettings: hook shape', () => {
     try {
       installClaudeSettings(proj);
       const { hooks } = readSettings(proj);
-      for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd']) {
+      for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'SessionEnd']) {
         expect(Array.isArray(hooks[event]), `${event} must be an array`).toBe(true);
         expect(hooks[event][0].hooks[0].type).toBe('command');
       }
@@ -50,6 +53,38 @@ describe('installClaudeSettings: hook shape', () => {
       });
       expect(hooks.SessionStart[0].hooks[0].command).toMatch(/ hook session-start$/);
       expect(hooks.SessionEnd[0].hooks[0].command).toMatch(/ hook session-end$/);
+      // 0.4.0: the per-tool-call PostToolUse hook is gone from every installer.
+      expect(hooks.PostToolUse).toBeUndefined();
+    } finally {
+      rmSync(proj, { recursive: true, force: true });
+    }
+  });
+
+  it('writes the advisory PreToolUse gate for Grep|Glob plus grep-like Bash', () => {
+    const proj = tempProj();
+    try {
+      installClaudeSettings(proj);
+      const { hooks } = readSettings(proj);
+      const groups = hooks.PreToolUse;
+      expect(groups).toHaveLength(2);
+      expect(groups[0].matcher).toBe('Grep|Glob');
+      expect(groups[1].matcher).toBe('Bash');
+      expect(groups[0].hooks).toHaveLength(1);
+      expect(groups[1].hooks).toHaveLength(4);
+      expect(groups[1].hooks.map((hook) => hook.if)).toEqual([
+        'Bash(grep *)',
+        'Bash(rg *)',
+        'Bash(find *)',
+        'Bash(fd *)',
+      ]);
+      // Advisory only: every command is the pinned hook verb, and no hook sets
+      // a permission decision through the settings file.
+      for (const group of groups) {
+        for (const hook of group.hooks) {
+          expect(hook.type).toBe('command');
+          expect(hook.command).toMatch(/^npx -y deepindex@.+ hook pre-tool-use$/);
+        }
+      }
     } finally {
       rmSync(proj, { recursive: true, force: true });
     }
@@ -85,7 +120,8 @@ describe('installClaudeSettings: hook shape', () => {
       expect(parsed.hooks.UserPromptSubmit[0]).toEqual(userPrompt);
       expect(parsed.hooks.UserPromptSubmit).toHaveLength(2);
       // Events the user did not have are created in the valid shape.
-      expect(Array.isArray(parsed.hooks.PostToolUse)).toBe(true);
+      expect(parsed.hooks.PostToolUse).toBeUndefined();
+      expect(Array.isArray(parsed.hooks.PreToolUse)).toBe(true);
       expect(Array.isArray(parsed.hooks.SessionEnd)).toBe(true);
     } finally {
       rmSync(proj, { recursive: true, force: true });
@@ -98,11 +134,15 @@ describe('installClaudeSettings: hook shape', () => {
       installClaudeSettings(proj);
       installClaudeSettings(proj);
       const { hooks } = readSettings(proj);
-      for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd']) {
+      for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'SessionEnd']) {
         const deepindexCommands = hooks[event]
           .flatMap((group) => group.hooks)
           .filter((hook) => /^npx -y deepindex@/.test(hook.command ?? ''));
-        expect(deepindexCommands, `${event} must have exactly one deepindex entry`).toHaveLength(1);
+        // PreToolUse is the one event that installs more than one handler: one
+        // for Grep|Glob and four `if`-narrowed Bash entries.
+        expect(deepindexCommands, `${event} must have one deepindex handler set`).toHaveLength(
+          event === 'PreToolUse' ? 5 : 1
+        );
       }
     } finally {
       rmSync(proj, { recursive: true, force: true });
@@ -139,7 +179,7 @@ describe('installClaudeSettings: hook shape', () => {
               UserPromptSubmit: `npx -y deepindex@${OLD} hook user-prompt-submit`,
               PostToolUse: `npx -y deepindex@${OLD} hook post-tool-use`,
               SessionEnd: `npx -y deepindex@${OLD} hook session-end`,
-              PreToolUse: [userPre],
+              PreToolUse: [userPre, `npx -y deepindex@${OLD} hook pre-tool-use`],
             },
           },
           null,
@@ -152,27 +192,40 @@ describe('installClaudeSettings: hook shape', () => {
 
       const parsed = JSON.parse(readFileSync(settingsPath, 'utf8'));
       expect(parsed.permissionMode).toBe('acceptEdits');
-      expect(parsed.hooks.PreToolUse).toEqual([userPre]);
+      // The user's PreToolUse handler survives; the legacy deepindex one is
+      // replaced by the fresh advisory groups.
+      expect(parsed.hooks.PreToolUse[0]).toEqual(userPre);
 
       const deepindexHooks = (event: string) =>
         (parsed.hooks[event] as Array<{ hooks: Array<{ command?: string }> }>)
           .flatMap((group) => group.hooks)
           .filter((hook) => /^npx -y deepindex@/.test(hook.command ?? ''));
 
-      for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd']) {
+      for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'SessionEnd']) {
         const owned = deepindexHooks(event);
-        expect(owned, `${event} must have exactly one deepindex hook`).toHaveLength(1);
-        expect(owned[0].command).toBe(`npx -y deepindex@${PIN} hook ${event
-          .replace(/([a-z])([A-Z])/g, '$1-$2')
-          .toLowerCase()}`);
+        expect(owned, `${event} must have the current deepindex hook set`).toHaveLength(
+          event === 'PreToolUse' ? 5 : 1
+        );
+        for (const hook of owned) {
+          expect(hook.command).toBe(
+            `npx -y deepindex@${PIN} hook ${event
+              .replace(/([a-z])([A-Z])/g, '$1-$2')
+              .toLowerCase()}`
+          );
+        }
       }
-      // The user's handler survives, ahead of the fresh deepindex group.
+      // The user's handler survives, ahead of the fresh deepindex groups.
       expect(parsed.hooks.SessionStart[0]).toEqual(userStart);
       expect(parsed.hooks.SessionStart).toHaveLength(2);
+      expect(parsed.hooks.PreToolUse[0]).toEqual(userPre);
+      expect(parsed.hooks.PreToolUse).toHaveLength(3);
       // The upgraded SessionEnd entry is async, so it cannot block shutdown.
       expect(parsed.hooks.SessionEnd[0].hooks[0].async).toBe(true);
+      // The retired PostToolUse hook is removed, not merely left alone: it is
+      // deepindex-owned and no longer part of the install.
+      expect(parsed.hooks.PostToolUse).toBeUndefined();
       // No legacy bare string and no old-version command remains.
-      for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd']) {
+      for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'SessionEnd']) {
         expect(parsed.hooks[event].every((group: unknown) => typeof group === 'object')).toBe(true);
       }
       expect(JSON.stringify(parsed)).not.toContain(`deepindex@${OLD}`);
@@ -181,8 +234,14 @@ describe('installClaudeSettings: hook shape', () => {
       const again = installClaudeSettings(proj);
       expect(again.restartRequired).toBe(false);
       const reparsed = JSON.parse(readFileSync(settingsPath, 'utf8'));
-      for (const event of ['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd']) {
-        expect(reparsed.hooks[event]).toHaveLength(event === 'SessionStart' ? 2 : 1);
+      expect(reparsed.hooks.SessionStart).toHaveLength(2);
+      expect(reparsed.hooks.UserPromptSubmit).toHaveLength(1);
+      expect(reparsed.hooks.PreToolUse).toHaveLength(3);
+      expect(reparsed.hooks.SessionEnd).toHaveLength(1);
+      for (const event of ['SessionStart', 'UserPromptSubmit', 'PreToolUse', 'SessionEnd']) {
+        if (event !== 'SessionStart' && event !== 'PreToolUse') {
+          expect(reparsed.hooks[event]).toHaveLength(1);
+        }
       }
     } finally {
       rmSync(proj, { recursive: true, force: true });

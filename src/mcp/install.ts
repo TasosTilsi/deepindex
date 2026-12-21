@@ -14,6 +14,8 @@ interface HookCommand {
   type: 'command';
   command: string;
   async?: boolean;
+  /** PreToolUse only: a permission-rule filter on the tool's arguments. */
+  if?: string;
 }
 
 interface HookGroup {
@@ -31,6 +33,27 @@ interface Settings {
  *  used to write) is not a valid settings file. */
 function hookGroup(command: string, async = false): HookGroup[] {
   return [{ hooks: [{ type: 'command', command, ...(async ? { async: true } : {}) }] }];
+}
+
+/** The Bash verbs the advisory gate narrows to. One `if` per rule: Claude Code
+ *  accepts a single permission rule on a hook entry, not a list. */
+const GATE_BASH_VERBS = ['grep', 'rg', 'find', 'fd'] as const;
+
+/** 0.4.0 advisory gate: Grep|Glob directly, plus grep-like Bash narrowed by `if`.
+ *  Both groups emit additionalContext only; neither can deny a tool. */
+function preToolUseGroups(): HookGroup[] {
+  const command = npxCommand('hook', 'pre-tool-use');
+  return [
+    { matcher: 'Grep|Glob', hooks: [{ type: 'command', command }] },
+    {
+      matcher: 'Bash',
+      hooks: GATE_BASH_VERBS.map((verb) => ({
+        type: 'command' as const,
+        command,
+        if: `Bash(${verb} *)`,
+      })),
+    },
+  ];
 }
 
 /** True when a command is one this installer owns for the `hook` subcommand
@@ -104,6 +127,15 @@ function mergeHookEvent(
   const groups = [...preserved, ...hookGroup(command, async)];
   const changed = JSON.stringify(groups) !== JSON.stringify(normalized);
   return { groups, changed };
+}
+
+/** Replace this installer's PreToolUse handlers (which may be one group or, on
+ *  0.4.0, two) with the current gate groups, keeping user handlers in order. */
+function mergePreToolUse(value: unknown): { groups: HookGroup[]; changed: boolean } {
+  const normalized = normalizeGroups(value);
+  const preserved = stripDeepindexHooks(normalized, 'pre-tool-use');
+  const groups = [...preserved, ...preToolUseGroups()];
+  return { groups, changed: JSON.stringify(groups) !== JSON.stringify(normalized) };
 }
 
 /** Additively install the deepindex MCP server into root .mcp.json and the
@@ -188,7 +220,6 @@ export function installClaudeSettings(projectRoot: string): {
       hook: 'user-prompt-submit',
       command: npxCommand('hook', 'user-prompt-submit'),
     },
-    { event: 'PostToolUse', hook: 'post-tool-use', command: npxCommand('hook', 'post-tool-use') },
     // SessionEnd runs while the session is shutting down; async keeps it from
     // blocking Claude Code's exit path.
     {
@@ -209,6 +240,23 @@ export function installClaudeSettings(projectRoot: string): {
     );
     mergedHooks[spec.event] = merged.groups;
     if (merged.changed) hooksChanged = true;
+  }
+
+  // 0.4.0 gate: advisory PreToolUse handlers, replacing any earlier deepindex
+  // entry on the event.
+  const preToolUse = mergePreToolUse(mergedHooks.PreToolUse);
+  mergedHooks.PreToolUse = preToolUse.groups;
+  if (preToolUse.changed) hooksChanged = true;
+
+  // Retired in 0.4.0: the per-tool-call PostToolUse capture spawned an npx
+  // process on every tool call and wrote a log nothing read. Remove the
+  // deepindex-owned entries; a user's own PostToolUse handlers stay.
+  const postToolUseBefore = normalizeGroups(mergedHooks.PostToolUse);
+  const retired = stripDeepindexHooks(postToolUseBefore, 'post-tool-use');
+  if (retired.length === 0) delete mergedHooks.PostToolUse;
+  else mergedHooks.PostToolUse = retired;
+  if (JSON.stringify(retired) !== JSON.stringify(postToolUseBefore)) {
+    hooksChanged = true;
   }
   settings.hooks = mergedHooks;
 

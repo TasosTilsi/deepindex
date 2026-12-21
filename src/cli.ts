@@ -69,6 +69,7 @@ import { registerProject } from './registry.js';
 import { sessionStart } from './hooks/session-start.js';
 import { userPromptSubmit } from './hooks/user-prompt-submit.js';
 import { postToolUse } from './hooks/post-tool-use.js';
+import { preToolUse } from './hooks/pre-tool-use.js';
 import { sessionEnd } from './hooks/session-end.js';
 import { readHookPayload } from './hooks/payload.js';
 import { embed, autoEmbedStep } from './semantic/embed.js';
@@ -1255,7 +1256,10 @@ program
   program
     .command('hook', { hidden: true })
     .description('Claude Code hook entry points')
-    .argument('<name>', 'session-start | user-prompt-submit | post-tool-use | session-end')
+    .argument(
+      '<name>',
+      'session-start | user-prompt-submit | pre-tool-use | post-tool-use | session-end'
+    )
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
     .option('--repo <path>', 'repository path', '.')
     .option('--task <text>', 'task text (user-prompt-submit)')
@@ -1290,6 +1294,14 @@ program
           );
           break;
         }
+        case 'pre-tool-use': {
+          // Advisory gate: reads the tool call from stdin, never fails a tool.
+          // The function itself is total (silent on every error), and this verb
+          // exits 0 even when nothing is printed.
+          const gate = preToolUse(await readHookPayload(), repo, { dbPath: opts.db });
+          if (gate.message) console.log(gate.message);
+          return;
+        }
         case 'session-end': {
           // Claude Code passes the session context on stdin; the installed
           // command has no session id of its own. Explicit flags win (the
@@ -1309,7 +1321,10 @@ program
           process.exit(2);
       }
       if (result.ok) {
-        console.log(result.message);
+        // A silent hook (no store, nothing useful to say) prints nothing at all
+        // rather than a blank line; Claude Code treats an empty event value as
+        // a hook error in some surfaces.
+        if (result.message) console.log(result.message);
       } else {
         console.error(`deepindex hook ${name}: ${result.message}`);
         process.exit(1);

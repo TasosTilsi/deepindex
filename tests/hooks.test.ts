@@ -59,10 +59,15 @@ describe('hooks', () => {
     expect(r.ok).toBe(false);
   });
 
-  it('user-prompt-submit injects context (HOOK-02)', async () => {
+  it('user-prompt-submit emits one freshness and health line (no pointer list)', async () => {
     const r = await userPromptSubmit('counter loop', FIXTURE, dbPath);
     expect(r.ok).toBe(true);
-    expect(r.message).toContain('topFiles');
+    expect(r.message).toMatch(/^deepindex: index (?:just now|\d+[smhd]), health \d+, recall available$/);
+    // The retrieval-shaped pointer list this hook used to push is gone: no
+    // file paths, no entity names, no JSON.
+    expect(r.message).not.toContain('topFiles');
+    expect(r.message).not.toContain('src/');
+    expect(r.message).not.toContain('{');
   });
 
   it('post-tool-use captures tool calls (HOOK-03)', () => {
@@ -118,8 +123,9 @@ describe('hooks', () => {
       JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'counter loop', session_id: 's1' })
     );
     expect(prompt.code).toBe(0);
-    const payload = JSON.parse(prompt.stdout) as { topFiles: string[] };
-    expect(payload.topFiles.length).toBeGreaterThan(0);
+    expect(prompt.stdout.trim()).toMatch(
+      /^deepindex: index (?:just now|\d+[smhd]), health \d+, recall available$/
+    );
 
     const tool = await runHook(
       ['post-tool-use', '--repo', FIXTURE, '--db', dbPath],
@@ -143,17 +149,17 @@ describe('hooks', () => {
     expect(tool.stdout).not.toContain('captured tool use: Read');
   });
 
-  it('explicit --task wins over a conflicting stdin prompt', async () => {
-    // "counter loop" matches the fixture graph; the stdin prompt matches
-    // nothing. Non-empty topFiles therefore proves the flag was used.
+  // The prompt hook no longer reads the task at all — it reports freshness and
+  // health only — so `--task` has no observable effect to test here. The flag
+  // stays accepted for the OpenCode argv path, which still passes nothing.
+  it('user-prompt-submit never echoes the prompt text', async () => {
     const prompt = await runHook(
-      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath, '--task', 'counter loop'],
+      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath],
       tmpDir,
       JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'zzz_no_such_term', session_id: 's1' })
     );
     expect(prompt.code).toBe(0);
-    const payload = JSON.parse(prompt.stdout) as { topFiles: string[] };
-    expect(payload.topFiles.length).toBeGreaterThan(0);
+    expect(prompt.stdout).not.toContain('zzz_no_such_term');
   });
 });
 

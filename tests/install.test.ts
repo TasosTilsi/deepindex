@@ -19,13 +19,19 @@ describe('multi-harness install', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('installCodex writes .codex/hooks.json with 4 hooks + config.toml MCP', () => {
+  it('installCodex writes .codex/hooks.json with the surviving hooks + config.toml MCP', () => {
     const r = installCodex(dir);
     expect(r.ok).toBe(true);
     const hooks = JSON.parse(readFileSync(join(dir, '.codex', 'hooks.json'), 'utf8'));
-    expect(Object.keys(hooks.hooks)).toEqual(
-      expect.arrayContaining(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd'])
-    );
+    // 0.4.0: the per-tool-call PostToolUse hook is retired everywhere, and the
+    // advisory PreToolUse gate ships for Claude Code only.
+    expect(Object.keys(hooks.hooks).sort()).toEqual([
+      'SessionEnd',
+      'SessionStart',
+      'UserPromptSubmit',
+    ]);
+    expect(hooks.hooks.PostToolUse).toBeUndefined();
+    expect(hooks.hooks.PreToolUse).toBeUndefined();
     const config = readFileSync(join(dir, '.codex', 'config.toml'), 'utf8');
     expect(config).toContain('[mcp_servers.deepindex]');
   });
@@ -158,7 +164,18 @@ describe('pinned npx install commands (DI-05)', () => {
       command: `npx -y ${PIN} hook session-start`,
     });
     expect(settings.hooks.UserPromptSubmit[0].hooks[0].command).toBe(`npx -y ${PIN} hook user-prompt-submit`);
-    expect(settings.hooks.PostToolUse[0].hooks[0].command).toBe(`npx -y ${PIN} hook post-tool-use`);
+    // The advisory gate replaced the per-tool-call capture hook.
+    expect(settings.hooks.PostToolUse).toBeUndefined();
+    expect(settings.hooks.PreToolUse[0]).toMatchObject({
+      matcher: 'Grep|Glob',
+      hooks: [{ type: 'command', command: `npx -y ${PIN} hook pre-tool-use` }],
+    });
+    expect(settings.hooks.PreToolUse[1]).toMatchObject({
+      matcher: 'Bash',
+    });
+    expect(
+      (settings.hooks.PreToolUse[1].hooks as Array<{ if?: string }>).map((hook) => hook.if)
+    ).toEqual(['Bash(grep *)', 'Bash(rg *)', 'Bash(find *)', 'Bash(fd *)']);
     expect(settings.hooks.SessionEnd[0].hooks[0]).toEqual({
       type: 'command',
       command: `npx -y ${PIN} hook session-end`,

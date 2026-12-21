@@ -217,6 +217,7 @@ export {
 } from './install.js';
 export { sessionStart } from './hooks/session-start.js';
 export { userPromptSubmit } from './hooks/user-prompt-submit.js';
+export { preToolUse } from './hooks/pre-tool-use.js';
 export { postToolUse } from './hooks/post-tool-use.js';
 export { sessionEnd } from './hooks/session-end.js';
 export type {

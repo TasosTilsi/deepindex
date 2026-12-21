@@ -12,6 +12,12 @@ export interface HookPayload {
   summary?: string;
   prompt?: string;
   toolName?: string;
+  /**
+   * PreToolUse only: the tool's own input. The gate reads `pattern` (Grep,
+   * Glob) and `command` (Bash); every other field is ignored rather than
+   * copied, so a hook never carries more of the tool call than it needs.
+   */
+  toolInput?: { pattern?: string; command?: string };
 }
 
 /** Parse a hook stdin payload defensively. Anything that is not a JSON object
@@ -33,6 +39,15 @@ export function parseHookPayload(raw: string): HookPayload {
   if (typeof obj.summary === 'string') payload.summary = obj.summary;
   if (typeof obj.prompt === 'string') payload.prompt = obj.prompt;
   if (typeof obj.tool_name === 'string') payload.toolName = obj.tool_name;
+  if (obj.tool_input !== null && typeof obj.tool_input === 'object' && !Array.isArray(obj.tool_input)) {
+    const input = obj.tool_input as Record<string, unknown>;
+    const toolInput: HookPayload['toolInput'] = {};
+    if (typeof input.pattern === 'string') toolInput.pattern = input.pattern;
+    if (typeof input.command === 'string') toolInput.command = input.command;
+    if (toolInput.pattern !== undefined || toolInput.command !== undefined) {
+      payload.toolInput = toolInput;
+    }
+  }
   return payload;
 }
 
