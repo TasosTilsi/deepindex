@@ -10,7 +10,7 @@ import type Database from 'better-sqlite3';
 import { execFileSync } from 'node:child_process';
 import { sha256 } from '../fingerprint.js';
 import { readTextWithin } from '../fs-safe.js';
-import { normalizeOffset, normalizePositiveLimit } from '../graph/paging.js';
+import { normalizeOffset, normalizePositiveLimit, pageOf } from '../graph/paging.js';
 import { resolveSymbolTarget } from '../graph/query.js';
 import type {
   EntitySummary,
@@ -448,11 +448,5 @@ export function fileHistory(
   const offset = normalizeOffset(opts.offset);
   const total = countFileCommits(db, path);
   const items = readFileHistoryItems(db, path, limit, offset);
-  return {
-    total,
-    items,
-    // Matches every other page producer: all rows not on this page, including
-    // rows skipped by the offset.
-    omitted: Math.max(0, total - items.length),
-  };
+  return pageOf(total, items);
 }

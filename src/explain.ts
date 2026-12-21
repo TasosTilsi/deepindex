@@ -10,7 +10,7 @@
 import type Database from 'better-sqlite3';
 import { hotspotRank, impact } from './graph/analysis.js';
 import { readTextWithin } from './fs-safe.js';
-import { DEFAULT_LIMIT } from './graph/paging.js';
+import { DEFAULT_LIMIT, clampInt, pageOf } from './graph/paging.js';
 import { resolveSymbolTarget, symbolContext } from './graph/query.js';
 import { weakestConfidence } from './graph/taxonomy.js';
 import { symbolHistory } from './git/history.js';
@@ -38,18 +38,6 @@ export interface ExplainAmbiguity {
 }
 
 export type ExplainOutcome = ExplainResult | ExplainAmbiguity | null;
-
-/**
- * Missing/non-finite/negative budgets fall back to the default. Zero is a real
- * budget: it reduces every optional section to its skeleton and reports the
- * truthful (larger) response cost with `truncated: true`.
- */
-function normalizeBudgetTokens(value: number | undefined): number {
-  if (value === undefined || !Number.isFinite(value) || value < 0) {
-    return DEFAULT_BUDGET_TOKENS;
-  }
-  return Math.min(Math.floor(value), MAX_BUDGET_TOKENS);
-}
 
 /** Approximate token count used by every budget decision. */
 function tokenCost(value: unknown): number {
@@ -423,11 +411,7 @@ export function explain(
     opts.includeSnippets === true
       ? withSnippets(repoRoot, context.usages.items)
       : [...context.usages.items];
-  const usages: Page<UsageHit> = {
-    total: context.usages.total,
-    items: usageItems,
-    omitted: context.usages.total - usageItems.length,
-  };
+  const usages: Page<UsageHit> = pageOf(context.usages.total, usageItems);
 
   // Confidence describes all retrieved evidence, not just the budget's page.
   const confidence = weakestConfidence([
@@ -488,7 +472,7 @@ export function explain(
 
   result.budget = applyBudget(
     sections,
-    normalizeBudgetTokens(opts.budgetTokens),
+    clampInt(opts.budgetTokens, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS),
     () => responseTokens(result)
   );
   return result;

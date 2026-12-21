@@ -9,7 +9,7 @@ import type {
   TargetResolution,
   UsageHit,
 } from '../types.js';
-import { MAX_LIMIT, normalizeLimit, normalizeOffset } from './paging.js';
+import { MAX_LIMIT, clampInt, emptyPage, normalizeLimit, normalizeOffset, pageOf } from './paging.js';
 import {
   SYMBOL_COLUMNS,
   callVia,
@@ -456,7 +456,7 @@ function queryUsages(
     .all(...params, opts.limit, opts.offset) as UsageSqlRow[];
 
   const items = rows.map(mapUsage);
-  return { total, items, omitted: total - items.length };
+  return pageOf(total, items);
 }
 
 interface CallEdgeOptions {
@@ -524,7 +524,7 @@ export function callEdgePage(
     .all(...params, ...(paged ? [opts.limit!, opts.offset ?? 0] : [])) as CallSqlRow[];
 
   const items = rows.map(mapCall);
-  if (!opts.dedupe) return { total, items, omitted: total - items.length };
+  if (!opts.dedupe) return pageOf(total, items);
 
   // One hit per caller symbol: several occurrences in one caller are the same blast radius,
   // and the first row is the deterministic representative.
@@ -535,7 +535,7 @@ export function callEdgePage(
     seen.add(hit.symbol.id);
     distinct.push(hit);
   }
-  return { total: distinct.length, items: distinct, omitted: 0 };
+  return pageOf(distinct.length, distinct);
 }
 
 /**
@@ -593,7 +593,7 @@ export function callers(
   opts: CallPageOptions = {}
 ): Page<CallHit> {
   const resolution = resolveSymbolTarget(db, target);
-  if (resolution.kind !== 'symbol') return { total: 0, items: [], omitted: 0 };
+  if (resolution.kind !== 'symbol') return emptyPage();
   return callEdgePage(db, resolution.symbol, 'callers', {
     limit: normalizeLimit(opts.limit),
     offset: normalizeOffset(opts.offset),
@@ -607,7 +607,7 @@ export function callees(
   opts: CallPageOptions = {}
 ): Page<CallHit> {
   const resolution = resolveSymbolTarget(db, target);
-  if (resolution.kind !== 'symbol') return { total: 0, items: [], omitted: 0 };
+  if (resolution.kind !== 'symbol') return emptyPage();
   return callEdgePage(db, resolution.symbol, 'callees', {
     limit: normalizeLimit(opts.limit),
     offset: normalizeOffset(opts.offset),
@@ -621,20 +621,6 @@ const DEFAULT_MAX_DEPTH = 5;
 const MAX_MAX_DEPTH = 10;
 const DEFAULT_MAX_PATHS = 10;
 const MAX_MAX_PATHS = 50;
-
-function normalizeMaxDepth(depth: number | undefined): number {
-  if (depth === undefined || !Number.isFinite(depth) || depth < 0) {
-    return DEFAULT_MAX_DEPTH;
-  }
-  return Math.min(Math.floor(depth), MAX_MAX_DEPTH);
-}
-
-function normalizeMaxPaths(paths: number | undefined): number {
-  if (paths === undefined || !Number.isFinite(paths) || paths < 0) {
-    return DEFAULT_MAX_PATHS;
-  }
-  return Math.min(Math.floor(paths), MAX_MAX_PATHS);
-}
 
 export interface CallPathOptions {
   /** Maximum number of edges in a path. Defaults to 5, clamped to 10. */
@@ -665,8 +651,8 @@ export function callPath(
   const goal = toResolution.symbol;
   if (start.id === goal.id) return [];
 
-  const maxDepth = normalizeMaxDepth(opts.maxDepth);
-  const maxPaths = normalizeMaxPaths(opts.maxPaths);
+  const maxDepth = clampInt(opts.maxDepth, DEFAULT_MAX_DEPTH, MAX_MAX_DEPTH);
+  const maxPaths = clampInt(opts.maxPaths, DEFAULT_MAX_PATHS, MAX_MAX_PATHS);
   if (maxDepth === 0 || maxPaths === 0) return [];
 
   // DISTINCT: one ordered pair can carry several traversable kinds (for example a

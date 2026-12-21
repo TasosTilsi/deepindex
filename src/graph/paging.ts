@@ -23,19 +23,6 @@ export function clampInt(
   return Math.min(Math.floor(value), max);
 }
 
-/** Float variant of {@link clampInt}, used for similarity thresholds. */
-export function clampFloat(
-  value: number | undefined,
-  fallback: number,
-  max: number,
-  min = 0
-): number {
-  if (value === undefined || !Number.isFinite(value) || value < min) {
-    return fallback;
-  }
-  return Math.min(value, max);
-}
-
 /** Page-size rule for the graph reads: `0` is honoured, negative values fall back. */
 export function normalizeLimit(limit: number | undefined): number {
   return clampInt(limit, DEFAULT_LIMIT, MAX_LIMIT);

@@ -21,11 +21,11 @@ import { basename } from 'node:path';
 import { callEdgePage, resolveSymbolTarget } from './query.js';
 import {
   MAX_LIMIT,
-  clampFloat,
   clampInt,
   emptyPage,
   normalizeLimit,
   normalizeOffset,
+  pageOf,
 } from './paging.js';
 import {
   SYMBOL_COLUMNS,
@@ -93,10 +93,6 @@ function directCallers(
 
 const DEFAULT_IMPACT_DEPTH = 3;
 const MAX_IMPACT_DEPTH = 10;
-
-function normalizeDepth(depth: number | undefined): number {
-  return clampInt(depth, DEFAULT_IMPACT_DEPTH, MAX_IMPACT_DEPTH);
-}
 
 /** Reverse resolved-import adjacency (`target file id → importing file ids`), deduped. */
 function loadReverseImports(db: Database.Database): Map<number, number[]> {
@@ -304,7 +300,11 @@ export function impact(
   const symbol = resolution.symbol;
 
   const { callers, total: directCallersTotal } = directCallers(db, symbol);
-  const transitive = transitiveCallers(db, symbol, normalizeDepth(opts.depth));
+  const transitive = transitiveCallers(
+    db,
+    symbol,
+    clampInt(opts.depth, DEFAULT_IMPACT_DEPTH, MAX_IMPACT_DEPTH)
+  );
 
   const affected = new Map<string, 'caller' | 'importer'>();
   for (const caller of callers) affected.set(caller.symbol.path, 'caller');
@@ -452,7 +452,7 @@ export function testsFor(
   const limit = normalizeLimit(opts.limit);
   const offset = normalizeOffset(opts.offset);
   const items = hits.slice(offset, offset + limit);
-  return { total: hits.length, items, omitted: hits.length - items.length };
+  return pageOf(hits.length, items);
 }
 
 // ---------------------------------------------------------------------------
@@ -557,7 +557,7 @@ export function deadCode(
     symbols: [mapSymbol(row)],
     reason: 'exported symbol with no resolved incoming references',
   }));
-  return { total: dead.length, items, omitted: dead.length - items.length };
+  return pageOf(dead.length, items);
 }
 
 export interface FindCyclesOptions {
@@ -759,7 +759,7 @@ export function hotspots(
     complexity: row.complexity,
     churn: row.churn,
   }));
-  return { total, items, omitted: total - items.length };
+  return pageOf(total, items);
 }
 
 /**
@@ -793,10 +793,6 @@ export interface ArchitectureOptions {
 
 const DEFAULT_ARCHITECTURE_LIMIT = 200;
 
-function normalizeArchitectureLimit(limit: number | undefined): number {
-  return clampInt(limit, DEFAULT_ARCHITECTURE_LIMIT, MAX_LIMIT);
-}
-
 /**
  * File dependency edges, per-module rollups and entry points.
  *
@@ -810,7 +806,7 @@ export function architecture(
   db: Database.Database,
   opts: ArchitectureOptions = {}
 ): ArchitectureReport {
-  const limit = normalizeArchitectureLimit(opts.limit);
+  const limit = clampInt(opts.limit, DEFAULT_ARCHITECTURE_LIMIT, MAX_LIMIT);
 
   const edgeRows = db
     .prepare(
@@ -912,10 +908,6 @@ export interface CoChangeOptions {
 
 const DEFAULT_MIN_COUNT = 3;
 
-function normalizeMinCount(minCount: number | undefined): number {
-  return clampInt(minCount, DEFAULT_MIN_COUNT, Number.POSITIVE_INFINITY);
-}
-
 /**
  * Files that change together with the queried file, by shared commit.
  *
@@ -952,7 +944,10 @@ export function coChange(
        HAVING COUNT(*) >= ?
         ORDER BY count DESC, f.path ASC`
     )
-    .all(file.id, normalizeMinCount(opts.minCount)) as {
+    .all(
+      file.id,
+      clampInt(opts.minCount, DEFAULT_MIN_COUNT, Number.POSITIVE_INFINITY)
+    ) as {
     path: string;
     count: number;
   }[];
@@ -965,7 +960,7 @@ export function coChange(
       count: row.count,
       support: commitsTouchingInput === 0 ? 0 : row.count / commitsTouchingInput,
     }));
-  return { total, items, omitted: total - items.length };
+  return pageOf(total, items);
 }
 
 // ---------------------------------------------------------------------------
@@ -982,10 +977,6 @@ export interface SimilarSymbolsOptions {
 
 const DEFAULT_SIMILARITY_THRESHOLD = 0.7;
 const HASH_BITS = 64;
-
-function normalizeThreshold(threshold: number | undefined): number {
-  return clampFloat(threshold, DEFAULT_SIMILARITY_THRESHOLD, 1);
-}
 
 function parseHash(hash: string): bigint | null {
   const normalized = hash.trim().toLowerCase().replace(/^0x/, '');
@@ -1039,7 +1030,10 @@ export function similarSymbols(
     )
     .all(resolution.symbol.id) as { id: number; hash: string; path: string }[];
 
-  const threshold = normalizeThreshold(opts.threshold);
+  const threshold =
+    opts.threshold === undefined || !Number.isFinite(opts.threshold) || opts.threshold < 0
+      ? DEFAULT_SIMILARITY_THRESHOLD
+      : Math.min(opts.threshold, 1);
   const hits: { id: number; path: string; similarity: number }[] = [];
   for (const row of rows) {
     const hash = parseHash(row.hash);
@@ -1062,5 +1056,5 @@ export function similarSymbols(
     symbol: byId.get(hit.id)!,
     similarity: hit.similarity,
   }));
-  return { total, items, omitted: total - items.length };
+  return pageOf(total, items);
 }
