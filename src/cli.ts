@@ -81,6 +81,7 @@ import {
   SemanticUnavailableError,
 } from './semantic/embedder.js';
 import { loadSemanticConfig } from './semantic/config.js';
+import { semanticSetEnabled, semanticSetup, semanticStatus } from './semantic/setup.js';
 import { readVersion } from './version.js';
 import { basename, join, relative, resolve } from 'node:path';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
@@ -848,6 +849,53 @@ program
         db.close();
       }
     });
+
+  const semanticCommand = program
+    .command('semantic')
+    .description('Semantic search setup and status');
+
+  semanticCommand
+    .command('setup')
+    .description('Enable semantic search: fetch/validate the model and embed the current index')
+    .argument('[repo]', 'path to repository root', '.')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--model <model>', 'embedding model: minilm | bge')
+    .option('--model-path <dir>', 'local model directory (no download, no checksum verification)')
+    .option('--full', 'force re-embedding of every doc', false)
+    .action(
+      async (
+        repo: string,
+        opts: { db: string; model?: string; modelPath?: string; full: boolean }
+      ) => {
+        emitCommandResult(
+          await semanticSetup({
+            repoPath: repo,
+            dbPath: opts.db,
+            model: opts.model,
+            modelPath: opts.modelPath,
+            full: opts.full,
+          })
+        );
+      }
+    );
+
+  semanticCommand
+    .command('status')
+    .description('Report the semantic state, model, cache and vector coverage (exit 0 always)')
+    .argument('[repo]', 'path to repository root', '.')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((repo: string, opts: { db: string; json: boolean }) => {
+      emitCommandResult(semanticStatus({ repoPath: repo, dbPath: opts.db, json: opts.json }));
+    });
+
+  for (const [name, enabled] of [['on', true], ['off', false]] as const) {
+    semanticCommand
+      .command(name)
+      .description(`${enabled ? 'Enable' : 'Disable'} semantic search in .deepindex.toml`)
+      .argument('[repo]', 'path to repository root', '.')
+      .action((repo: string) => emitCommandResult(semanticSetEnabled(repo, enabled)));
+  }
 
   program
     .command('search')

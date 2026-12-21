@@ -84,8 +84,8 @@ export function resolveModelRevision(model: string): string | undefined {
   return undefined;
 }
 
-/** Exact bootstrap command embedded in every refusal/hint message (D-23). */
-export const FETCH_MODEL_COMMAND = 'deepindex embed --fetch-model';
+/** Exact bootstrap command embedded in every refusal/hint message (D-23, v0.4.0). */
+export const FETCH_MODEL_COMMAND = 'deepindex semantic setup';
 
 /** Model cache dir: ~/.deepindex/models, overridable for tests (D-23).
  *  Cache layout is `<cacheDir>/<org>/<name>` — HuggingFace model ids already

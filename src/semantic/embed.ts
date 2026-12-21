@@ -171,6 +171,70 @@ export function embedStatus(db: Database.Database, repoPath: string): EmbedStatu
   return payload;
 }
 
+export type SemanticStateName = 'ready' | 'lexical-disabled' | 'lexical-uncached' | 'degraded';
+
+/** One degradation contract for every surface (v0.4.0): search, index, MCP,
+ *  dashboard and `semantic status` classify the same four states. */
+export interface SemanticState {
+  state: SemanticStateName;
+  enabled: boolean;
+  cached: boolean;
+  model: string;
+  modelPath?: string;
+  vectors: number;
+  vecOk: boolean;
+  reason?: string;
+}
+
+/** Classify the semantic layer without loading the model. `ready` requires an
+ *  enabled config, an available model, a usable vec extension and at least one
+ *  embedded row; every other state names why the lexical path is in effect. */
+export function semanticState(
+  db: Database.Database | null,
+  repoPath: string
+): SemanticState {
+  const cfg = loadSemanticConfig(repoPath) ?? DEFAULT_SEMANTIC_CONFIG;
+  const model = resolveModelName(cfg);
+  const cached = hasCachedModel(model, cfg.modelPath);
+  const base = { enabled: cfg.enabled, cached, model, vectors: 0, vecOk: false };
+  const state = (name: SemanticStateName, extra: Partial<SemanticState> = {}): SemanticState => ({
+    ...base,
+    state: name,
+    ...(cfg.modelPath ? { modelPath: cfg.modelPath } : {}),
+    ...extra,
+  });
+
+  if (!cfg.enabled) return state('lexical-disabled');
+  if (!cached) {
+    return state('lexical-uncached', {
+      reason: `semantic is enabled but the model is not cached — run ${FETCH_MODEL_COMMAND}`,
+    });
+  }
+  if (!db) {
+    return state('degraded', { reason: 'no index — run `deepindex index <repo>` first' });
+  }
+  const vectors = (
+    db.prepare('SELECT COUNT(*) c FROM embeddings_meta').get() as { c: number }
+  ).c;
+  const cap = ensureVecTables(db);
+  if (!cap.ok) return state('degraded', { vectors, reason: cap.error });
+  if (vectors === 0) {
+    return state('degraded', {
+      vectors,
+      vecOk: true,
+      reason: 'no embedded docs — run `deepindex embed` to build the vector layer',
+    });
+  }
+  if (countVecRows(db) === 0) {
+    return state('degraded', {
+      vectors,
+      vecOk: true,
+      reason: 'embeddings_meta is populated but the vec tables are empty — run `deepindex embed --full`',
+    });
+  }
+  return state('ready', { vectors, vecOk: true });
+}
+
 /** D-26b auto-embed gate, run after index and git-sync: embeds ONLY when
  *  semantic.enabled AND the model is already cached; otherwise prints a
  *  one-line hint (the `embed` verb remains the bootstrap). Never downloads —
