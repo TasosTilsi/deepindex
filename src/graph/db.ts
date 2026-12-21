@@ -262,6 +262,28 @@ export function setRepoRoot(db: Database.Database, repoRoot: string): void {
   }
 }
 
+/** Reset a store that `--rebuild` is about to point at a different root. `files` cascades to the
+ *  graph tables; the vec0 tables are deliberately left alone because the extension is not loaded
+ *  here and orphan rows are ignored (reads map through `embeddings_meta`). */
+export function resetStore(db: Database.Database): void {
+  const tables = [
+    'backlinks',
+    'entity_symbols',
+    'entities',
+    'commits',
+    'files',
+    'atomic_requirements',
+    'requirements',
+    'health_signals',
+    'cache',
+    'metadata',
+    'embeddings_meta',
+  ];
+  db.transaction(() => {
+    for (const table of tables) db.prepare(`DELETE FROM ${table}`).run();
+  })();
+}
+
 /** Marks the store for one forced re-parse. Never fatal: a database without the metadata table
  *  predates it, and the caller's build simply stays incremental. */
 function markStoreStale(db: Database.Database): void {

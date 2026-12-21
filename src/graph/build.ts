@@ -14,7 +14,7 @@ import {
 } from './package-resolve.js';
 import { rustMissesInCrate, rustSourceNamesModule } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
-import { getRepoRoot, REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
+import { getRepoRoot, REPARSE_REQUIRED_KEY, resetStore, setRepoRoot } from './db.js';
 import {
   buildReferenceEdges,
   deleteImportBindingsForFile,
@@ -102,7 +102,10 @@ export async function buildGraph(
   const storedRoot = getRepoRoot(db);
   if (storedRoot !== null && storedRoot !== absRoot) {
     const { n } = db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number };
-    if (n > 0) throw new RootMismatchError(storedRoot, absRoot);
+    if (n > 0) {
+      if (!opts.force) throw new RootMismatchError(storedRoot, absRoot);
+      resetStore(db);
+    }
   }
   // Remember the indexed root so history/explain/serve work from any cwd.
   setRepoRoot(db, absRoot);

@@ -100,6 +100,69 @@ describe('root switch guard', { timeout: 30_000 }, () => {
     }
   });
 
+  it('--rebuild at a different root resets the store', async () => {
+    const db = initDb(join(dir, 'reset.db'));
+    try {
+      await buildGraph(db, rootA);
+      db.prepare(
+        `INSERT INTO cache (key, content, hash, version, confidence, size, updated_at, last_access)
+         VALUES ('sentinel', 'c', 'h', 1, 1, 0, 0, 0)`
+      ).run();
+      db.prepare("INSERT INTO entities (id, type, name) VALUES ('e1', 'decision', 'old')").run();
+      db.prepare(
+        `INSERT INTO commits (sha, message, author, author_date, committer_date)
+         VALUES ('abc', 'm', 'a', 'd', 'd')`
+      ).run();
+      db.prepare("INSERT INTO requirements (id) VALUES ('r1')").run();
+      db.prepare("INSERT INTO atomic_requirements (req_id, statement) VALUES ('r1', 's')").run();
+      db.prepare(
+        `INSERT INTO embeddings_meta (kind, doc_id, vec_rowid, hash, model, dim, embedded_at)
+         VALUES ('symbol', '1', 1, 'h', 'm', 384, 0)`
+      ).run();
+      db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('sentinel', '1')").run();
+
+      const stats = await buildGraph(db, rootB, { force: true });
+
+      expect(stats.fileCount).toBeGreaterThan(0);
+      expect(getRepoRoot(db)).toBe(resolve(rootB));
+      const paths = (
+        db.prepare('SELECT path FROM files ORDER BY path').all() as { path: string }[]
+      ).map((r) => r.path);
+      expect(paths).toEqual(['c.ts']);
+      for (const table of ['cache', 'entities', 'commits', 'requirements', 'atomic_requirements', 'embeddings_meta']) {
+        const { n } = db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number };
+        expect(n, table).toBe(0);
+      }
+      expect(
+        db.prepare("SELECT value FROM metadata WHERE key = 'sentinel'").get()
+      ).toBeUndefined();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('cli index --rebuild switches roots and exits 0', async () => {
+    const dbPath = join(dir, 'cli-reset.db');
+    const seed = initDb(dbPath);
+    try {
+      await buildGraph(seed, rootA);
+    } finally {
+      seed.close();
+    }
+    const r = await runCli(['index', rootB, '--db', dbPath, '--rebuild'], dir);
+    expect(r.code).toBe(0);
+    const db = initDb(dbPath);
+    try {
+      expect(getRepoRoot(db)).toBe(resolve(rootB));
+      const paths = (
+        db.prepare('SELECT path FROM files ORDER BY path').all() as { path: string }[]
+      ).map((row) => row.path);
+      expect(paths).toEqual(['c.ts']);
+    } finally {
+      db.close();
+    }
+  });
+
   it('cli index exits 2 with the refusal text', async () => {
     const dbPath = join(dir, 'cli.db');
     const seed = initDb(dbPath);
