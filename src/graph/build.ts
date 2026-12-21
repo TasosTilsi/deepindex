@@ -159,7 +159,7 @@ export async function buildGraph(
   // ignore rules changed) must not keep its symbols/imports/refs/fingerprints alive. Pruning
   // runs before the parse pass so the filter reflects removals, while `namesBefore` above keeps
   // the pre-prune set for sweep-change detection.
-  pruneMissingFiles(db, new Set(relPaths), absRoot);
+  pruneMissingFiles(db, new Set(relPaths), absRoot, opts.force === true);
 
   const insertFile = db.prepare(
     `INSERT INTO files (path, hash, mtime, size, language, parsed_at)
@@ -586,14 +586,15 @@ export async function buildGraph(
  * are repointed to a broken import first — the same verdict a re-parse would produce.
  *
  * Guards, in order: the root must be an existing directory; a zero-file walk never wipes a
- * populated store; and a walk that would remove more than 75% of a store of at least 20 files is
- * treated as partial/transient and skipped. Deletion is chunked to stay under SQLite's
- * bound-variable limit.
+ * populated store; and a walk that would remove more than half the store (with a floor of 3
+ * files) is treated as partial/transient and skipped. `force` (--rebuild) is the explicit
+ * override. Deletion is chunked to stay under SQLite's bound-variable limit.
  */
 function pruneMissingFiles(
   db: Database.Database,
   walkedPaths: ReadonlySet<string>,
-  absRoot: string
+  absRoot: string,
+  force: boolean
 ): void {
   if (!isExistingDirectory(absRoot)) {
     console.error(
@@ -615,11 +616,13 @@ function pruneMissingFiles(
   if (missing.length === 0) return;
 
   // A partial walk (wrong cwd, ignored mount, interrupted checkout) must not wipe most of a
-  // large store. Small stores still prune normally so deleting a few files is never blocked.
-  if (stored.length >= 20 && missing.length > stored.length * 0.75) {
+  // store, however small. The floor of 3 lets a deliberate handful of deletions through; anything
+  // larger needs --rebuild, which states the intent.
+  if (!force && missing.length > Math.max(3, stored.length * 0.5)) {
     console.error(
       `deepindex: warning: refusing to prune ${missing.length} of ${stored.length} indexed files ` +
-        `because the walk found only ${walkedPaths.size}; this looks like a partial or transient walk`
+        `because the walk found only ${walkedPaths.size}; this looks like a partial or transient ` +
+        `walk (re-run with --rebuild to prune anyway)`
     );
     return;
   }

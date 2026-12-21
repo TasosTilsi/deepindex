@@ -391,6 +391,48 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
     expect(count(repo.db, "SELECT COUNT(*) AS c FROM files WHERE path = 'old.ts'")).toBe(0);
   });
 
+  it('refuses to prune most of a 19-file store, and --rebuild overrides', async () => {
+    const initial: Record<string, string> = {};
+    for (let i = 0; i < 19; i++) {
+      initial[`f${i}.ts`] = `export function fn${i}() { return ${i}; }\n`;
+    }
+    const repo = makeRepo(initial);
+    await buildGraph(repo.db, repo.dir);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(19);
+
+    // 15 of 19 files vanish at once (79%): the guard must protect a store this small too.
+    for (let i = 4; i < 19; i++) repo.remove(`f${i}.ts`);
+
+    const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let warned = false;
+    try {
+      await buildGraph(repo.db, repo.dir);
+      warned = spy.mock.calls.some((call) => String(call[0]).includes('partial or transient walk'));
+    } finally {
+      spy.mockRestore();
+    }
+
+    expect(warned).toBe(true);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(19);
+
+    // --rebuild states the intent and prunes.
+    await buildGraph(repo.db, repo.dir, { force: true });
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(4);
+  });
+
+  it('still prunes a few deliberate deletions in a small store', async () => {
+    const initial: Record<string, string> = {};
+    for (let i = 0; i < 19; i++) {
+      initial[`f${i}.ts`] = `export function fn${i}() { return ${i}; }\n`;
+    }
+    const repo = makeRepo(initial);
+    await buildGraph(repo.db, repo.dir);
+
+    for (let i = 16; i < 19; i++) repo.remove(`f${i}.ts`);
+    await buildGraph(repo.db, repo.dir);
+    expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(16);
+  });
+
   it('refuses to prune over 75% of a large store on a partial walk', async () => {
     const initial: Record<string, string> = {};
     for (let i = 0; i < 20; i++) {
