@@ -410,6 +410,17 @@ interface RefRow {
   receiver: string | null;
   receiver_type: string | null;
   from_symbol_id: number | null;
+  target_symbol_id: number | null;
+  confidence: string;
+}
+
+/** Restricts a resolution pass to the refs a build can have affected. Omitted fields
+ *  resolve every ref (a full pass), which is what a fresh or forced build does. */
+export interface ResolveReferencesOptions {
+  /** Ref names (and receiver types) whose candidate set changed this build. */
+  dirtyNames?: ReadonlySet<string>;
+  /** Files whose refs were rewritten by this build. */
+  dirtyFileIds?: ReadonlySet<number>;
 }
 
 interface ResolvedSymbolRow {
@@ -734,7 +745,10 @@ function hasNamedImportBindings(language: string | null | undefined): boolean {
  * `exact`, and a missing/ambiguous member stays `unresolved`. Non-receiver refs keep the
  * name-matching order. Ambiguity is left `unresolved`.
  */
-export function resolveReferences(db: Database.Database): ResolutionCounts {
+export function resolveReferences(
+  db: Database.Database,
+  opts: ResolveReferencesOptions = {}
+): ResolutionCounts {
   const symbols = db
     .prepare(
       `SELECT s.id, s.file_id, s.name, s.kind, s.exported,
@@ -744,14 +758,28 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
         ORDER BY s.id`
     )
     .all() as ResolvedSymbolRow[];
-  const refs = db
+  const allRefs = db
     .prepare(
       `SELECT id, file_id, name, kind, start_line, start_col, receiver, receiver_type,
-              from_symbol_id
+              from_symbol_id, target_symbol_id, confidence
          FROM symbol_refs
         ORDER BY id`
     )
     .all() as RefRow[];
+  // A narrowed pass skips a ref only when nothing it reads can have changed: its file
+  // was not rewritten, neither its name nor its receiver type saw a candidate change,
+  // and it is not a previously-resolved ref whose target a re-parse deleted (the FK
+  // nulls the target but leaves the confidence, so it must be resolved again).
+  const refs =
+    opts.dirtyNames === undefined
+      ? allRefs
+      : allRefs.filter(
+          (ref) =>
+            opts.dirtyFileIds?.has(ref.file_id) === true ||
+            opts.dirtyNames!.has(ref.name) ||
+            (ref.receiver_type !== null && opts.dirtyNames!.has(ref.receiver_type)) ||
+            (ref.target_symbol_id === null && ref.confidence !== 'unresolved')
+        );
   const importRows = db
     .prepare(
       `SELECT file_id, resolved_file_id

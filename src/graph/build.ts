@@ -157,6 +157,8 @@ async function buildGraphLocked(
   const namesBefore = new Set<string>(
     (db.prepare('SELECT name FROM symbols').all() as { name: string }[]).map((r) => r.name)
   );
+  // Taken before pruning so a file deletion also dirties the names it removes.
+  const candidatesBefore = buildSymbolCandidateSignature(db);
 
   const relPaths = files.map((file) => relative(absRoot, file.absPath));
 
@@ -552,6 +554,7 @@ async function buildGraphLocked(
     [...namesBefore].some((name) => !namesAfter.has(name));
   const referencesExtracted = hasReferencesMarker(db);
 
+  let sweptReferences = false;
   if (!allParsed && (namesChanged || !referencesExtracted)) {
     const sweepTruncated = await sweepReferences(
       db,
@@ -560,6 +563,7 @@ async function buildGraphLocked(
       namesAfter,
       truncatedBindingFiles
     );
+    sweptReferences = true;
     for (const relPath of sweepTruncated) truncatedReferenceFiles.add(relPath);
     console.error(
       `deepindex: ${
@@ -603,10 +607,36 @@ async function buildGraphLocked(
     // to each exported symbol of target file. Cheap approximation of symbol-level
     // import resolution; enough for BFS.
     buildFileLevelEdges(db);
-    // Resolution runs over every stored ref, not only the files parsed this run: an
-    // unchanged caller must pick up a symbol added later. It runs after the import-edge
-    // pass because that pass clears the edge table.
-    resolveReferences(db);
+    // Resolution runs after the import-edge pass because that pass clears the edge
+    // table. A full pass is only needed when the reference sweep rewrote every
+    // file's occurrences; otherwise narrow it to the refs this build can affect.
+    if (sweptReferences) {
+      resolveReferences(db);
+    } else {
+      const candidatesAfter = buildSymbolCandidateSignature(db);
+      const dirtyNames = new Set<string>();
+      for (const [name, signature] of candidatesAfter) {
+        if (candidatesBefore.get(name) !== signature) dirtyNames.add(name);
+      }
+      for (const name of candidatesBefore.keys()) {
+        if (!candidatesAfter.has(name)) dirtyNames.add(name);
+      }
+      // A ref whose target a re-parse or prune deleted keeps its old confidence while
+      // the FK blanks the target; those must be resolved again even when nothing else
+      // changed. With none of the three triggers, every ref is already correct.
+      const hasOrphanedTarget = db
+        .prepare(
+          `SELECT 1 FROM symbol_refs
+            WHERE target_symbol_id IS NULL AND confidence <> 'unresolved' LIMIT 1`
+        )
+        .get();
+      if (dirtyNames.size > 0 || parsedFiles.length > 0 || hasOrphanedTarget !== undefined) {
+        resolveReferences(db, {
+          dirtyNames,
+          dirtyFileIds: new Set(parsedFiles.map((file) => file.fileId)),
+        });
+      }
+    }
     buildReferenceEdges(db);
   }
 
@@ -628,6 +658,44 @@ async function buildGraphLocked(
     elapsedMs: Date.now() - start,
     changedFiles,
   };
+}
+
+/**
+ * Per-name candidate signature the resolver reads: one sorted entry per symbol
+ * (path, kind, exported, span). A name whose signature is unchanged has the same
+ * resolution outcome for every ref that names it, so only changed names and
+ * rewritten files need another resolution pass.
+ */
+function buildSymbolCandidateSignature(db: Database.Database): Map<string, string> {
+  const rows = db
+    .prepare(
+      `SELECT s.name AS name, f.path AS path, s.kind AS kind, s.exported AS exported,
+              s.start_line AS start_line, s.start_col AS start_col,
+              s.end_line AS end_line, s.end_col AS end_col
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+        ORDER BY s.name, f.path, s.start_line, s.start_col, s.end_line, s.end_col, s.id`
+    )
+    .all() as Array<{
+    name: string;
+    path: string;
+    kind: string;
+    exported: number;
+    start_line: number;
+    start_col: number;
+    end_line: number;
+    end_col: number;
+  }>;
+  const entries = new Map<string, string[]>();
+  for (const row of rows) {
+    const entry = `${row.path}:${row.kind}:${row.exported}:${row.start_line}:${row.start_col}:${row.end_line}:${row.end_col}`;
+    const list = entries.get(row.name);
+    if (list) list.push(entry);
+    else entries.set(row.name, [entry]);
+  }
+  const signature = new Map<string, string>();
+  for (const [name, list] of entries) signature.set(name, list.join('|'));
+  return signature;
 }
 
 /**
