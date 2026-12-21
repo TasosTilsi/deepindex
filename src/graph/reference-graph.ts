@@ -910,10 +910,11 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
     for (const member of directMembersOf(container, list)) typeMembers.add(member.id);
   }
   // `nested` only marks direct type members, so a local inside another symbol would otherwise
-  // look module-level. Strict containment in a non-type symbol is what makes it a function local.
+  // look module-level. Strict containment in a non-type symbol is what makes it a function
+  // local, including a member of a class declared inside a function: the method is reachable
+  // through the type, but the type itself is not import-reachable.
   const functionLocals = new Set<number>();
   for (const symbol of symbols) {
-    if (typeMembers.has(symbol.id)) continue;
     const list = byFile.get(symbol.file_id);
     if (!list) continue;
     for (const container of list) {
@@ -928,9 +929,10 @@ export function resolveReferences(db: Database.Database): ResolutionCounts {
   const proofCandidates = new Map<string, Map<number, ResolvedSymbolRow[]>>();
   for (const symbol of symbols) {
     if (INTERNAL_SYMBOL_KINDS.has(symbol.kind)) continue;
-    if ((nested.has(symbol.id) || functionLocals.has(symbol.id)) && !typeMembers.has(symbol.id)) {
-      continue;
-    }
+    // A function local is never import-reachable, even when it is a member of a local type.
+    if (functionLocals.has(symbol.id)) continue;
+    // A direct type member is reachable through its (module-level) type.
+    if (nested.has(symbol.id) && !typeMembers.has(symbol.id)) continue;
     let byFileForName = proofCandidates.get(symbol.name);
     if (!byFileForName) {
       byFileForName = new Map();

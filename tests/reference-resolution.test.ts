@@ -1977,6 +1977,34 @@ describe('named-import proofs (v12)', () => {
     expect(binding).toEqual({ imported_name: null });
   });
 
+  it('ignores a method of a function-local class (proof candidates)', async () => {
+    const repo = await makeRepo({
+      'lib.ts': [
+        'export function parse() { return 1; }',
+        'function wrapper() { class Local { parse() { return 2; } } return new Local(); }',
+      ].join('\n'),
+      'use.ts':
+        "import { parse } from './lib.js';\n" +
+        'export function f() { return parse(); }\n',
+    });
+    const parse = repo.symbolId('lib.ts', 'parse');
+    expect(repo.ref('use.ts', 'parse')).toMatchObject({ target: parse, confidence: 'exact' });
+  });
+
+  it('does not bind a broken import to a method of a function-local class', async () => {
+    const repo = await makeRepo({
+      'lib.ts':
+        'function wrapper() { class Local { parse() { return 2; } } return new Local(); }\n',
+      'use.ts':
+        "import { parse } from './lib.js';\n" +
+        'export function f() { return parse(); }\n',
+    });
+    expect(repo.ref('use.ts', 'parse')).toMatchObject({
+      target: null,
+      confidence: 'unresolved',
+    });
+  });
+
   it('ignores a same-named local inside a non-exported function (proof candidates)', async () => {
     const repo = await makeRepo({
       'lib.ts': [
