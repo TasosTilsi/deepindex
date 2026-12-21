@@ -12,7 +12,7 @@ import { runRetrieve } from '../src/commands/retrieve.js';
 import { runSearch } from '../src/commands/search.js';
 import { runFind } from '../src/commands/find.js';
 import { runUsages } from '../src/commands/usages.js';
-import { runCallers, runCallees } from '../src/commands/callgraph.js';
+import { runCall } from '../src/commands/callgraph.js';
 import { runImpact } from '../src/commands/impact.js';
 import { runExplain } from '../src/commands/explain.js';
 import { runHistory } from '../src/commands/history.js';
@@ -328,7 +328,7 @@ describe('runUsages', () => {
   });
 });
 
-describe('runCallers / runCallees', () => {
+describe('runCall', () => {
   let db: Database.Database;
 
   beforeEach(() => {
@@ -340,7 +340,7 @@ describe('runCallers / runCallees', () => {
   });
 
   it('emits the callers API page as JSON', () => {
-    const result = runCallers(db, { symbol: 'uniqueFn', json: true });
+    const result = runCall(db, 'callers', { symbol: 'uniqueFn', json: true });
     expect(result.exitCode).toBe(0);
     const parsed = JSON.parse(result.output) as {
       total: number;
@@ -361,7 +361,7 @@ describe('runCallers / runCallees', () => {
   });
 
   it('emits the callees API page as JSON', () => {
-    const result = runCallees(db, { symbol: 'bar', json: true });
+    const result = runCall(db, 'callees', { symbol: 'bar', json: true });
     expect(result.exitCode).toBe(0);
     const parsed = JSON.parse(result.output) as {
       items: Array<{ symbol: { name: string }; callSitePath: string }>;
@@ -371,7 +371,7 @@ describe('runCallers / runCallees', () => {
   });
 
   it('renders callees as call-site -> definition lines', () => {
-    const result = runCallees(db, { symbol: 'bar' });
+    const result = runCall(db, 'callees', { symbol: 'bar' });
     expect(result.exitCode).toBe(0);
     expect(result.output).toBe(
       'src/b.ts:12 -> src/a.ts:foo  call  exact\n' +
@@ -380,20 +380,20 @@ describe('runCallers / runCallees', () => {
   });
 
   it('renders callers as path:line kind confidence lines', () => {
-    const result = runCallers(db, { symbol: 'uniqueFn' });
+    const result = runCall(db, 'callers', { symbol: 'uniqueFn' });
     expect(result.output).toBe('src/b.ts:13  bar  call  exact');
   });
 
   it('rejects ambiguous targets with exit 2', () => {
-    for (const run of [runCallers, runCallees]) {
-      const result = run(db, { symbol: 'foo' });
+    for (const direction of ['callers', 'callees'] as const) {
+      const result = runCall(db, direction, { symbol: 'foo' });
       expect(result.exitCode).toBe(2);
       expect(result.error).toMatch(/ambiguous symbol/);
     }
   });
 
   it('rejects unknown targets with exit 2', () => {
-    const result = runCallers(db, { symbol: 'no-such-symbol' });
+    const result = runCall(db, 'callers', { symbol: 'no-such-symbol' });
     expect(result.exitCode).toBe(2);
     expect(result.error).toMatch(/symbol not found/);
   });

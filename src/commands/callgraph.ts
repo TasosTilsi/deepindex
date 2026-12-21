@@ -53,18 +53,3 @@ export function runCall(
   if (opts.json) return commandOk(JSON.stringify(page, null, 2));
   return commandOk(renderPage(page, direction));
 }
-
-/** Back-compat aliases for callers that used the per-direction helpers. */
-export function runCallers(
-  db: Database.Database,
-  opts: CallCommandOptions
-): CommandResult {
-  return runCall(db, 'callers', opts);
-}
-
-export function runCallees(
-  db: Database.Database,
-  opts: CallCommandOptions
-): CommandResult {
-  return runCall(db, 'callees', opts);
-}
