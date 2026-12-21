@@ -1062,35 +1062,41 @@ export function similarSymbols(
   const targetHash = parseHash(targetRow.hash);
   if (targetHash === null) return emptyPage();
 
+  // Rank on the narrow fingerprint rows (id, hash, path): the page only needs the
+  // full symbol rows for the symbols it actually returns.
   const rows = db
     .prepare(
-      `SELECT sf.hash AS hash, ${SYMBOL_COLUMNS}
+      `SELECT sf.symbol_id AS id, sf.hash AS hash, f.path AS path
          FROM symbol_fingerprints sf
          JOIN symbols s ON s.id = sf.symbol_id
          JOIN files f ON f.id = s.file_id
         WHERE sf.symbol_id != ?
-        ORDER BY s.id ASC`
+        ORDER BY sf.symbol_id ASC`
     )
-    .all(resolution.symbol.id) as (SymbolRow & { hash: string })[];
+    .all(resolution.symbol.id) as { id: number; hash: string; path: string }[];
 
   const threshold = normalizeThreshold(opts.threshold);
-  const hits: SimilarSymbol[] = [];
+  const hits: { id: number; path: string; similarity: number }[] = [];
   for (const row of rows) {
     const hash = parseHash(row.hash);
     if (hash === null) continue;
     const similarity = 1 - hamming64(targetHash, hash) / HASH_BITS;
-    if (similarity >= threshold) hits.push({ symbol: mapSymbol(row), similarity });
+    if (similarity >= threshold) hits.push({ id: row.id, path: row.path, similarity });
   }
 
   hits.sort((a, b) => {
     if (a.similarity !== b.similarity) return b.similarity - a.similarity;
-    return compareByPathAndId(a.symbol, b.symbol);
+    if (a.path !== b.path) return a.path < b.path ? -1 : 1;
+    return a.id - b.id;
   });
 
   const total = hits.length;
-  const items = hits.slice(
-    normalizeOffset(opts.offset),
-    normalizeOffset(opts.offset) + normalizeLimit(opts.limit)
-  );
+  const offset = normalizeOffset(opts.offset);
+  const page = hits.slice(offset, offset + normalizeLimit(opts.limit));
+  const byId = selectSymbolsByIds(db, page.map((hit) => hit.id));
+  const items: SimilarSymbol[] = page.map((hit) => ({
+    symbol: byId.get(hit.id)!,
+    similarity: hit.similarity,
+  }));
   return { total, items, omitted: total - items.length };
 }

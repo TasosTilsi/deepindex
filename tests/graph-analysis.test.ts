@@ -1086,6 +1086,25 @@ describe('similarSymbols (task 3.4)', () => {
     expect(first.omitted).toBe(1);
   });
 
+  it('pages the ranked list unchanged and loads full symbol rows for the page', () => {
+    fixture();
+    const full = similarSymbols(db, 'target');
+
+    for (const offset of [0, 1, 2]) {
+      const page = similarSymbols(db, 'target', { limit: 1, offset });
+      expect(page.items).toEqual(full.items.slice(offset, offset + 1));
+      expect(page.total).toBe(full.total);
+      expect(page.omitted).toBe(full.total - page.items.length);
+    }
+
+    const first = similarSymbols(db, 'target', { limit: 1 });
+    expect(first.items[0]!.symbol).toMatchObject({
+      name: 'identical',
+      path: 'src/b.ts',
+      kind: 'function',
+    });
+  });
+
   it('skips malformed fingerprints and malformed targets', () => {
     const target = addSymbol(db, addFile(db, 'src/a.ts'), 'target');
     addFingerprint(target, '0000000000000000');
