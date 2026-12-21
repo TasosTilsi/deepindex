@@ -703,11 +703,21 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
   if (langKey === 'go' && (node.type === 'import_spec' || node.type === 'import_declaration')) {
     if (node.type === 'import_spec') {
       const literal = node.childForFieldName('path');
-      if (literal) out.push({ source: literal.text.replace(/^"|"$/g, '') });
+      if (literal) {
+        const path = literal.text.replace(/^"|"$/g, '');
+        const bindings = goImportBindings(node.childForFieldName('name'), path);
+        out.push({ source: path, ...(bindings.length > 0 ? { bindings } : {}) });
+      }
     } else if (!node.namedChildren.some((child) => child.type === 'import_spec_list')) {
       // `import "fmt"` — the only form whose literal is a DIRECT child of the declaration.
       const literal = node.namedChildren.find((child) => child.type === 'interpreted_string_literal');
-      if (literal) out.push({ source: literal.text.replace(/^"|"$/g, '') });
+      if (literal) {
+        const path = literal.text.replace(/^"|"$/g, '');
+        out.push({
+          source: path,
+          bindings: [{ localName: lastPathSegment(path), importedName: null }],
+        });
+      }
     }
     // Deliberately no early return: this function descends at its END, and an `import_declaration`
     // CONTAINS the `import_spec` nodes. Returning here visited neither of them.
@@ -805,8 +815,8 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
           .replace(/\s+as\s+[\s\S]*$/, '') // use a::b as c;
           .trim();
         if (source) {
-          const binding = rustUseBinding(argument, source);
-          out.push({ source, ...(binding ? { bindings: [binding] } : {}) });
+          const bindings = rustUseBindings(argument, source);
+          out.push({ source, ...(bindings.length > 0 ? { bindings } : {}) });
         }
       }
       return;
@@ -844,7 +854,28 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
       return;
     }
     const module = node.childForFieldName('module_name');
-    if (module) out.push({ source: module.text });
+    if (module) {
+      // `from X import a, b as c` binds the imported names into this module. `wildcard_import`
+      // binds nothing statically. The module node itself is not an imported name.
+      const bindings: ParsedImportBinding[] = [];
+      for (const child of node.namedChildren) {
+        if (sameNode(child, module)) continue;
+        if (child.type === 'dotted_name' || child.type === 'identifier') {
+          const imported = lastDottedSegment(child.text);
+          bindings.push({ localName: imported, importedName: imported });
+        } else if (child.type === 'aliased_import') {
+          const path = child.childForFieldName('name');
+          const alias = child.childForFieldName('alias');
+          if (path && alias) {
+            bindings.push({
+              localName: alias.text,
+              importedName: lastDottedSegment(path.text),
+            });
+          }
+        }
+      }
+      out.push({ source: module.text, ...(bindings.length > 0 ? { bindings } : {}) });
+    }
     return;
   }
 
@@ -871,9 +902,16 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
     );
     if (scoped) {
       const wildcard = node.namedChildren.some((child) => child.type === 'asterisk');
+      const source = wildcard ? `${scoped.text}.*` : scoped.text;
+      // A wildcard introduces no name. Both `import a.b.C;` and `import static a.b.C.member;`
+      // introduce their last segment; the import row's resolved target is the proof file.
+      const imported = wildcard ? null : lastDottedSegment(scoped.text);
       out.push({
-        source: wildcard ? `${scoped.text}.*` : scoped.text,
+        source,
         isStatic: /^import\s+static\s/.test(node.text),
+        ...(imported !== null
+          ? { bindings: [{ localName: imported, importedName: imported }] }
+          : {}),
       });
     }
     return;
@@ -886,10 +924,9 @@ function collectImports(node: SyntaxNode, out: ParsedImport[], langKey: string):
 }
 
 /**
- * TS/JS namespace and default import aliases. `import * as ns` binds `ns` to the whole
- * module; `import def` binds the default export. Named `{ a as b }` specifiers are not
- * module aliases (a call through them is already resolved by the imported-name rule), so
- * they record no binding.
+ * TS/JS import aliases. `import * as ns` binds `ns` to the whole module; `import def` binds the
+ * default export; `import { a, b as c }` records the exact imported name each local binds, so the
+ * resolver can claim `c()` as `exact` to `b` and refuse anything the import did not introduce.
  */
 function typescriptImportBindings(node: SyntaxNode): ParsedImportBinding[] {
   const clause = node.namedChildren.find((child) => child.type === 'import_clause');
@@ -902,28 +939,102 @@ function typescriptImportBindings(node: SyntaxNode): ParsedImportBinding[] {
     } else if (child.type === 'identifier') {
       // A bare identifier in the clause is the default import: `import lib from './lib'`.
       bindings.push({ localName: child.text, importedName: 'default' });
+    } else if (child.type === 'named_imports') {
+      for (const spec of child.namedChildren) {
+        if (spec.type !== 'import_specifier') continue;
+        const name = spec.childForFieldName('name');
+        // String-named exports (`import { "a-b" as x }`) cannot be a bare identifier.
+        if (!name || (name.type !== 'identifier' && name.type !== 'type_identifier')) continue;
+        const alias = spec.childForFieldName('alias');
+        bindings.push({
+          localName: alias ? alias.text : name.text,
+          importedName: name.text,
+        });
+      }
     }
   }
   return bindings;
 }
 
+/** Last segment of a dotted name (`pkg.mod` -> `mod`). */
+function lastDottedSegment(text: string): string {
+  return text.split('.').pop()?.trim() || text;
+}
+
+/** Last segment of a Rust `::` path (`a::b::C` -> `C`). */
+function lastColonSegment(text: string): string {
+  return text.split('::').pop()?.trim() || text;
+}
+
+/** Last segment of an import path (`github.com/x/y` -> `y`). */
+function lastPathSegment(path: string): string {
+  return path.split('/').pop() || path;
+}
+
 /**
- * The local name a Rust `use` binds. `use a::b as c` binds `c`; `use a::b` binds the last
- * segment `b`; `use a::b::{C, D}` and `use a::*` import members, not a module alias, and
- * record none (their argument node types are distinguished before the path is normalised).
+ * The local names a Go import introduces. Imports bind package qualifiers, never bare names, so
+ * `importedName` stays null. `dot` and `_` introduce no usable qualifier.
  */
-function rustUseBinding(argument: SyntaxNode, source: string): ParsedImportBinding | undefined {
-  if (argument.type === 'scoped_use_list' || argument.type === 'use_wildcard') return undefined;
-  const asClause =
-    argument.type === 'use_as_clause'
-      ? argument
-      : argument.namedChildren.find((child) => child.type === 'use_as_clause');
-  if (asClause) {
-    const alias = asClause.namedChildren.filter((child) => child.type === 'identifier').pop();
-    return alias ? { localName: alias.text, importedName: null } : undefined;
+function goImportBindings(named: SyntaxNode | null, path: string): ParsedImportBinding[] {
+  const fallback = lastPathSegment(path);
+  if (!named) return [{ localName: fallback, importedName: null }];
+  if (named.type === 'package_identifier') {
+    return [{ localName: named.text, importedName: null }];
   }
-  const lastSegment = source.split('::').pop()?.trim();
-  return lastSegment ? { localName: lastSegment, importedName: null } : undefined;
+  return [];
+}
+
+/**
+ * The local names a Rust `use` introduces (schema v12). A use list records one proof per
+ * item (`C -> C`, `D as E -> D`); `self` keeps the module as a namespace alias. Nested
+ * `scoped_use_list` entries are deliberately skipped: one import row carries one target, so a
+ * nested path would need a target this parser cannot know. A wildcard imports no name.
+ *
+ * A plain path may name a module (`use a::b`) or an item (`use a::b::C`). The build knows the
+ * tree and turns the module form's last segment back into a namespace binding (null), so both
+ * shapes are recorded here with the last segment as the imported name.
+ */
+function rustUseBindings(argument: SyntaxNode, source: string): ParsedImportBinding[] {
+  if (argument.type === 'use_wildcard') return [];
+  if (argument.type === 'scoped_use_list') {
+    const path = argument.childForFieldName('path');
+    const list = argument.childForFieldName('list');
+    const moduleName = path ? lastColonSegment(path.text) : '';
+    const bindings: ParsedImportBinding[] = [];
+    for (const entry of list?.namedChildren ?? []) {
+      if (entry.type === 'identifier') {
+        if (entry.text !== '_') {
+          bindings.push({ localName: entry.text, importedName: entry.text });
+        }
+      } else if (entry.type === 'use_as_clause') {
+        const innerPath = entry.childForFieldName('path');
+        const alias = entry.childForFieldName('alias');
+        if (alias && alias.text !== '_' && innerPath) {
+          bindings.push({
+            localName: alias.text,
+            importedName: lastColonSegment(innerPath.text),
+          });
+        }
+      } else if (entry.type === 'self' && moduleName) {
+        bindings.push({ localName: moduleName, importedName: null });
+      }
+      // A nested scoped_use_list or use_wildcard records no proof (one level only).
+    }
+    return bindings;
+  }
+  if (argument.type === 'use_as_clause') {
+    const innerPath = argument.childForFieldName('path');
+    const alias = argument.childForFieldName('alias');
+    if (!alias || alias.text === '_') return [];
+    return [
+      {
+        localName: alias.text,
+        importedName: innerPath ? lastColonSegment(innerPath.text) : null,
+      },
+    ];
+  }
+  const last = lastColonSegment(source);
+  return [{ localName: last, importedName: last }];
 }
 
 // ---------------------------------------------------------------------------

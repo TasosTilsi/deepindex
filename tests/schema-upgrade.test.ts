@@ -353,15 +353,16 @@ describe('upgrading a store written by an older deepindex', () => {
       const db = initDb(join(repo, '.deepindex.db'));
       await buildGraph(db, repo);
       await buildGraph(db, repo);
-      // No rows are expected, but the marker records that extraction ran, so the empty table
-      // must not force a re-parse on every subsequent build.
+      // The marker records that extraction ran, so an unchanged store must not re-parse even
+      // though the import introduces only a named proof, not a namespace alias.
       const marker = db
         .prepare("SELECT value FROM metadata WHERE key = 'import_bindings_extracted_at'")
         .get();
       expect(marker).toBeDefined();
-      expect(
-        (db.prepare('SELECT COUNT(*) AS c FROM import_bindings').get() as { c: number }).c
-      ).toBe(0);
+      const rows = db
+        .prepare('SELECT local_name, imported_name FROM import_bindings')
+        .all() as Array<{ local_name: string; imported_name: string | null }>;
+      expect(rows).toEqual([{ local_name: 'helper', imported_name: 'helper' }]);
       const third = await buildGraph(db, repo);
       expect(third.fileCount).toBe(0);
       db.close();

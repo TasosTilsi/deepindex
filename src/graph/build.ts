@@ -404,17 +404,25 @@ export async function buildGraph(
         const targetRow = getFileByPath.get(resolved) as { id: number } | undefined;
         if (targetRow) {
           insertImport.run(fileId, imp.source, targetRow.id, 1, 0);
-          // Store the local names this import introduces (namespace/default/module aliases)
-          // so the resolver can turn `lib.helper()` into an exact member edge. A Rust `use`
-          // of an ITEM (`use crate::models::User;`) binds a type, not a module alias, so it
-          // must not qualify `User::new()` — only paths naming a module are recorded.
-          const recordsBindings =
-            imp.bindings !== undefined &&
-            imp.bindings.length > 0 &&
-            (langForExt(extname(relPath)) !== 'rust' ||
-              rustSourceNamesModule(absRoot, relPath, imp.source));
-          if (recordsBindings) {
-            insertImportBindings(db, fileId, targetRow.id, imp.bindings!);
+          // Store the local names this import introduces: namespace/default/module aliases
+          // (`lib.helper()`), and named imports (schema v12: the exact name each `use` /
+          // `from ... import` / `{ a as b }` introduces, so the resolver can claim exact).
+          const language = langForExt(extname(relPath));
+          let bindings = imp.bindings;
+          if (language === 'rust' && bindings && bindings.length > 0) {
+            // The parser cannot tell a module path from an item path; the tree can. A use whose
+            // WHOLE path names a module binds the module as a namespace alias (`importedName`
+            // null); an item path keeps its named-import proof.
+            const sourceLast = imp.source.split('::').pop();
+            const namesModule = rustSourceNamesModule(absRoot, relPath, imp.source);
+            bindings = bindings.map((binding) =>
+              namesModule && binding.importedName === sourceLast
+                ? { localName: binding.localName, importedName: null }
+                : binding
+            );
+          }
+          if (bindings !== undefined && bindings.length > 0) {
+            insertImportBindings(db, fileId, targetRow.id, bindings);
           }
         } else {
           // Resolved to a path the walk did not index: we cannot link it, so it counts

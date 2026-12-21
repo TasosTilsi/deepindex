@@ -578,7 +578,13 @@ describe('deterministic reference resolution', () => {
 
     repo.write('use.ts', "import { helper } from './lib.js';\nexport function caller() { return helper(); }\n");
     await buildGraph(repo.db, repo.dir);
-    expect(bindings()).toBe(0);
+    // The namespace alias is gone; the named import records exactly the name it introduces.
+    const rows = repo.db
+      .prepare(
+        'SELECT local_name, imported_name FROM import_bindings WHERE file_id = ?'
+      )
+      .all(repo.fileId('use.ts')) as Array<{ local_name: string; imported_name: string | null }>;
+    expect(rows).toEqual([{ local_name: 'helper', imported_name: 'helper' }]);
   });
 
   it('emits extends and implements edges', async () => {

@@ -73,6 +73,11 @@ export interface LanguageConfig {
    * nearest function-like node also closes the search, so a body scope is always found.
    */
   blockScopeNodes?: string[];
+  /**
+   * True when the import extractor records the exact name each import introduces (schema v12
+   * named-import proofs). Languages without it keep the file-level heuristic fallback.
+   */
+  namedImportBindings?: boolean;
 }
 
 /** Fallback function scopes for grammars without their own list. Broad on purpose: an unknown
@@ -141,6 +146,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'method_definition',
     ],
     blockScopeNodes: ['statement_block', 'for_statement', 'for_in_statement', 'catch_clause'],
+    namedImportBindings: true,
   },
   javascript: {
     wasmFile: 'tree-sitter-javascript.wasm',
@@ -164,6 +170,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'method_definition',
     ],
     blockScopeNodes: ['statement_block', 'for_statement', 'for_in_statement', 'catch_clause'],
+    namedImportBindings: true,
   },
   python: {
     wasmFile: 'tree-sitter-python.wasm',
@@ -188,6 +195,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'dictionary_comprehension',
       'generator_expression',
     ],
+    namedImportBindings: true,
     // Issue #20: Python has no visibility keyword, so anything defined at module level is
     // importable. Without this every Python symbol was `exported = 0`.
     exportedByDefault: true,
@@ -217,6 +225,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'lambda_expression',
     ],
     blockScopeNodes: ['block', 'for_statement', 'enhanced_for_statement', 'catch_clause'],
+    namedImportBindings: true,
   },
   cpp: {
     // C has no visibility keyword, but `static` makes a symbol file-local; the storage
@@ -266,6 +275,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'type_switch_statement',
       'select_statement',
     ],
+    namedImportBindings: true,
   },
   rust: {
     // `pub` marks the exported side; see exportedByVisibility. `pub(crate)` counts as importable
@@ -297,6 +307,7 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'loop_expression',
       'match_arm',
     ],
+    namedImportBindings: true,
   },
   c: {
     // C has no visibility keyword, but `static` makes a symbol file-local; the storage
