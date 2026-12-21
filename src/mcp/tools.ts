@@ -9,7 +9,7 @@ import { projectFullGraph } from '../graph/projection.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
 import { getRepoRoot } from '../graph/db.js';
 import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
-import { findSymbols, resolveSymbolTarget, symbolContext, callers, callees } from '../graph/query.js';
+import { findSymbols, resolveTarget, symbolContext, callers, callees } from '../graph/query.js';
 import { impact } from '../graph/analysis.js';
 import { explain } from '../explain.js';
 import { symbolHistory, fileHistory } from '../git/history.js';
@@ -28,6 +28,24 @@ import type {
 /** The indexed repository root, falling back to cwd for older stores. */
 function repoRootFor(db: Database.Database): string {
   return getRepoRoot(db) ?? process.cwd();
+}
+
+/** The MCP shape for an unresolvable target. */
+type McpTargetError =
+  | { error: 'ambiguous'; candidates: SymbolDef[] }
+  | { error: 'not found'; symbol: string | number };
+
+/** Resolve a target, mapping failure to the MCP error envelope. */
+function resolveMcpTarget(
+  db: Database.Database,
+  input: string | number
+): { symbol: SymbolDef } | McpTargetError {
+  const resolution = resolveTarget(db, input);
+  if (resolution.ok) return { symbol: resolution.symbol };
+  if (resolution.reason === 'ambiguous') {
+    return { error: 'ambiguous', candidates: resolution.candidates };
+  }
+  return { error: 'not found', symbol: input };
 }
 
 // --- Tool schemas (zod) ---
@@ -370,22 +388,17 @@ export function callGraph(
   | { error: 'ambiguous'; candidates: SymbolDef[] }
   | { error: 'not found'; symbol: string | number } {
   syncSafe(db, repoRootFor(db));
-  const resolution = resolveSymbolTarget(db, args.symbol);
-  if (resolution.kind === 'ambiguous') {
-    return { error: 'ambiguous', candidates: resolution.candidates };
-  }
-  if (resolution.kind === 'not-found') {
-    return { error: 'not found', symbol: args.symbol };
-  }
+  const target = resolveMcpTarget(db, args.symbol);
+  if ('error' in target) return target;
 
   const direction = args.direction ?? 'both';
   const limit = args.limit ?? DEFAULT_LIMIT;
   const result: { callers?: Page<CallHit>; callees?: Page<CallHit> } = {};
   if (direction === 'callers' || direction === 'both') {
-    result.callers = callers(db, resolution.symbol.id, { limit });
+    result.callers = callers(db, target.symbol.id, { limit });
   }
   if (direction === 'callees' || direction === 'both') {
-    result.callees = callees(db, resolution.symbol.id, { limit });
+    result.callees = callees(db, target.symbol.id, { limit });
   }
   return result;
 }
@@ -399,15 +412,10 @@ export function impactTool(
   | { error: 'ambiguous'; candidates: SymbolDef[] }
   | { error: 'not found'; symbol: string | number } {
   syncSafe(db, repoRootFor(db));
-  const resolution = resolveSymbolTarget(db, args.symbol);
-  if (resolution.kind === 'ambiguous') {
-    return { error: 'ambiguous', candidates: resolution.candidates };
-  }
-  if (resolution.kind === 'not-found') {
-    return { error: 'not found', symbol: args.symbol };
-  }
+  const target = resolveMcpTarget(db, args.symbol);
+  if ('error' in target) return target;
 
-  const report = impact(db, resolution.symbol.id, {
+  const report = impact(db, target.symbol.id, {
     depth: args.depth,
     includeTests: args.include_tests ?? true,
   });
@@ -457,14 +465,9 @@ export function symbolHistoryTool(
     return { history: fileHistory(db, repoRootFor(db), args.path!, { limit }) };
   }
 
-  const resolution = resolveSymbolTarget(db, args.symbol!);
-  if (resolution.kind === 'ambiguous') {
-    return { error: 'ambiguous', candidates: resolution.candidates };
-  }
-  if (resolution.kind === 'not-found') {
-    return { error: 'not found', symbol: args.symbol! };
-  }
-  const history = symbolHistory(db, repoRootFor(db), resolution.symbol.id, { limit });
+  const target = resolveMcpTarget(db, args.symbol!);
+  if ('error' in target) return target;
+  const history = symbolHistory(db, repoRootFor(db), target.symbol.id, { limit });
   if (history === null) return { error: 'not found', symbol: args.symbol! };
   return { history };
 }

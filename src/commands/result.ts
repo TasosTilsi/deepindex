@@ -7,7 +7,7 @@
 
 import type Database from 'better-sqlite3';
 import { DEFAULT_LIMIT } from '../graph/paging.js';
-import { resolveSymbolTarget } from '../graph/query.js';
+import { resolveTarget } from '../graph/query.js';
 import type { SymbolDef } from '../types.js';
 
 export interface CommandResult {
@@ -108,9 +108,9 @@ export function resolveSymbolOrError(
   verb: string,
   input: string | number
 ): ResolvedTarget {
-  const resolution = resolveSymbolTarget(db, input);
-  if (resolution.kind === 'symbol') return { ok: true, symbol: resolution.symbol };
-  if (resolution.kind === 'ambiguous') {
+  const resolution = resolveTarget(db, input);
+  if (resolution.ok) return { ok: true, symbol: resolution.symbol };
+  if (resolution.reason === 'ambiguous') {
     return {
       ok: false,
       result: commandError(

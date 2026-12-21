@@ -303,6 +303,25 @@ export function resolveSymbolTarget(
   return resolveBareName(db, raw);
 }
 
+/** Resolve-or-reason envelope shared by every string-target surface. */
+export type ResolveTargetResult =
+  | { ok: true; symbol: SymbolDef }
+  | { ok: false; reason: 'ambiguous'; candidates: SymbolDef[] }
+  | { ok: false; reason: 'not found' };
+
+/** {@link resolveSymbolTarget} in the ok/reason shape each surface maps to its own. */
+export function resolveTarget(
+  db: Database.Database,
+  input: string | number
+): ResolveTargetResult {
+  const resolution = resolveSymbolTarget(db, input);
+  if (resolution.kind === 'symbol') return { ok: true, symbol: resolution.symbol };
+  if (resolution.kind === 'ambiguous') {
+    return { ok: false, reason: 'ambiguous', candidates: resolution.candidates };
+  }
+  return { ok: false, reason: 'not found' };
+}
+
 function normalizeKinds(
   column: string,
   kinds: readonly ReferenceKind[] | undefined
