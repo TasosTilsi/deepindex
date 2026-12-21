@@ -137,20 +137,17 @@ function countVecRows(db: Database.Database): number {
 }
 
 /** Embedding status for the dashboard: coverage, staleness, model info.
- *  available = semantic.enabled AND model cached AND ≥1 embedded row. */
+ *  `available` is the shared `ready` state (enabled + model + vec extension +
+ *  rows), and the hint is the same degradation reason search/index report. */
 export function embedStatus(db: Database.Database, repoPath: string): EmbedStatusPayload {
-  const cfg = loadSemanticConfig(repoPath) ?? DEFAULT_SEMANTIC_CONFIG;
-  const model = resolveModelName(cfg);
+  const state = semanticState(db, repoPath);
   const scan = stalenessScan(db, repoPath);
   const corpusSize = scan.corpusCounts.entity + scan.corpusCounts.symbol +
     scan.corpusCounts.module + scan.corpusCounts.doc;
   const embeddedRows = (
     db.prepare('SELECT COUNT(*) c FROM embeddings_meta').get() as { c: number }
   ).c;
-  // A configured local export counts as available (issue #6).
-  const cached = hasCachedModel(model, cfg.modelPath);
-  const vecRows = countVecRows(db);
-  const available = cfg.enabled && cached && vecRows > 0;
+  const available = state.state === 'ready';
   const lastRow = db
     .prepare('SELECT MAX(embedded_at) m FROM embeddings_meta')
     .get() as { m: number | null };
@@ -159,16 +156,26 @@ export function embedStatus(db: Database.Database, repoPath: string): EmbedStatu
     corpusCounts: scan.corpusCounts,
   };
   if (!available) {
-    payload.hint = cfg.enabled
-      ? `run ${FETCH_MODEL_COMMAND} to cache the model`
-      : `run ${FETCH_MODEL_COMMAND}, then set [semantic] enabled = true in .deepindex.toml`;
+    payload.hint =
+      state.state === 'lexical-disabled'
+        ? 'semantic is disabled — run `deepindex semantic on` to enable it'
+        : state.reason;
   }
-  payload.model = model;
+  payload.model = state.model;
   payload.dim = EMBEDDING_DIM;
   payload.coverage = corpusSize === 0 ? 0 : embeddedRows / corpusSize;
   payload.staleCount = scan.stale.length;
   if (lastRow.m !== null) payload.lastEmbedAt = new Date(lastRow.m).toISOString();
   return payload;
+}
+
+/** One warning per reason per process (v0.4.0 degradation contract). */
+const warnedSemantic = new Set<string>();
+
+export function warnSemanticOnce(key: string, message: string): void {
+  if (warnedSemantic.has(key)) return;
+  warnedSemantic.add(key);
+  console.error(message);
 }
 
 export type SemanticStateName = 'ready' | 'lexical-disabled' | 'lexical-uncached' | 'degraded';
@@ -219,15 +226,17 @@ export function semanticState(
   const vectors = (
     db.prepare('SELECT COUNT(*) c FROM embeddings_meta').get() as { c: number }
   ).c;
-  const cap = ensureVecTables(db);
-  if (!cap.ok) return state('degraded', { vectors, reason: cap.error });
+  // Check before touching the extension: the common "nothing embedded yet"
+  // state must not create vec tables (status stays a read).
   if (vectors === 0) {
     return state('degraded', {
       vectors,
-      vecOk: true,
+      vecOk: false,
       reason: 'no embedded docs — run `deepindex embed` to build the vector layer',
     });
   }
+  const cap = ensureVecTables(db);
+  if (!cap.ok) return state('degraded', { vectors, reason: cap.error });
   if (countVecRows(db) === 0) {
     return state('degraded', {
       vectors,
@@ -238,32 +247,33 @@ export function semanticState(
   return state('ready', { vectors, vecOk: true });
 }
 
-/** D-26b auto-embed gate, run after index and git-sync: embeds ONLY when
- *  semantic.enabled AND the model is already cached; otherwise prints a
- *  one-line hint (the bootstrap is `deepindex semantic setup`). Never
- *  downloads — there is no network outside setup/install (D-23). The model loads
- *  lazily, only when stalenessScan finds changed docs (D-26c). `opts.loader`
- *  is a test pass-through to embed() so the gate is observable without a
- *  native model. */
-let warnedMissingModel = false;
-
+/** D-26b auto-embed gate, run after index and git-sync. Uses the same
+ *  `semanticState` as search/status: disabled stays silent; uncached and
+ *  degraded warn once per process; otherwise stale docs are embedded. Never
+ *  downloads — there is no network outside setup/install (D-23). The model
+ *  loads lazily, only when stalenessScan finds changed docs (D-26c).
+ *  `opts.loader` is a test pass-through to embed(). */
 export async function autoEmbedStep(
   db: Database.Database,
   repoPath: string,
   opts: { loader?: (m: string) => Promise<Embedder> } = {}
 ): Promise<void> {
-  const cfg = loadSemanticConfig(repoPath) ?? DEFAULT_SEMANTIC_CONFIG;
-  if (!cfg.enabled) return; // never opted in: stay quiet (D-26b)
-  if (hasCachedModel(resolveModelName(cfg), cfg.modelPath)) {
-    const scan = stalenessScan(db, repoPath);
-    if (scan.stale.length > 0) {
-      await embed(db, { rootDir: repoPath, loader: opts.loader });
-    }
-    // stale.length === 0 → log nothing (D-26b).
-  } else if (!warnedMissingModel) {
-    warnedMissingModel = true;
-    console.error(
-      `deepindex: semantic embedding is enabled but the model is not cached — run ${FETCH_MODEL_COMMAND} to fetch it`
+  const state = semanticState(db, repoPath);
+  if (state.state === 'lexical-disabled') return; // never opted in: stay quiet
+  if (!state.cached) {
+    warnSemanticOnce(
+      'uncached',
+      `deepindex: ${state.reason ?? 'semantic is enabled but the model is not cached'}`
+    );
+    return;
+  }
+  const scan = stalenessScan(db, repoPath);
+  if (scan.stale.length > 0) {
+    await embed(db, { rootDir: repoPath, loader: opts.loader });
+  } else if (!state.vecOk) {
+    warnSemanticOnce(
+      'degraded',
+      `deepindex: semantic degraded (${state.reason ?? state.state}) — lexical results`
     );
   }
 }

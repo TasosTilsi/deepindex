@@ -264,6 +264,11 @@ describe('dashboard api', () => {
     }
     expect(typeof body.available).toBe('boolean');
     expect(body.dim).toBe(384);
+    // The dashboard shares the degradation contract with search/index: when
+    // not ready, the hint names the same state (disabled / uncached / no rows).
+    if (body.available === false) {
+      expect(body.hint).toMatch(/semantic setup|semantic on|no index|embedded|model/);
+    }
   });
 
   it('handleApi /api/search invalid mode behaves as omitted; malformed limits clamp to defaults', async () => {

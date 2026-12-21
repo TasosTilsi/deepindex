@@ -7,7 +7,7 @@ import { getRepoRoot } from '../graph/db.js';
 import { syncSafe } from '../git/indexer.js';
 import { searchEntities, type SearchHit } from '../git/search.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
-import { semanticState } from '../semantic/embed.js';
+import { semanticState, warnSemanticOnce } from '../semantic/embed.js';
 import type { Embedder } from '../semantic/embedder.js';
 import { commandError, commandOk, parseIntegerOption, type CommandResult } from './result.js';
 
@@ -93,7 +93,10 @@ export async function runSearch(
     });
 
     if (degradedReason !== undefined) {
-      console.error(`deepindex search: semantic degraded (${degradedReason}) — lexical results`);
+      warnSemanticOnce(
+        'search-degraded',
+        `deepindex search: semantic degraded (${degradedReason}) — lexical results`
+      );
     }
     if (opts.json) {
       return commandOk(
