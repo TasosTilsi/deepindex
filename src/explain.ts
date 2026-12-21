@@ -8,9 +8,9 @@
 // response reports the truthful cost and `truncated: true`.
 
 import type Database from 'better-sqlite3';
-import { hotspots, impact } from './graph/analysis.js';
+import { hotspotRank, impact } from './graph/analysis.js';
 import { readTextWithin } from './fs-safe.js';
-import { DEFAULT_LIMIT, MAX_LIMIT } from './graph/paging.js';
+import { DEFAULT_LIMIT } from './graph/paging.js';
 import { resolveSymbolTarget, symbolContext } from './graph/query.js';
 import { weakestConfidence } from './graph/taxonomy.js';
 import { symbolHistory } from './git/history.js';
@@ -30,7 +30,6 @@ const MAX_BUDGET_TOKENS = 20_000;
 const DEFAULT_PAGE_SIZE = DEFAULT_LIMIT;
 const HISTORY_COMMIT_LIMIT = 10;
 const SNIPPET_LINE_LIMIT = 3;
-const HOTSPOT_PAGE_SIZE = MAX_LIMIT;
 
 /** Ambiguous targets are reported, never guessed. */
 export interface ExplainAmbiguity {
@@ -155,21 +154,8 @@ function isTopHotspot(db: Database.Database, symbolId: number): boolean {
   if (total === 0) return false;
 
   const threshold = Math.max(1, Math.ceil(total * 0.1));
-  for (let offset = 0; offset < threshold; offset += HOTSPOT_PAGE_SIZE) {
-    const page = hotspots(db, {
-      limit: Math.min(HOTSPOT_PAGE_SIZE, threshold - offset),
-      offset,
-    });
-    if (
-      page.items.some(
-        (hotspot) => hotspot.symbol.id === symbolId && hotspot.score > 0
-      )
-    ) {
-      return true;
-    }
-    if (page.items.length === 0) break;
-  }
-  return false;
+  const ranked = hotspotRank(db, symbolId);
+  return ranked !== null && ranked.score > 0 && ranked.rank <= threshold;
 }
 
 /**

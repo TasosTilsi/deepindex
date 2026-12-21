@@ -742,6 +742,24 @@ interface HotspotRow extends SymbolRow {
   churn: number;
 }
 
+/** `score = fanIn * complexity * (1 + churn)` — the ranking used by every hotspot reader. */
+const HOTSPOT_SCORE =
+  '(COALESCE(fan.fan_in, 0) * COALESCE(s.complexity, 0) * (1 + COALESCE(churn.churn, 0)))';
+
+/** Symbol rows joined to their fan-in and churn aggregates. */
+const HOTSPOT_JOINS = `FROM symbols s
+         JOIN files f ON f.id = s.file_id
+         LEFT JOIN (
+           SELECT to_symbol_id AS id, COUNT(*) AS fan_in
+             FROM edges
+            GROUP BY to_symbol_id
+         ) fan ON fan.id = s.id
+         LEFT JOIN (
+           SELECT file_id AS id, COUNT(*) AS churn
+             FROM commit_files
+            GROUP BY file_id
+         ) churn ON churn.id = s.file_id`;
+
 /**
  * Ranked complexity/risk hotspots.
  *
@@ -763,20 +781,8 @@ export function hotspots(
               COALESCE(fan.fan_in, 0) AS fanIn,
               COALESCE(s.complexity, 0) AS complexity,
               COALESCE(churn.churn, 0) AS churn
-         FROM symbols s
-         JOIN files f ON f.id = s.file_id
-         LEFT JOIN (
-           SELECT to_symbol_id AS id, COUNT(*) AS fan_in
-             FROM edges
-            GROUP BY to_symbol_id
-         ) fan ON fan.id = s.id
-         LEFT JOIN (
-           SELECT file_id AS id, COUNT(*) AS churn
-             FROM commit_files
-            GROUP BY file_id
-         ) churn ON churn.id = s.file_id
-        ORDER BY (COALESCE(fan.fan_in, 0) * COALESCE(s.complexity, 0)
-                  * (1 + COALESCE(churn.churn, 0))) DESC,
+         ${HOTSPOT_JOINS}
+        ORDER BY ${HOTSPOT_SCORE} DESC,
                  f.path ASC, s.id ASC
         LIMIT ? OFFSET ?`
     )
@@ -790,6 +796,30 @@ export function hotspots(
     churn: row.churn,
   }));
   return { total, items, omitted: total - items.length };
+}
+
+/**
+ * One symbol's 1-based position in the hotspot ranking (and its score), computed in
+ * a single pass. `explain` used to walk the ranked pages 200 rows at a time to decide
+ * whether a symbol was in the top decile; this ranks once instead.
+ */
+export function hotspotRank(
+  db: Database.Database,
+  symbolId: number
+): { rank: number; score: number } | null {
+  const row = db
+    .prepare(
+      `SELECT rank, score FROM (
+         SELECT s.id AS id, ${HOTSPOT_SCORE} AS score,
+                ROW_NUMBER() OVER (
+                  ORDER BY ${HOTSPOT_SCORE} DESC, f.path ASC, s.id ASC
+                ) AS rank
+           ${HOTSPOT_JOINS}
+       )
+       WHERE id = ?`
+    )
+    .get(symbolId) as { rank: number; score: number } | undefined;
+  return row ?? null;
 }
 
 export interface ArchitectureOptions {

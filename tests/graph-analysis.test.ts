@@ -15,6 +15,7 @@ import {
   deadCode,
   findCycles,
   hotspots,
+  hotspotRank,
   architecture,
   coChange,
   similarSymbols,
@@ -825,6 +826,42 @@ describe('hotspots (task 3.3)', () => {
     expect(page.total).toBe(5);
     expect(page.items).toHaveLength(2);
     expect(page.omitted).toBe(3);
+  });
+
+  it('hotspotRank matches the paginated ranking and the top-decile cutoff', () => {
+    const files: number[] = [];
+    const ids: number[] = [];
+    for (let i = 0; i < 15; i++) {
+      const file = addFile(db, `src/f${String(i).padStart(2, '0')}.ts`);
+      files.push(file);
+      ids.push(addSymbol(db, file, `f${i}`));
+    }
+    ids.forEach((id, i) =>
+      db.prepare('UPDATE symbols SET complexity = ? WHERE id = ?').run(i % 4, id)
+    );
+    addEdge(db, ids[5]!, ids[0]!, 'calls');
+    addEdge(db, ids[6]!, ids[0]!, 'calls');
+    addEdge(db, ids[7]!, ids[1]!, 'calls');
+    addCommitFile(db, 'c1', files[0]!, '2024-01-01');
+    addCommitFile(db, 'c2', files[1]!, '2024-01-02');
+
+    const total = 15;
+    const threshold = Math.max(1, Math.ceil(total * 0.1));
+    const all = hotspots(db, { limit: 200 });
+
+    expect(all.total).toBe(total);
+    for (const [index, hotspot] of all.items.entries()) {
+      const ranked = hotspotRank(db, hotspot.symbol.id);
+      expect(ranked).toEqual({ rank: index + 1, score: hotspot.score });
+      // The page loop this replaced asked exactly this question.
+      const page = hotspots(db, { limit: threshold });
+      const expectedTop = page.items.some(
+        (row) => row.symbol.id === hotspot.symbol.id && row.score > 0
+      );
+      expect(ranked!.score > 0 && ranked!.rank <= threshold).toBe(expectedTop);
+    }
+    expect(all.items.some((row) => row.score > 0)).toBe(true);
+    expect(all.items.some((row) => row.score === 0)).toBe(true);
   });
 });
 
