@@ -230,6 +230,8 @@ describe('install: the whole onboarding', () => {
       expect(r.code).toBe(0);
       expect(r.stdout).toMatch(/no terminal to choose a harness/);
       expect(r.stdout).toMatch(/--harness <name>/);
+      // One message, not two contradictory ones (issue #27, C10).
+      expect(r.stdout).not.toContain('nothing installed');
       expect(existsSync(join(repo, '.mcp.json'))).toBe(false);
       expect(existsSync(join(repo, '.claude', 'settings.json'))).toBe(false);
     } finally {

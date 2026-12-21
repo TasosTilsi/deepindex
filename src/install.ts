@@ -323,5 +323,10 @@ export async function installInteractive(projectRoot: string): Promise<InstallRe
   } finally {
     rl.close();
   }
+  if (results.length === 0) {
+    console.log(
+      'deepindex install: no harness selected — re-run with --harness <name>'
+    );
+  }
   return results;
 }

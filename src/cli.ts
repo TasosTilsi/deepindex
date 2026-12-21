@@ -1097,7 +1097,6 @@ program
         } else {
           const results = await installInteractive(projectRoot);
           for (const r of results) reportInstall(r);
-          if (results.length === 0) console.log('no harness selected — nothing installed');
         }
         // Stop before the repo envelope and the index run: the wiring the user
         // asked for was refused, and a zero exit would hide that.
