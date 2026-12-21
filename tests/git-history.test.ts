@@ -3,10 +3,10 @@
 // line-tracking, which a committed fixture cannot carry.
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type Database from 'better-sqlite3';
 import { fetchSymbolLog, symbolHistory, fileHistory, type RawSymbolCommit } from '../src/git/history.js';
 import { runHistory } from '../src/commands/history.js';
@@ -41,6 +41,39 @@ const ADD_V1 = 'export function add(a: number, b: number) { return a + b; }\n';
 const ADD_V2 = 'export function add(a: number, b: number) { return a + b + 0; }\n';
 const COMPUTE_V1 = 'export function compute() { return 1; }\n';
 const COMPUTE_V2 = 'export function compute() { return 2; }\n';
+
+describe('head blob stderr', () => {
+  it('does not leak git stderr for a path missing from HEAD', async () => {
+    const repo = createRepo();
+    try {
+      commitFile(repo, 'src/tracked.ts', 'export const tracked = 1;\n', 'tracked');
+      // Untracked: `git diff --quiet HEAD -- path` is clean, so the HEAD blob is fetched
+      // and fails. That failure is expected and must not reach the caller's stderr.
+      writeFileSync(join(repo, 'src', 'untracked.ts'), 'export function ghost() { return 1; }\n');
+      const dbPath = join(repo, '.deepindex.db');
+      const db = initDb(dbPath);
+      await buildGraph(db, repo);
+      db.close();
+
+      const r = spawnSync(
+        resolve(process.cwd(), 'node_modules/.bin/tsx'),
+        [
+          resolve(process.cwd(), 'src/cli.ts'),
+          'history',
+          'src/untracked.ts:ghost',
+          '--db',
+          dbPath,
+        ],
+        { cwd: repo, encoding: 'utf8' }
+      );
+      expect(r.status).toBe(0);
+      expect(r.stderr).not.toContain("does not exist in 'HEAD'");
+      expect(r.stderr).toBe('');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+});
 
 describe('fetchSymbolLog', () => {
   const cleanup: string[] = [];

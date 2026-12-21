@@ -57,7 +57,9 @@ function headBlobHash(topLevel: string, repoPath: string): string | null {
     const blob = execFileSync(
       'git',
       ['-c', 'core.quotePath=false', 'show', `HEAD:${repoPath}`],
-      { cwd: topLevel, maxBuffer: 64 * 1024 * 1024 }
+      // A path absent from HEAD is the expected case here; without piping, git's
+      // `fatal: path ... does not exist in 'HEAD'` leaks into the caller's stderr.
+      { cwd: topLevel, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }
     );
     return sha256(blob);
   } catch {
