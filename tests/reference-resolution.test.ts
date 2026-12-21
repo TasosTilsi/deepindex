@@ -1564,6 +1564,78 @@ describe('deterministic reference resolution', () => {
     });
   });
 
+  it('scopes a Python assignment to its function, not the if-block', async () => {
+    const repo = await makeRepo({
+      'lib.py': 'def helper():\n    return 1\n',
+      'use.py': [
+        'from lib import helper',
+        '',
+        '',
+        'def f(cond):',
+        '    if cond:',
+        '        helper = 2',
+        '    return helper()',
+      ].join('\n'),
+    });
+
+    // The named import is proof of an exact cross-file target; only the local assignment
+    // (function-scoped) may keep the call from binding to it.
+    const call = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(repo.fileId('use.py')) as { target: number | null; confidence: string };
+    expect(call).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
+  it('scopes a Python with-as target to its function', async () => {
+    const repo = await makeRepo({
+      'lib.py': 'def helper():\n    return 1\n',
+      'use.py': [
+        'from lib import helper',
+        '',
+        '',
+        'def f(fh):',
+        '    with open(fh) as helper:',
+        '        pass',
+        '    return helper()',
+      ].join('\n'),
+    });
+
+    const call = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(repo.fileId('use.py')) as { target: number | null; confidence: string };
+    expect(call).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
+  it('scopes a Ruby if-body assignment to its method', async () => {
+    const repo = await makeRepo({
+      'lib.rb': 'def helper\n  1\nend\n',
+      'use.rb': [
+        "require_relative './lib'",
+        '',
+        'def f(cond)',
+        '  if cond',
+        '    helper = 2',
+        '  end',
+        '  helper()',
+        'end',
+      ].join('\n'),
+    });
+
+    const call = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(repo.fileId('use.rb')) as { target: number | null; confidence: string };
+    expect(call).toMatchObject({ target: null, confidence: 'unresolved' });
+  });
+
   it('leaves calls shadowed by Rust for/if-let/match bindings unresolved', async () => {
     const repo = await makeRepo({
       'a.rs': [

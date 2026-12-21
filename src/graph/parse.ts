@@ -2056,6 +2056,8 @@ function isParameterOccurrence(node: SyntaxNode, fnScope: SyntaxNode): boolean {
  * The lexical scope a binding lives in (schema v12):
  * - a parameter binds for the nearest function-like node;
  * - a Python comprehension target binds for the comprehension node;
+ * - Python and Ruby locals are function-scoped, but Ruby block parameters bind for the
+ *   block (the nearest function-like node); a module-scope local covers the file;
  * - JS/TS `var` binds for the nearest function-like node, even across blocks;
  * - every other local/const/let/catch/for binding binds for the nearest block-like (or
  *   function-like) node.
@@ -2073,12 +2075,31 @@ function bindingScope(
   ParsedBinding,
   'scopeStartLine' | 'scopeStartCol' | 'scopeEndLine' | 'scopeEndCol'
 > & { lexical: boolean } {
+  const fileScope = () => ({
+    scopeStartLine: root.startPosition.row,
+    scopeStartCol: root.startPosition.column,
+    scopeEndLine: root.endPosition.row,
+    scopeEndCol: root.endPosition.column,
+    lexical: false,
+  });
+
   let scope: SyntaxNode | null = null;
   const fnScope = nearestAncestorOfType(node, functionTypes);
   if (fnScope && isParameterOccurrence(node, fnScope)) {
     scope = fnScope;
   } else if (langKey === 'python') {
+    // A comprehension target binds inside the comprehension; every other Python local is
+    // function-scoped (an assignment in an `if`/`with` suite outlives the suite).
     scope = nearestAncestorOfType(node, COMPREHENSION_NODES);
+    if (!scope) {
+      if (!fnScope) return fileScope();
+      scope = fnScope;
+    }
+  } else if (langKey === 'ruby') {
+    // Ruby locals are method-scoped; block parameters keep the nearest block. A module-level
+    // local covers the file.
+    if (!fnScope) return fileScope();
+    scope = fnScope;
   }
   if (!scope && isVarBinding(node, fnScope, blockTypes, langKey)) {
     scope = fnScope;
