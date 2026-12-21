@@ -3,6 +3,42 @@ import { parseFile } from '../src/graph/parse.js';
 import { LANGUAGE_CONFIGS } from '../src/parser/languages.js';
 
 describe('declaration name spans', () => {
+  it('gives a nested const its own span and keeps it unexported (C4)', async () => {
+    const { symbols } = await parseFile(
+      'a.ts',
+      [
+        'export const outer = (() => {',
+        '  const inner = 1;',
+        '  return inner;',
+        '})();',
+      ].join('\n'),
+      '.ts'
+    );
+    const outer = symbols.find((symbol) => symbol.name === 'outer')!;
+    const inner = symbols.find((symbol) => symbol.name === 'inner')!;
+    expect(outer.exported).toBe(true);
+    expect(outer.startLine).toBe(0);
+    expect(outer.endLine).toBe(3);
+    expect(inner.exported).toBe(false);
+    expect(inner.startLine).toBe(1);
+    expect(inner.endLine).toBe(1);
+    expect(inner.startCol).toBeGreaterThan(0);
+  });
+
+  it('gives each declarator in a multi-declarator statement its own span', async () => {
+    const { symbols } = await parseFile(
+      'a.ts',
+      'const a = 1, b = () => { const c = 2; return c; };',
+      '.ts'
+    );
+    const a = symbols.find((symbol) => symbol.name === 'a')!;
+    const b = symbols.find((symbol) => symbol.name === 'b')!;
+    const c = symbols.find((symbol) => symbol.name === 'c')!;
+    expect(a.startCol).toBeLessThan(b.startCol);
+    expect(b.startCol).toBeLessThan(c.startCol);
+    expect(c.exported).toBe(false);
+  });
+
   it('records the declaration-name span', async () => {
     const { symbols } = await parseFile('a.ts', 'export function helper(a: number) { return a; }', '.ts');
     const s = symbols.find((x) => x.name === 'helper')!;

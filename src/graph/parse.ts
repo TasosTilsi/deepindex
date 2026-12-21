@@ -299,6 +299,47 @@ function elixirDefinitionSymbol(node: SyntaxNode): ParsedSymbol | null {
   };
 }
 
+/**
+ * Emit one symbol per DIRECT declarator of a lexical declaration, using each declarator's own
+ * span: a nested `const` inside the initializer must not inherit the outer declaration's span.
+ * The declarations inside an initializer (a callback, an IIFE) are then collected as their own
+ * non-exported symbols.
+ */
+function collectLexicalSymbols(
+  declaration: SyntaxNode,
+  out: ParsedSymbol[],
+  langKey: string,
+  exported: boolean,
+  docNode: SyntaxNode
+): void {
+  const declarators = declaration.namedChildren.filter(
+    (child) => child.type === 'variable_declarator'
+  );
+  for (const declarator of declarators) {
+    const nameNode = declarator.childForFieldName('name');
+    if (nameNode && nameNode.type === 'identifier') {
+      out.push({
+        name: nameNode.text,
+        kind: 'const',
+        startLine: declarator.startPosition.row,
+        endLine: declarator.endPosition.row,
+        startCol: declarator.startPosition.column,
+        endCol: declarator.endPosition.column,
+        nameLine: nameNode.startPosition.row + 1,
+        nameStartCol: nameNode.startPosition.column,
+        nameEndCol: nameNode.endPosition.column,
+        exported,
+        complexity: 0,
+        docstring: extractDocstring(docNode),
+      });
+    }
+  }
+  for (const declarator of declarators) {
+    const value = declarator.childForFieldName('value');
+    if (value) collectSymbols(value, out, langKey);
+  }
+}
+
 function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string): void {
   const config = LANGUAGE_CONFIGS[langKey];
   if (!config) return;
@@ -317,26 +358,7 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
           out.push(sym);
         }
       } else if (child.type === 'lexical_declaration') {
-        const decls = child.descendantsOfType('variable_declarator');
-        for (const d of decls) {
-          const nameNode = d.childForFieldName('name');
-          if (nameNode && nameNode.type === 'identifier') {
-            out.push({
-              name: nameNode.text,
-              kind: 'const',
-              startLine: child.startPosition.row,
-              endLine: child.endPosition.row,
-              startCol: child.startPosition.column,
-              endCol: child.endPosition.column,
-              nameLine: nameNode.startPosition.row + 1,
-              nameStartCol: nameNode.startPosition.column,
-              nameEndCol: nameNode.endPosition.column,
-              exported: true,
-              complexity: 0,
-              docstring: extractDocstring(node),
-            });
-          }
-        }
+        collectLexicalSymbols(child, out, langKey, true, node);
       }
       // The declaration itself was handled above; descend into a class body so
       // its methods are captured too (they are exported with the class). This
@@ -375,26 +397,7 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
     const sym = nodeToSymbol(node, langKey);
     if (sym) out.push(sym);
   } else if (kind === 'lexical_declaration') {
-    const decls = node.descendantsOfType('variable_declarator');
-    for (const d of decls) {
-      const nameNode = d.childForFieldName('name');
-      if (nameNode && nameNode.type === 'identifier') {
-        out.push({
-          name: nameNode.text,
-          kind: 'const',
-          startLine: node.startPosition.row,
-          endLine: node.endPosition.row,
-          startCol: node.startPosition.column,
-          endCol: node.endPosition.column,
-          nameLine: nameNode.startPosition.row + 1,
-          nameStartCol: nameNode.startPosition.column,
-          nameEndCol: nameNode.endPosition.column,
-          exported: false,
-          complexity: 0,
-          docstring: extractDocstring(node),
-        });
-      }
-    }
+    collectLexicalSymbols(node, out, langKey, false, node);
     return;
   }
 
