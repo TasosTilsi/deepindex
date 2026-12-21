@@ -19,6 +19,101 @@ import {
   coChange,
   similarSymbols,
 } from '../src/graph/analysis.js';
+import { CALL_REFERENCE_KINDS, weakerConfidence } from '../src/graph/taxonomy.js';
+import { MAX_LIMIT } from '../src/graph/paging.js';
+
+/**
+ * The pre-optimization algorithm, kept verbatim enough to prove the per-frontier
+ * query returns the same values: load every call ref once, then BFS with the same
+ * weakest-link accumulation, ordering and depth/limit caps.
+ */
+function referenceTransitive(
+  db: Database.Database,
+  startId: number,
+  depth: number
+): {
+  total: number;
+  byDepth: { depth: number; ids: number[] }[];
+  omitted: number;
+  confidence: string;
+} {
+  const placeholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
+  const rows = db
+    .prepare(
+      `SELECT from_symbol_id AS source, target_symbol_id AS target,
+              confidence
+         FROM symbol_refs
+        WHERE from_symbol_id IS NOT NULL
+          AND target_symbol_id IS NOT NULL
+          AND from_symbol_id != target_symbol_id
+          AND kind IN (${placeholders})
+        ORDER BY target_symbol_id ASC, from_symbol_id ASC, id ASC`
+    )
+    .all(...CALL_REFERENCE_KINDS) as { source: number; target: number; confidence: string }[];
+
+  const incoming = new Map<number, Map<number, string>>();
+  for (const row of rows) {
+    let bySource = incoming.get(row.target);
+    if (bySource === undefined) {
+      bySource = new Map();
+      incoming.set(row.target, bySource);
+    }
+    const previous = bySource.get(row.source);
+    bySource.set(
+      row.source,
+      previous === undefined ? row.confidence : weakerConfidence(previous, row.confidence)
+    );
+  }
+
+  const pathOf = db.prepare(
+    'SELECT f.path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?'
+  );
+  const byDepth: { depth: number; ids: number[] }[] = [];
+  const seen = new Set<number>([startId]);
+  let weakest = 'exact';
+  let frontier: number[] = [startId];
+  for (let level = 1; level <= depth; level++) {
+    const next = new Map<number, string>();
+    for (const target of frontier) {
+      const bySource = incoming.get(target);
+      if (bySource === undefined) continue;
+      for (const source of [...bySource.keys()].sort((a, b) => a - b)) {
+        if (seen.has(source)) continue;
+        const confidence = bySource.get(source)!;
+        const previous = next.get(source);
+        next.set(source, previous === undefined ? confidence : weakerConfidence(previous, confidence));
+      }
+    }
+    if (next.size === 0) break;
+    for (const confidence of next.values()) weakest = weakerConfidence(weakest, confidence);
+    const ids = [...next.keys()].sort((a, b) => {
+      const pa = (pathOf.get(a) as { path: string }).path;
+      const pb = (pathOf.get(b) as { path: string }).path;
+      return pa !== pb ? (pa < pb ? -1 : 1) : a - b;
+    });
+    for (const id of next.keys()) seen.add(id);
+    if (ids.length > 0) byDepth.push({ depth: level, ids });
+    frontier = [...next.keys()];
+  }
+
+  const flattened = byDepth.flatMap((group) => group.ids);
+  const kept = flattened.slice(0, MAX_LIMIT);
+  const capped: { depth: number; ids: number[] }[] = [];
+  let consumed = 0;
+  for (const group of byDepth) {
+    if (consumed >= kept.length) break;
+    const take = Math.min(group.ids.length, kept.length - consumed);
+    if (take > 0) capped.push({ depth: group.depth, ids: group.ids.slice(0, take) });
+    consumed += take;
+  }
+  const total = seen.size - 1;
+  return {
+    total,
+    byDepth: capped,
+    omitted: total - kept.length,
+    confidence: weakest === 'exact' ? 'exact' : 'heuristic',
+  };
+}
 
 describe('impact (task 3.1)', () => {
   let db: Database.Database;
@@ -259,6 +354,62 @@ describe('impact (task 3.1)', () => {
     expect(report!.directCallers).toEqual([]);
     expect(report!.directCallersTotal).toBe(0);
     expect(report!.transitiveCallers.total).toBe(0);
+  });
+});
+
+describe('impact transitive callers: per-frontier query equivalence', () => {
+  let db: Database.Database;
+  let ids: Record<'a' | 'b' | 'c' | 'd' | 'e', number>;
+
+  beforeEach(() => {
+    db = makeRefDb();
+    const files = ['a', 'b', 'c', 'd', 'e'].map((name) => addFile(db, `src/${name}.ts`));
+    ids = {
+      a: addSymbol(db, files[0]!, 'a'),
+      b: addSymbol(db, files[1]!, 'b'),
+      c: addSymbol(db, files[2]!, 'c'),
+      d: addSymbol(db, files[3]!, 'd'),
+      e: addSymbol(db, files[4]!, 'e'),
+    };
+    // A chain with a cycle, mixed confidence, a non-call kind and a self-reference.
+    addRef(db, files[1]!, ids.a, { name: 'a', fromSymbolId: ids.b, confidence: 'exact' });
+    addRef(db, files[2]!, ids.b, { name: 'b', fromSymbolId: ids.c, confidence: 'heuristic' });
+    addRef(db, files[2]!, ids.a, { name: 'a', fromSymbolId: ids.c, confidence: 'exact' });
+    addRef(db, files[3]!, ids.c, { name: 'c', fromSymbolId: ids.d, confidence: 'heuristic' });
+    addRef(db, files[0]!, ids.d, { name: 'd', fromSymbolId: ids.a, confidence: 'exact' });
+    addRef(db, files[4]!, ids.a, { name: 'a', fromSymbolId: ids.e, confidence: 'exact' });
+    addRef(db, files[4]!, ids.a, {
+      name: 'a',
+      kind: 'reference',
+      fromSymbolId: ids.e,
+      confidence: 'exact',
+    });
+    addRef(db, files[0]!, ids.a, { name: 'a', fromSymbolId: ids.a });
+    addRef(db, files[4]!, ids.a, { name: 'a', fromSymbolId: null });
+  });
+
+  afterEach(() => {
+    db.close();
+  });
+
+  it('matches the former full-table BFS for every symbol', () => {
+    for (const name of ['a', 'b', 'c', 'd', 'e'] as const) {
+      const report = impact(db, name, { depth: 3, includeTests: false })!;
+      const expected = referenceTransitive(db, report.symbol.id, 3);
+      expect({
+        total: report.transitiveCallers.total,
+        byDepth: report.transitiveCallers.byDepth.map((group) => ({
+          depth: group.depth,
+          ids: group.symbols.map((symbol) => symbol.id),
+        })),
+        omitted: report.transitiveCallers.omitted,
+      }).toEqual({
+        total: expected.total,
+        byDepth: expected.byDepth,
+        omitted: expected.omitted,
+      });
+      expect(report.confidence).toBe(expected.confidence);
+    }
   });
 });
 

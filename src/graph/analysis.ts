@@ -180,9 +180,9 @@ function selectSymbolsByIds(
 
 /**
  * Incoming breadth-first walk over call-like `symbol_refs` (not `edges`): refs carry
- * the resolution confidence needed for the weakest-link report. Adjacency is loaded
- * once, symbols are fetched one batch per depth layer, and the seen set makes cycles
- * terminate.
+ * the resolution confidence needed for the weakest-link report. Callers of one BFS
+ * frontier are queried in one batch (through `idx_refs_target`), symbols are fetched
+ * one batch per depth layer, and the seen set makes cycles terminate.
  */
 function transitiveCallers(
   db: Database.Database,
@@ -196,38 +196,7 @@ function transitiveCallers(
   /** Every discovered caller symbol, uncapped, in deterministic depth order. */
   allSymbols: SymbolDef[];
 } {
-  const placeholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
-  const refRows = db
-    .prepare(
-      `SELECT from_symbol_id AS source, target_symbol_id AS target,
-              confidence
-         FROM symbol_refs
-        WHERE from_symbol_id IS NOT NULL
-          AND target_symbol_id IS NOT NULL
-          AND from_symbol_id != target_symbol_id
-          AND kind IN (${placeholders})
-        ORDER BY target_symbol_id ASC, from_symbol_id ASC, id ASC`
-    )
-    .all(...CALL_REFERENCE_KINDS) as {
-    source: number;
-    target: number;
-    confidence: string;
-  }[];
-
-  // target symbol id → (caller symbol id → weakest confidence on that link).
-  const incoming = new Map<number, Map<number, string>>();
-  for (const row of refRows) {
-    let bySource = incoming.get(row.target);
-    if (bySource === undefined) {
-      bySource = new Map();
-      incoming.set(row.target, bySource);
-    }
-    const previous = bySource.get(row.source);
-    bySource.set(
-      row.source,
-      previous === undefined ? row.confidence : weakerConfidence(previous, row.confidence)
-    );
-  }
+  const kindPlaceholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
 
   const byDepth: { depth: number; symbols: SymbolDef[] }[] = [];
   const seen = new Set<number>([start.id]);
@@ -235,6 +204,39 @@ function transitiveCallers(
   let frontier: number[] = [start.id];
 
   for (let level = 1; level <= depth; level++) {
+    const placeholders = frontier.map(() => '?').join(', ');
+    const refRows = db
+      .prepare(
+        `SELECT target_symbol_id AS target, from_symbol_id AS source,
+                confidence
+           FROM symbol_refs
+          WHERE target_symbol_id IN (${placeholders})
+            AND from_symbol_id IS NOT NULL
+            AND from_symbol_id != target_symbol_id
+            AND kind IN (${kindPlaceholders})
+          ORDER BY target_symbol_id ASC, from_symbol_id ASC, id ASC`
+      )
+      .all(...frontier, ...CALL_REFERENCE_KINDS) as {
+      target: number;
+      source: number;
+      confidence: string;
+    }[];
+
+    // target symbol id → (caller symbol id → weakest confidence on that link).
+    const incoming = new Map<number, Map<number, string>>();
+    for (const row of refRows) {
+      let bySource = incoming.get(row.target);
+      if (bySource === undefined) {
+        bySource = new Map();
+        incoming.set(row.target, bySource);
+      }
+      const previous = bySource.get(row.source);
+      bySource.set(
+        row.source,
+        previous === undefined ? row.confidence : weakerConfidence(previous, row.confidence)
+      );
+    }
+
     // One entry per newly discovered caller, carrying the weakest link that reached it.
     const next = new Map<number, string>();
     for (const target of frontier) {
