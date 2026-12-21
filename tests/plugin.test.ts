@@ -78,6 +78,12 @@ describe('Claude Code plugin packaging', () => {
     expect(manifest.version).toBe(VERSION);
     expect(manifest.description.length).toBeGreaterThan(0);
     expect(manifest.author.name.trim().length).toBeGreaterThan(0);
+    // Default-location components must not be re-declared: the manifest merges
+    // an explicit `hooks`/`mcpServers` path with hooks/hooks.json and .mcp.json,
+    // which would register the same handler twice.
+    const undeclared = manifest as unknown as Record<string, unknown>;
+    expect(undeclared.hooks).toBeUndefined();
+    expect(undeclared.mcpServers).toBeUndefined();
   });
 
   it('registers the MCP server with the same pinned npx command as install.ts', () => {

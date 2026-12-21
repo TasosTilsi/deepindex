@@ -8,7 +8,5 @@
   "homepage": "https://github.com/TasosTilsi/deepindex",
   "repository": "https://github.com/TasosTilsi/deepindex",
   "license": "MIT",
-  "keywords": ["code-intelligence", "context", "mcp", "code-graph"],
-  "hooks": "./hooks/hooks.json",
-  "mcpServers": "./.mcp.json"
+  "keywords": ["code-intelligence", "context", "mcp", "code-graph"]
 }

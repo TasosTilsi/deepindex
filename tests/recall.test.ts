@@ -169,16 +169,17 @@ describe('recall: knowledge fusion and budget accounting', () => {
 describe('recall: MCP surface', () => {
   it('lists deepindex_recall as the only default tool', () => {
     const db = initDb(join(mkdtempSync(join(tmpdir(), 'deepindex-recall-mcp-')), 'mcp.db'));
+    const saved = process.env.DEEPINDEX_MCP_TOOLS;
     try {
-      const saved = process.env.DEEPINDEX_MCP_TOOLS;
       delete process.env.DEEPINDEX_MCP_TOOLS;
       const server = createMcpServer(db);
       const names = Object.keys(
         (server as unknown as { _registeredTools: Record<string, unknown> })._registeredTools
       );
       expect(names).toEqual(['deepindex_recall']);
-      if (saved !== undefined) process.env.DEEPINDEX_MCP_TOOLS = saved;
     } finally {
+      if (saved === undefined) delete process.env.DEEPINDEX_MCP_TOOLS;
+      else process.env.DEEPINDEX_MCP_TOOLS = saved;
       db.close();
     }
   });
