@@ -91,17 +91,6 @@ function sameRoot(left: string, right: string): boolean {
  *  build), which the name-set comparison alone cannot detect. */
 const REFERENCES_EXTRACTED_KEY = 'references_extracted_at';
 
-/** Metadata marker: import bindings have been extracted for the store's current file set.
- *  A v9 store written before binding extraction has the table but no marker and no rows, so
- *  the next build must re-parse once to fill it. */
-const IMPORT_BINDINGS_EXTRACTED_KEY = 'import_bindings_extracted_at';
-
-/** Metadata marker: Go `function_declaration` symbols were re-parsed after they changed
- *  kind from `method` to `function`. A v9 store written before that change holds free
- *  functions classified as methods, which the receiver rule would treat as genuine
- *  members, so the next build must re-parse once to correct the stored kinds. */
-const GO_FUNCTION_KIND_REPARSED_KEY = 'go_function_kind_reparsed_at';
-
 /** Reference kinds retained regardless of the final symbol-name set. Must match the
  *  parser's `NON_FILTERABLE_KINDS`: calls and heritage are always useful to resolve. */
 const NON_FILTERABLE_KINDS: ReadonlySet<string> = new Set([
@@ -243,21 +232,6 @@ async function buildGraphLocked(
   if (reparseRequired) {
     console.error(
       'deepindex: the index schema changed — re-parsing every file once so stored classifications match the current code'
-    );
-  } else if (needsImportBindingBackfill(db)) {
-    // A store built before import bindings were recorded has an empty import_bindings
-    // table and no marker. The hash cache would skip every file, so force one pass; the
-    // marker written below makes the following build incremental again.
-    reparseRequired = true;
-    console.error(
-      'deepindex: import bindings are missing — re-parsing every file once so namespace/package calls resolve'
-    );
-  } else if (needsGoFunctionKindReparse(db)) {
-    // A store written before Go functions stopped being classified as methods would keep
-    // those rows forever; the receiver rule would then treat a package function as a member.
-    reparseRequired = true;
-    console.error(
-      'deepindex: Go function kinds changed — re-parsing every file once so receiver calls do not bind package functions'
     );
   } else if (needsGraphFormatReparse(db)) {
     // A store written by another deepindex build (or by pre-marker code that parsed files
@@ -608,13 +582,6 @@ async function buildGraphLocked(
   // still owes, so claiming completion would strand them.
   const buildComplete = files.length > 0 && coverageComplete && failedFiles.size === 0;
   if (buildComplete) markReferencesExtracted(db);
-  // Extraction completed (including the forced backfill pass above): record it so the next
-  // open does not re-parse again.
-  if (buildComplete) markImportBindingsExtracted(db);
-  // The Go kind correction is a one-time re-parse too. Recording it on every populated build
-  // means a fresh store never gets forced through it later, and an upgraded one is left
-  // incremental after its first post-change pass.
-  if (buildComplete) markGoFunctionKindReparsed(db);
   // Stamp the build that wrote the parsed rows. Written only for a fully walked, populated
   // build whose every file parsed: a partial walk or a failed parse must not claim the store
   // is current.
@@ -845,52 +812,6 @@ function markReferencesExtracted(db: Database.Database): void {
   }
 }
 
-/** Whether a store needs the one-time import-binding backfill: it has files but no marker
- *  recording that extraction ran. The marker — not the row count — is authoritative: an
- *  interrupted backfill can leave some rows behind, and a repository with no namespace
- *  imports legitimately keeps the table empty. A fresh store has no files yet, so nothing
- *  is forced. */
-function needsImportBindingBackfill(db: Database.Database): boolean {
-  try {
-    if (
-      db.prepare('SELECT value FROM metadata WHERE key = ?').get(IMPORT_BINDINGS_EXTRACTED_KEY)
-    ) {
-      return false;
-    }
-  } catch {
-    // No metadata table: no marker can be read, so treat it as absent.
-  }
-  const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
-  return files.c > 0;
-}
-
-/** Record that import bindings were extracted. Best-effort, like the reference marker. */
-function markImportBindingsExtracted(db: Database.Database): void {
-  try {
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
-      IMPORT_BINDINGS_EXTRACTED_KEY,
-      String(Date.now())
-    );
-  } catch {
-    // no metadata table: nothing to mark
-  }
-}
-
-/** Whether a populated store predates the Go function-kind correction. The marker, not the
- *  stored kinds, is authoritative: a repository legitimately may have no Go file at all.
- *  A fresh store has no files yet, so nothing is forced. */
-function needsGoFunctionKindReparse(db: Database.Database): boolean {
-  try {
-    if (db.prepare('SELECT value FROM metadata WHERE key = ?').get(GO_FUNCTION_KIND_REPARSED_KEY)) {
-      return false;
-    }
-  } catch {
-    // No metadata table: no marker can be read, so treat it as absent.
-  }
-  const files = db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number };
-  return files.c > 0;
-}
-
 /** Whether a populated store was written by a different build than this one. The `graph_format`
  *  marker carries the schema version and the time it was written; a missing/mismatched marker,
  *  or a file parsed after it, means some other binary wrote rows this parser cannot trust. */
@@ -914,17 +835,6 @@ function markGraphFormat(db: Database.Database): void {
   setGraphFormat(db, Math.max(Date.now(), maxParsed.max ?? 0));
 }
 
-/** Record that Go symbols were re-parsed after the function/method kind split. */
-function markGoFunctionKindReparsed(db: Database.Database): void {
-  try {
-    db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
-      GO_FUNCTION_KIND_REPARSED_KEY,
-      String(Date.now())
-    );
-  } catch {
-    // no metadata table: nothing to mark
-  }
-}
 
 function buildFileLevelEdges(db: Database.Database): void {
   db.exec('DELETE FROM edges');

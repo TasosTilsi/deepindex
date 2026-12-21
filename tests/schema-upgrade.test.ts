@@ -218,7 +218,7 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
-  it('forces one re-parse when a v9 store predates import binding extraction', async () => {
+  it('forces one re-parse when the graph format marker is missing and bindings are empty', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
     const dbPath = join(repo, '.deepindex.db');
     try {
@@ -235,11 +235,9 @@ describe('upgrading a store written by an older deepindex', () => {
       const written = initDb(dbPath);
       await buildGraph(written, repo);
       // Simulate a store whose build predated import-binding extraction: the table is
-      // empty and no backfill marker exists yet, without a schema version to signal it.
+      // empty and no graph_format marker vouches for the parsed rows.
       written.exec('DELETE FROM import_bindings');
-      written
-        .prepare("DELETE FROM metadata WHERE key = 'import_bindings_extracted_at'")
-        .run();
+      written.prepare("DELETE FROM metadata WHERE key = 'graph_format'").run();
       expect(written.pragma('user_version', { simple: true })).toBe(12);
       written.close();
 
@@ -261,7 +259,7 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
-  it('forces one re-parse when a v9 store predates the Go function-kind change', async () => {
+  it('forces one re-parse when a populated store has no graph format marker', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
     const dbPath = join(repo, '.deepindex.db');
     try {
@@ -278,9 +276,7 @@ describe('upgrading a store written by an older deepindex', () => {
       written
         .prepare("UPDATE symbols SET kind = 'method' WHERE name = 'Run'")
         .run();
-      written
-        .prepare("DELETE FROM metadata WHERE key = 'go_function_kind_reparsed_at'")
-        .run();
+      written.prepare("DELETE FROM metadata WHERE key = 'graph_format'").run();
       expect(written.pragma('user_version', { simple: true })).toBe(12);
       written.close();
 
@@ -305,7 +301,7 @@ describe('upgrading a store written by an older deepindex', () => {
     }
   });
 
-  it('re-parses when the backfill marker is absent even though some bindings exist', async () => {
+  it('re-parses when the graph format marker is absent even though some bindings exist', async () => {
     const repo = mkdtempSync(join(tmpdir(), 'deepindex-upgrade-'));
     const dbPath = join(repo, '.deepindex.db');
     try {
@@ -322,9 +318,9 @@ describe('upgrading a store written by an older deepindex', () => {
         (db.prepare('SELECT COUNT(*) AS c FROM import_bindings').get() as { c: number }).c;
       expect(rows(written)).toBeGreaterThan(0);
 
-      // An interrupted backfill can leave rows behind. The marker, not the row count, is the
-      // completion signal, so the next build must re-parse even with rows present.
-      written.prepare("DELETE FROM metadata WHERE key = 'import_bindings_extracted_at'").run();
+      // An interrupted build can leave rows behind. The graph_format marker, not the row
+      // count, is the completion signal, so the next build must re-parse even with rows present.
+      written.prepare("DELETE FROM metadata WHERE key = 'graph_format'").run();
       written.close();
 
       const reopened = initDb(dbPath);
@@ -353,10 +349,11 @@ describe('upgrading a store written by an older deepindex', () => {
       const db = initDb(join(repo, '.deepindex.db'));
       await buildGraph(db, repo);
       await buildGraph(db, repo);
-      // The marker records that extraction ran, so an unchanged store must not re-parse even
-      // though the import introduces only a named proof, not a namespace alias.
+      // The graph_format marker records that this build wrote the parsed rows, so an
+      // unchanged store must not re-parse even though the import introduces only a named
+      // proof, not a namespace alias.
       const marker = db
-        .prepare("SELECT value FROM metadata WHERE key = 'import_bindings_extracted_at'")
+        .prepare("SELECT value FROM metadata WHERE key = 'graph_format'")
         .get();
       expect(marker).toBeDefined();
       const rows = db
