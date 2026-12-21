@@ -4,10 +4,12 @@
 
 import type Database from 'better-sqlite3';
 import {
+  fetchCommitDetail,
   fromTopLevelPaths,
   git,
   gitTopLevel,
   headSha,
+  walkCommitHeaders,
   walkCommits,
   type CommitRecord,
   type GitRunner,
@@ -159,7 +161,7 @@ function rebaseChangedPaths(commits: CommitRecord[], repoRoot: string): void {
 }
 
 /** Commits after a given sha (oldest-first list). Falls back to all if sha not found. */
-function commitsAfter(commits: CommitRecord[], sha: string | null): CommitRecord[] {
+function commitsAfter<T extends { sha: string }>(commits: T[], sha: string | null): T[] {
   if (!sha) return commits;
   for (let i = 0; i < commits.length; i++) {
     if (commits[i]!.sha === sha) return commits.slice(i + 1);
@@ -231,13 +233,16 @@ export function gitSync(
   const lastSha = readLastSha(db);
   if (head !== '' && lastSha !== null && head === lastSha) return ZERO_RESULT;
 
-  const all = walkCommits(repoRoot, run);
-  // Filter first: only the commits that will be processed need their paths rebased.
-  const newCommits = commitsAfter(all, lastSha);
-  rebaseChangedPaths(newCommits, repoRoot);
-  if (newCommits.length === 0) {
+  // List headers first (one subprocess), then fetch detail only for the commits
+  // this sync will actually process.
+  const all = walkCommitHeaders(repoRoot, run);
+  const newHeaders = commitsAfter(all, lastSha);
+  if (newHeaders.length === 0) {
     return ZERO_RESULT;
   }
+  const newCommits = newHeaders.map((header) => fetchCommitDetail(repoRoot, header, run));
+  // Only the commits that will be processed need their paths rebased.
+  rebaseChangedPaths(newCommits, repoRoot);
   const tx = db.transaction(() => {
     const r = processCommits(db, newCommits);
     writeLastSha(db, newCommits[newCommits.length - 1]!.sha);

@@ -4,11 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   walkCommits,
+  walkCommitHeaders,
+  fetchCommitDetail,
   fetchDiff,
   fetchFilesChanged,
   batchCommits,
   fromTopLevelPaths,
   topLevelPrefix,
+  git,
 } from '../src/git/walker.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 
@@ -80,6 +83,27 @@ describe('git walker', () => {
     expect(batches.length).toBe(1);
     expect(batches[0].length).toBe(commits.length);
     expect(batchCommits([], 10)).toEqual([]);
+  });
+
+  it('header-only listing runs one git log and never diff/show', () => {
+    const calls: string[][] = [];
+    const headers = walkCommitHeaders(FIXTURE, (root, args) => {
+      calls.push(args);
+      return git(root, args);
+    });
+    expect(headers.length).toBeGreaterThanOrEqual(4);
+    expect(headers[0]!.message).toContain('initial project scaffold');
+    expect(headers[0]!.parentSha).toBeNull();
+    expect(calls).toHaveLength(1);
+    expect(calls[0]![0]).toBe('log');
+  });
+
+  it('fetchCommitDetail adds diff and files to one header', () => {
+    const header = walkCommitHeaders(FIXTURE).find((c) => c.message.includes('div'))!;
+    const detail = fetchCommitDetail(FIXTURE, header);
+    expect(detail.sha).toBe(header.sha);
+    expect(detail.diff.length).toBeGreaterThan(0);
+    expect(detail.filesChanged).toContain('src/div.ts');
   });
 });
 

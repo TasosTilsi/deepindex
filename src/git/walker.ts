@@ -21,6 +21,9 @@ export interface CommitRecord {
   parentSha: string | null;
 }
 
+/** Commit metadata from the single `git log` listing, before any per-commit fetch. */
+export type CommitHeader = Omit<CommitRecord, 'diff' | 'filesChanged' | 'insertions' | 'deletions'>;
+
 /** Runs one git command; injectable so tests can observe or replace invocations. */
 export type GitRunner = (repoRoot: string, args: string[]) => string;
 
@@ -183,33 +186,56 @@ function parseLog(raw: string): Array<{
   return out;
 }
 
-/** Walk all non-merge commits oldest-first. */
-export function walkCommits(repoRoot: string, run: GitRunner = git): CommitRecord[] {
+/**
+ * Header-only history listing: one `git log` call, oldest-first, merges skipped.
+ *
+ * Callers that only append new commits (`gitSync`) use this to decide which
+ * commits need their diff and file list fetched, instead of paying two
+ * subprocesses per commit for the whole history.
+ */
+export function walkCommitHeaders(repoRoot: string, run: GitRunner = git): CommitHeader[] {
   const raw = run(repoRoot, [
     'log',
     '--reverse',
     '--format=%H%x1f%an%x1f%aI%x1f%cI%x1f%P%x1f%s%x1e',
     'HEAD',
   ]);
-  const commits = parseLog(raw);
-  const records: CommitRecord[] = [];
-  for (const c of commits) {
+  const headers: CommitHeader[] = [];
+  for (const c of parseLog(raw)) {
     if (c.message.startsWith('Merge ')) continue;
-    records.push({
+    headers.push({
       sha: c.sha,
       shortSha: c.sha.slice(0, 7),
       author: c.author,
       authorDate: c.authorDate,
       committerDate: c.committerDate,
       message: c.message,
-      diff: fetchDiff(repoRoot, c.sha, c.parentSha, run),
-      filesChanged: fetchFilesChanged(repoRoot, c.sha, c.parentSha, run),
-      insertions: 0,
-      deletions: 0,
       parentSha: c.parentSha,
     });
   }
-  return records;
+  return headers;
+}
+
+/** Fetch the diff and changed-file list for one commit. */
+export function fetchCommitDetail(
+  repoRoot: string,
+  header: CommitHeader,
+  run: GitRunner = git
+): CommitRecord {
+  return {
+    ...header,
+    diff: fetchDiff(repoRoot, header.sha, header.parentSha, run),
+    filesChanged: fetchFilesChanged(repoRoot, header.sha, header.parentSha, run),
+    insertions: 0,
+    deletions: 0,
+  };
+}
+
+/** Walk all non-merge commits oldest-first, with every commit's full detail. */
+export function walkCommits(repoRoot: string, run: GitRunner = git): CommitRecord[] {
+  return walkCommitHeaders(repoRoot, run).map((header) =>
+    fetchCommitDetail(repoRoot, header, run)
+  );
 }
 
 /** Diff vs first parent, truncated to DIFF_MAX_CHARS; initial commit uses --stat. */

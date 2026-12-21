@@ -1,11 +1,12 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { gitIndex, gitSync, deriveCommitType } from '../src/git/indexer.js';
+import { git } from '../src/git/walker.js';
 import { entityId } from '../src/git/extract.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 import type Database from 'better-sqlite3';
@@ -94,6 +95,38 @@ describe('git indexer', () => {
       relationshipsWritten: 0,
     });
     expect(calls).toEqual([['rev-parse', 'HEAD']]);
+  });
+
+  it('gitSync fetches detail only for commits after the cursor', () => {
+    const repo = createGitFixture();
+    const db2 = initDb(join(tmpDir, 'detail.db'));
+    try {
+      gitIndex(db2, repo);
+      writeFileSync(join(repo, 'src', 'later.ts'), 'export const later = 1;\n');
+      execFileSync('git', ['add', '-A'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'feat: add later'], { cwd: repo });
+      const newSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: repo,
+        encoding: 'utf8',
+      }).trim();
+
+      const calls: string[][] = [];
+      const r = gitSync(db2, repo, {
+        runGit: (root, args) => {
+          calls.push(args);
+          return git(root, args);
+        },
+      });
+
+      expect(r.commitsProcessed).toBe(1);
+      const detailCalls = calls.filter((args) => args[0] === 'diff' || args[0] === 'show');
+      expect(detailCalls.length).toBeGreaterThan(0);
+      for (const args of detailCalls) expect(args).toContain(newSha);
+      expect(calls.filter((args) => args[0] === 'show')).toHaveLength(0);
+    } finally {
+      db2.close();
+      rmSync(repo, { recursive: true, force: true });
+    }
   });
 
   it('gitSync auto-inits on a fresh DB (no cursor)', () => {
