@@ -13,14 +13,12 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { initDb } from '../src/graph/db.js';
 import { createMcpServer } from '../src/mcp/server.js';
+// The same measurement function every shipped surface reports through.
+import { tokenCost as tokens } from '../src/explain.js';
 import { findSymbol, explainSymbol, recallTool } from '../src/mcp/tools.js';
 
 const RUNS = Number(process.argv[4] ?? 4);
 const tasks = Number(process.env.MEASURE_TASKS ?? 3);
-
-function tokens(value: unknown): number {
-  return Math.ceil(JSON.stringify(value).length / 4);
-}
 
 function median(values: number[]): number {
   const sorted = [...values].sort((left, right) => left - right);

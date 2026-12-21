@@ -54,6 +54,9 @@ describe('multi-harness install', () => {
     const src = readFileSync(pluginPath, 'utf8');
     expect(src).toContain('@opencode-ai/plugin');
     expect(src).toContain('session.created');
+    // 0.4.0: the per-tool-call capture hook is retired for OpenCode too.
+    expect(src).not.toContain('post-tool-use');
+    expect(src).not.toContain('file.edited');
   });
 
   it('installHarness dispatches to the right installer', () => {

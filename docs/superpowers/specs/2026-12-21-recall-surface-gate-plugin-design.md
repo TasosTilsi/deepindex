@@ -87,10 +87,11 @@ Response sections, in order, each omitted when empty:
 6. `fallback` - only when `confidence` is below the configured floor: one sentence naming
    what was searched and that native search is the next step.
 
-Implementation reuses the existing composite builder behind `explain_symbol`. The delta is a
-task-scoped entry point rather than a symbol-scoped one, plus knowledge fusion. If reuse
-proves awkward, the acceptable fallback is a thin wrapper that calls the existing builder and
-appends knowledge.
+Implementation reuses `explain_symbol`'s budgeting measurement rather than forking it:
+`tokenCost` lives in `explain.ts` and `recall` imports it, and the measurement harness does the
+same. The delta is a task-scoped entry point, knowledge fusion, and an ordered last-to-first
+drop; `explain`'s allocator distributes proportionally, so section fitting is knowingly not
+shared (the ordered drop is a spec requirement and has its own boundary test).
 
 ### 2. Surface flip
 
@@ -207,7 +208,7 @@ Each phase is independently revertable.
 | The nudge arrives after the grep already ran | Skill and prompt-time line establish the entry point; compliance is measured so the claim stays checkable |
 | One listed tool hides a capability | `DEEPINDEX_MCP_TOOLS=all` restores the menu; `recall`'s `fallback` text names it |
 | Rebase conflict with #26 | This work touches MCP registration, `src/hooks/*`, `src/install.ts`, and adds `plugin/`; it never touches resolver or schema |
-| Budget accounting drifts from the existing composite tool | `recall` imports `explain`'s exported `tokenCost`; the parity test imports that same function, so a change in the formula fails recall's tests. The two surfaces return different payloads by design, so identical token counts across them are not a goal |
+| Budget accounting drifts from the existing composite tool | `recall` and the measurement harness import `explain`'s exported `tokenCost`, so there is one formula for every surface. The two surfaces return different payloads by design, so identical token counts across them are not a goal |
 
 ## Release notes for 0.4.0
 
@@ -233,8 +234,9 @@ Each phase is independently revertable.
 ## Implementation notes (recorded after landing, 2026-12-21)
 
 - Budget accounting reuses `explain`'s measurement: `tokenCost` is exported from `explain.ts` and
-  imported by `recall.ts`, and the parity test imports that same function rather than re-deriving
-  the formula, so a change in `explain` breaks the recall test. Sections drop last-to-first as
+  imported by `recall.ts` and by `scripts/measure-recall.ts`, so there is one formula in the
+  codebase and a change to it is inherited by every surface by construction. Sections drop
+  last-to-first as
   specified here (knowledge, paths, source, symbols), not proportionally; a boundary test walks
   each drop in order.
 - `fallback` is gated on a configured floor: `confidenceFloor` (`minConfidence` on the MCP tool),
@@ -250,5 +252,5 @@ Each phase is independently revertable.
   `hooks`/`mcpServers` path with the default-location files, which would run every handler
   twice. Both files load from their default locations.
 - Measurement is recorded in `docs/release/0.4.0-recall-measurement.md`. It covers the
-  `tools/list` payload (2,066 → 182 tokens) and scripted MCP arm-A/arm-B runs on three
+  `tools/list` payload (2,109 → 226 tokens) and scripted MCP arm-A/arm-B runs on three
   repositories. Live-agent gate compliance remains unmeasured and is named as such there.

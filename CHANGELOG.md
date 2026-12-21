@@ -81,8 +81,8 @@ substantially faster. Also ships the post-0.3.4 fixes (#3–#17), the pre-releas
 matched symbols with verbatim line-numbered source, the call paths between them, blast radius
 and affected tests, and the decisions, bug fixes, patterns and requirements tied to them. The
 previous tool set remains available with `DEEPINDEX_MCP_TOOLS=all`; a comma-separated list
-restores only the named tools. The 14-tool `tools/list` payload costs about 2,066 tokens; the
-default one-tool payload about 182 (measured, `scripts/measure-recall.ts`).
+restores only the named tools. The 14-tool `tools/list` payload costs about 2,109 tokens; the
+default one-tool payload about 226 (measured, `scripts/measure-recall.ts`).
 
 **Claude Code gate.** A `PreToolUse` hook now adds a one-line note when a Grep, Glob or
 grep-like Bash call (`grep`, `rg`, `find`, `fd`) could have been answered by
