@@ -5,10 +5,11 @@
 import type Database from 'better-sqlite3';
 import {
   fetchCommitDetail,
-  fromTopLevelPaths,
   git,
   gitTopLevel,
   headSha,
+  rebaseTopLevelPaths,
+  topLevelPrefix,
   walkCommitHeaders,
   walkCommits,
   type CommitRecord,
@@ -155,8 +156,9 @@ function writeLastSha(db: Database.Database, sha: string): void {
 function rebaseChangedPaths(commits: CommitRecord[], repoRoot: string): void {
   const topLevel = gitTopLevel(repoRoot);
   if (!topLevel) return;
+  const prefix = topLevelPrefix(topLevel, repoRoot);
   for (const commit of commits) {
-    commit.filesChanged = fromTopLevelPaths(topLevel, repoRoot, commit.filesChanged);
+    commit.filesChanged = rebaseTopLevelPaths(prefix, commit.filesChanged);
   }
 }
 

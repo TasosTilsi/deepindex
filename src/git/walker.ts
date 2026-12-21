@@ -106,42 +106,33 @@ export function toTopLevelPath(
 }
 
 /**
- * Convert a top-level-relative git path into the `repoRoot`-relative form the
- * store uses, or null when the path lies outside the indexed root.
- *
- * `git diff --name-only` reports changed files relative to the work-tree top
- * level even when run from a subdirectory. A store indexed at `packages/foo`
- * therefore has to rebase `packages/foo/src/a.ts` to `src/a.ts` before the
- * commit_files join can match `files.path`; a commit touching only files
- * outside the indexed root correctly yields no path.
+ * Rebase top-level-relative paths onto the indexed root using a prefix from
+ * `topLevelPrefix`: `null` drops every path (outside the work tree), `''` keeps
+ * them as-is, and a non-empty prefix filters/rebases, dropping paths outside the
+ * indexed root (including the `packages/foo2` prefix trap) rather than mis-joining.
  */
-export function fromTopLevelPath(
-  topLevel: string,
-  repoRoot: string,
-  path: string
-): string | null {
-  const prefix = topLevelPrefix(topLevel, repoRoot);
-  if (prefix === null) return null;
-  if (prefix === '') return path;
-  return path.startsWith(prefix) ? path.slice(prefix.length) : null;
+export function rebaseTopLevelPaths(
+  prefix: string | null,
+  paths: readonly string[]
+): string[] {
+  if (prefix === null) return [];
+  if (prefix === '') return [...paths];
+  return paths
+    .filter((path) => path.startsWith(prefix))
+    .map((path) => path.slice(prefix.length));
 }
 
 /**
- * Batch form of `fromTopLevelPath`: resolves the top-level→repoRoot relation
- * once, then filters/rebases every path. Paths outside the indexed root (and
- * the `packages/foo2` prefix trap) are dropped rather than mis-joined.
+ * Batch form of the rebase: resolves the top-level→repoRoot relation once, then
+ * filters/rebases every path. A caller rebasing many commits should compute the
+ * prefix once and call {@link rebaseTopLevelPaths} to avoid two realpaths per call.
  */
 export function fromTopLevelPaths(
   topLevel: string,
   repoRoot: string,
   paths: readonly string[]
 ): string[] {
-  const prefix = topLevelPrefix(topLevel, repoRoot);
-  if (prefix === null) return [];
-  if (prefix === '') return [...paths];
-  return paths
-    .filter((path) => path.startsWith(prefix))
-    .map((path) => path.slice(prefix.length));
+  return rebaseTopLevelPaths(topLevelPrefix(topLevel, repoRoot), paths);
 }
 
 /** Parse `git log` porcelain output into raw commit fields. */
