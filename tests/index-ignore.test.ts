@@ -79,6 +79,21 @@ describe('index ignore set', () => {
     }
   });
 
+  it('skips deepindex state and backup directories by default', async () => {
+    const dir = makeRepo();
+    try {
+      seed(dir, '.deepindex');
+      writeFileSync(join(dir, '.deepindex', 'session-abc.md'), '# session\n');
+      seed(dir, '.deepindex-backup/pkg');
+      const paths = await indexedPaths(dir);
+      expect(paths).toContain('src/keep.ts');
+      expect(paths.some((p) => p.startsWith('.deepindex/'))).toBe(false);
+      expect(paths.some((p) => p.startsWith('.deepindex-backup/'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('honours [index] ignore from .deepindex.toml', async () => {
     const control = makeRepo();
     const configured = makeRepo();

@@ -27,6 +27,10 @@ const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
   '.opencode',
   '.windsurf',
   '.next',
+  // DeepIndex's own state (session notes, backups): not source, and a backup can hold a
+  // copy of every indexed file (issue #27, H1).
+  '.deepindex',
+  '.deepindex-backup',
   'out',
   'target',
   '__pycache__',
