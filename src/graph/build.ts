@@ -551,8 +551,11 @@ export async function buildGraph(
 
   // Resolution rewrites stored confidence. During an incomplete walk after a schema upgrade,
   // local bindings have not been refilled for the files the walk missed, so resolving would
-  // claim false confidence and edge rebuilds would persist it. Leave refs and edges untouched;
-  // the retry after a complete walk resolves them.
+  // claim false confidence and edge rebuilds would persist it. Skip resolution and edge
+  // rebuilds for this build: files parsed this pass already had their refs replaced (and their
+  // edges cascade-deleted), files the walk missed keep their previous rows, and the retry
+  // after a complete walk resolves everything. The store is deliberately left in that
+  // partially-refreshed state rather than claiming a resolved graph.
   const resolutionAuthoritative = !(reparseRequired && !coverageComplete);
   if (resolutionAuthoritative) {
     // Build edges: for each import that resolved, link source file's first symbol
