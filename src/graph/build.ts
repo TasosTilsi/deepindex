@@ -50,14 +50,27 @@ export interface BuildOptions {
 export class RootMismatchError extends Error {
   constructor(
     readonly builtFor: string,
-    readonly target: string
+    readonly target: string,
+    readonly reason: 'different-root' | 'empty-target' = 'different-root'
   ) {
     super(
-      `this database was built for ${builtFor}; refusing to index ${target}. ` +
-        `Use a separate --db, or re-run with --rebuild to reset the store for the new root.`
+      reason === 'empty-target'
+        ? `this database was built for ${builtFor}; refusing to reset it for ${target} ` +
+            `because that root has no indexable files. Use a separate --db, or retry once ` +
+            `the target root is populated.`
+        : `this database was built for ${builtFor}; refusing to index ${target}. ` +
+            `Use a separate --db, or re-run with --rebuild to reset the store for the new root.`
     );
     this.name = 'RootMismatchError';
   }
+}
+
+/** Same path after normalization; Windows paths are case-insensitive. Deliberately no
+ *  realpath(): the stored root is a path the caller selected, not a symlink-resolved one. */
+function sameRoot(left: string, right: string): boolean {
+  const a = resolve(left);
+  const b = resolve(right);
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;
 }
 
 /** Metadata marker: references have been extracted for the store's current file set. Its
@@ -100,16 +113,23 @@ export async function buildGraph(
   const start = Date.now();
   const absRoot = resolve(repoPath);
   const storedRoot = getRepoRoot(db);
-  if (storedRoot !== null && storedRoot !== absRoot) {
+  const rootChanged = storedRoot !== null && !sameRoot(storedRoot, absRoot);
+  // Walk BEFORE touching the store: a --rebuild pointed at an empty, wrong, or transiently
+  // unreadable directory must not wipe the old index before discovering there is nothing to
+  // index. The walk is read-only, so a refusal leaves every table untouched.
+  const files = walk(absRoot, ignoredDirs(repoPath));
+  if (rootChanged) {
     const { n } = db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number };
     if (n > 0) {
-      if (!opts.force) throw new RootMismatchError(storedRoot, absRoot);
+      if (files.length === 0) {
+        throw new RootMismatchError(storedRoot!, absRoot, 'empty-target');
+      }
+      if (!opts.force) throw new RootMismatchError(storedRoot!, absRoot);
       resetStore(db);
     }
   }
   // Remember the indexed root so history/explain/serve work from any cwd.
   setRepoRoot(db, absRoot);
-  const files = walk(absRoot, ignoredDirs(repoPath));
 
   // Snapshot the symbol-name set BEFORE pruning. A definition that disappears only because its
   // file was deleted must still count as a name-set change; otherwise unchanged files would keep

@@ -141,6 +141,65 @@ describe('root switch guard', { timeout: 30_000 }, () => {
     }
   });
 
+  it('--rebuild at an empty root leaves the store byte-identical', async () => {
+    const db = initDb(join(dir, 'empty-target.db'));
+    try {
+      await buildGraph(db, rootA);
+      const empty = join(dir, 'empty-target');
+      mkdirSync(empty);
+      const before = db.serialize();
+      let error: unknown;
+      try {
+        await buildGraph(db, empty, { force: true });
+      } catch (err) {
+        error = err;
+      }
+      expect(db.serialize().equals(before)).toBe(true);
+      expect(error).toBeInstanceOf(RootMismatchError);
+      expect((error as Error).message).toContain('no indexable files');
+      expect(getRepoRoot(db)).toBe(resolve(rootA));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('cli index --rebuild at an empty root exits 2 and leaves the store intact', async () => {
+    const dbPath = join(dir, 'cli-empty.db');
+    const empty = join(dir, 'cli-empty');
+    mkdirSync(empty);
+    const seed = initDb(dbPath);
+    try {
+      await buildGraph(seed, rootA);
+    } finally {
+      seed.close();
+    }
+    const r = await runCli(['index', empty, '--db', dbPath, '--rebuild'], dir);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('no indexable files');
+    const db = initDb(dbPath);
+    try {
+      expect(getRepoRoot(db)).toBe(resolve(rootA));
+      const paths = (
+        db.prepare('SELECT path FROM files ORDER BY path').all() as { path: string }[]
+      ).map((row) => row.path);
+      expect(paths).toEqual(['a.ts', 'pkg/b.ts']);
+    } finally {
+      db.close();
+    }
+  });
+
+  it('treats a non-normalized stored root as the same root', async () => {
+    const db = initDb(join(dir, 'normalized.db'));
+    try {
+      await buildGraph(db, rootA);
+      db.prepare("UPDATE metadata SET value = ? WHERE key = 'repo_root'").run(`${rootA}/./`);
+      await expect(buildGraph(db, rootA)).resolves.toBeDefined();
+      expect(getRepoRoot(db)).toBe(resolve(rootA));
+    } finally {
+      db.close();
+    }
+  });
+
   it('cli index --rebuild switches roots and exits 0', async () => {
     const dbPath = join(dir, 'cli-reset.db');
     const seed = initDb(dbPath);
