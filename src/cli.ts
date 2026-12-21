@@ -137,7 +137,10 @@ program
     console.log(`indexing ${repoPath} ...`);
     const db = initDb(dbPath);
     try {
-      const stats = await buildGraph(db, repoPath, { force: opts.rebuild });
+      const stats = await buildGraph(db, repoPath, {
+        force: opts.rebuild,
+        resetOnRootChange: opts.rebuild,
+      });
       // Also index git history into the knowledge graph (entities, backlinks).
       // Non-fatal: symbol indexing succeeds even if the repo isn't a git repo.
       // DI-07: degrade LOUDLY — a silently missing knowledge graph reads as a

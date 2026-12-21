@@ -121,7 +121,7 @@ describe('root switch guard', { timeout: 30_000 }, () => {
       ).run();
       db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES ('sentinel', '1')").run();
 
-      const stats = await buildGraph(db, rootB, { force: true });
+      const stats = await buildGraph(db, rootB, { resetOnRootChange: true });
 
       expect(stats.fileCount).toBeGreaterThan(0);
       expect(getRepoRoot(db)).toBe(resolve(rootB));
@@ -150,7 +150,7 @@ describe('root switch guard', { timeout: 30_000 }, () => {
       const before = db.serialize();
       let error: unknown;
       try {
-        await buildGraph(db, empty, { force: true });
+        await buildGraph(db, empty, { force: true, resetOnRootChange: true });
       } catch (err) {
         error = err;
       }
@@ -194,6 +194,41 @@ describe('root switch guard', { timeout: 30_000 }, () => {
       await buildGraph(db, rootA);
       db.prepare("UPDATE metadata SET value = ? WHERE key = 'repo_root'").run(`${rootA}/./`);
       await expect(buildGraph(db, rootA)).resolves.toBeDefined();
+      expect(getRepoRoot(db)).toBe(resolve(rootA));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('force alone at a different root refuses and leaves the store intact', async () => {
+    const db = initDb(join(dir, 'force-only.db'));
+    try {
+      await buildGraph(db, rootA);
+      const before = db.serialize();
+      let error: unknown;
+      try {
+        await buildGraph(db, rootB, { force: true });
+      } catch (err) {
+        error = err;
+      }
+      expect(db.serialize().equals(before)).toBe(true);
+      expect(error).toBeInstanceOf(RootMismatchError);
+      expect((error as Error).message).toBe(refusal(rootB));
+      expect(getRepoRoot(db)).toBe(resolve(rootA));
+    } finally {
+      db.close();
+    }
+  });
+
+  it('same-root force still re-parses instead of resetting', async () => {
+    const db = initDb(join(dir, 'same-root.db'));
+    try {
+      await buildGraph(db, rootA);
+      const stats = await buildGraph(db, rootA, {
+        force: true,
+        resetOnRootChange: true,
+      });
+      expect(stats.fileCount).toBeGreaterThan(0);
       expect(getRepoRoot(db)).toBe(resolve(rootA));
     } finally {
       db.close();

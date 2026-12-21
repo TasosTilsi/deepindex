@@ -41,7 +41,11 @@ export interface BuildStats {
 }
 
 export interface BuildOptions {
+  /** Re-parse every file, bypassing the hash cache. Same-root `--rebuild` semantics. */
   force?: boolean;
+  /** Allow resetting a store built for a different root. Deliberately separate from `force`:
+   *  a library caller passing only `force` must not destroy another root's store. */
+  resetOnRootChange?: boolean;
 }
 
 /** The store already holds files from a different root. Indexing would either delete them
@@ -124,7 +128,9 @@ export async function buildGraph(
       if (files.length === 0) {
         throw new RootMismatchError(storedRoot!, absRoot, 'empty-target');
       }
-      if (!opts.force) throw new RootMismatchError(storedRoot!, absRoot);
+      if (opts.resetOnRootChange !== true) {
+        throw new RootMismatchError(storedRoot!, absRoot);
+      }
       resetStore(db);
     }
   }
