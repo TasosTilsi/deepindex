@@ -607,10 +607,7 @@ export interface FindCyclesOptions {
  * Each cycle is canonicalised by sorting its paths, and cycles are ordered by that
  * sorted path list.
  */
-export function findCycles(
-  db: Database.Database,
-  opts: FindCyclesOptions = {}
-): CycleReport[] {
+function collectCycles(db: Database.Database): CycleReport[] {
   const files = db
     .prepare('SELECT id, path FROM files ORDER BY id ASC')
     .all() as { id: number; path: string }[];
@@ -703,11 +700,28 @@ export function findCycles(
     const right = b.files.join('\u0000');
     return left < right ? -1 : left > right ? 1 : 0;
   });
-  // `limit` bounds the page, not the total list: slicing the full sorted list
-  // lets `offset` page past the 200-cycle boundary instead of losing cycles.
+  return cycles;
+}
+
+/** Cycles plus the true total before paging, so callers can say "showing X of Y".
+ *  `limit` bounds the page, not the total list: slicing the full sorted list
+ *  lets `offset` page past the 200-cycle boundary instead of losing cycles. */
+export function findCyclesPage(
+  db: Database.Database,
+  opts: FindCyclesOptions = {}
+): { cycles: CycleReport[]; total: number } {
+  const cycles = collectCycles(db);
   const limit = normalizeLimit(opts.limit);
   const offset = normalizeOffset(opts.offset);
-  return cycles.slice(offset, offset + limit);
+  return { cycles: cycles.slice(offset, offset + limit), total: cycles.length };
+}
+
+/** Array-returning form kept for existing callers. */
+export function findCycles(
+  db: Database.Database,
+  opts: FindCyclesOptions = {}
+): CycleReport[] {
+  return findCyclesPage(db, opts).cycles;
 }
 
 // ---------------------------------------------------------------------------

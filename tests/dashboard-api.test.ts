@@ -337,6 +337,31 @@ describe('dashboard api', () => {
     }
   });
 
+  it('apiArchitecture reports the true cycle total when the page is capped', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-cycles-'));
+    const cycleDb = initDb(join(dir, 'cycles.db'));
+    try {
+      const insertFile = cycleDb.prepare(
+        'INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES (?, ?, 0, 0, ?, 0)'
+      );
+      const insertImport = cycleDb.prepare(
+        'INSERT INTO imports (file_id, source, resolved_file_id, resolved, external) VALUES (?, ?, ?, 1, 0)'
+      );
+      for (let i = 0; i < 21; i++) {
+        const a = insertFile.run(`a${i}.ts`, `h${i}`, 'typescript').lastInsertRowid as number;
+        const b = insertFile.run(`b${i}.ts`, `h${i}`, 'typescript').lastInsertRowid as number;
+        insertImport.run(a, './b', b);
+        insertImport.run(b, './a', a);
+      }
+      const r = apiArchitecture(cycleDb);
+      expect(r.cycles).toHaveLength(20);
+      expect(r.cyclesTotal).toBe(21);
+    } finally {
+      cycleDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('apiHotspots returns a bounded, scored page', () => {
     const r = apiHotspots(db, 3);
     expect(r.total).toBeGreaterThan(0);

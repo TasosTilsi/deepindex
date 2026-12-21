@@ -73,7 +73,11 @@ export default function Architecture({ qs }: Props) {
             <section className="card">
               <div className="card-title">
                 <h2><span className="dot" /> Import cycles</h2>
-                <span className="mono-label">{architecture.cycles.length}</span>
+                <span className="mono-label">
+                  {architecture.cyclesTotal > architecture.cycles.length
+                    ? `showing ${architecture.cycles.length} of ${architecture.cyclesTotal}`
+                    : architecture.cyclesTotal}
+                </span>
               </div>
               {architecture.cycles.length === 0 ? (
                 <p className="detail-meta">No import cycles detected.</p>

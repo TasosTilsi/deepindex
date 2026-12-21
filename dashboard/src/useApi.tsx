@@ -43,6 +43,8 @@ export type SymbolContextResponse =
 
 export interface ArchitectureData extends ArchitectureReport {
   cycles: CycleReport[];
+  /** True total before paging; `cycles` is capped by the API. */
+  cyclesTotal: number;
 }
 
 /** Typed GET against the dashboard API. Throws on non-2xx so callers can

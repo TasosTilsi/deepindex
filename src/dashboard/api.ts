@@ -9,7 +9,7 @@ import { getHealth } from '../health.js';
 import { projectFullGraph } from '../graph/projection.js';
 import {
   architecture,
-  findCycles,
+  findCyclesPage,
   hotspots,
   impact,
 } from '../graph/analysis.js';
@@ -193,8 +193,9 @@ export function apiHistory(
 export function apiArchitecture(
   db: Database.Database,
   limit = 200
-): ArchitectureReport & { cycles: CycleReport[] } {
-  return { ...architecture(db, { limit }), cycles: findCycles(db) };
+): ArchitectureReport & { cycles: CycleReport[]; cyclesTotal: number } {
+  const { cycles, total } = findCyclesPage(db);
+  return { ...architecture(db, { limit }), cycles, cyclesTotal: total };
 }
 
 /** Ranked complexity/risk hotspots as a paged result. */
