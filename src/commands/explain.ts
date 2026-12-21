@@ -10,7 +10,6 @@ import {
   commandError,
   commandOk,
   formatCandidates,
-  isCommandResult,
   parseOptionOrError,
   type CommandResult,
 } from './result.js';
@@ -52,14 +51,14 @@ export function runExplain(
   opts: ExplainCommandOptions
 ): CommandResult {
   const parsedBudget = parseOptionOrError('explain', 'budget', opts.budget, 0);
-  if (isCommandResult(parsedBudget)) return parsedBudget;
+  if (!parsedBudget.ok) return parsedBudget.result;
 
   const repoRoot = repoRootFor(db, opts.repoPath);
   // Ingest commits/entities first, so the timeline reflects commits made since the last index.
   syncSafe(db, repoRoot);
   const outcome: ExplainOutcome = explain(db, repoRoot, opts.symbol, {
     history: opts.history !== false,
-    ...(parsedBudget !== undefined ? { budgetTokens: parsedBudget } : {}),
+    ...(parsedBudget.value !== undefined ? { budgetTokens: parsedBudget.value } : {}),
   });
 
   if (outcome === null) {

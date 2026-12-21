@@ -9,7 +9,7 @@ import { searchEntities, type SearchHit } from '../git/search.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
 import { semanticState, warnSemanticOnce } from '../semantic/embed.js';
 import type { Embedder } from '../semantic/embedder.js';
-import { commandError, commandOk, parseIntegerOption, type CommandResult } from './result.js';
+import { commandError, commandOk, parseOptionOrError, type CommandResult } from './result.js';
 
 export interface SearchCommandOptions {
   query: string;
@@ -57,11 +57,9 @@ export async function runSearch(
   db: Database.Database,
   opts: SearchCommandOptions
 ): Promise<CommandResult> {
-  const parsedLimit = parseIntegerOption(opts.limit, 1);
-  if (parsedLimit === null) {
-    return commandError(`deepindex search: invalid --limit: ${String(opts.limit)}`);
-  }
-  const limit = parsedLimit ?? 10;
+  const parsedLimit = parseOptionOrError('search', 'limit', opts.limit, 1);
+  if (!parsedLimit.ok) return parsedLimit.result;
+  const limit = parsedLimit.value ?? 10;
   const repoPath = repoRootFor(db, opts.repoPath);
 
   // Hybrid is the default only when the vector layer is ready; otherwise the

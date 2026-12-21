@@ -10,7 +10,6 @@ import type { Page, SymbolCommit, SymbolHistory } from '../types.js';
 import {
   commandError,
   commandOk,
-  isCommandResult,
   parseOptionOrError,
   resolveSymbolOrError,
   type CommandResult,
@@ -56,8 +55,8 @@ export function runHistory(
   opts: HistoryCommandOptions
 ): CommandResult {
   const parsedLimit = parseOptionOrError('history', 'limit', opts.limit, 1);
-  if (isCommandResult(parsedLimit)) return parsedLimit;
-  const limit = parsedLimit ?? DEFAULT_LIMIT;
+  if (!parsedLimit.ok) return parsedLimit.result;
+  const limit = parsedLimit.value ?? DEFAULT_LIMIT;
   const repoRoot = repoRootFor(db, opts.repoPath);
   // Ingest commits/entities first, so a commit made since the last index is visible here.
   syncSafe(db, repoRoot);

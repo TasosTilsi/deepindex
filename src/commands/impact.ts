@@ -5,7 +5,6 @@ import { impact } from '../graph/analysis.js';
 import {
   commandError,
   commandOk,
-  isCommandResult,
   parseOptionOrError,
   resolveSymbolOrError,
   type CommandResult,
@@ -48,13 +47,13 @@ export function runImpact(
   opts: ImpactCommandOptions
 ): CommandResult {
   const parsedDepth = parseOptionOrError('impact', 'depth', opts.depth, 0);
-  if (isCommandResult(parsedDepth)) return parsedDepth;
+  if (!parsedDepth.ok) return parsedDepth.result;
 
   const target = resolveSymbolOrError(db, 'impact', opts.symbol);
   if (!target.ok) return target.result;
 
   const report = impact(db, target.symbol.id, {
-    depth: parsedDepth ?? DEFAULT_DEPTH,
+    depth: parsedDepth.value ?? DEFAULT_DEPTH,
   });
   if (report === null) {
     return commandError(`deepindex impact: symbol not found: ${opts.symbol}`);

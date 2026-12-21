@@ -8,7 +8,6 @@ import {
   commandError,
   commandOk,
   formatCandidates,
-  isCommandResult,
   parsePageOptions,
   type CommandResult,
 } from './result.js';
@@ -28,11 +27,11 @@ export function runUsages(
   opts: UsagesCommandOptions
 ): CommandResult {
   const page = parsePageOptions('usages', opts);
-  if (isCommandResult(page)) return page;
+  if (!page.ok) return page.result;
 
   const context = symbolContext(db, opts.symbol, {
-    usageLimit: page.limit,
-    offset: page.offset,
+    usageLimit: page.value.limit,
+    offset: page.value.offset,
     kinds: opts.callsOnly ? [...CALL_OCCURRENCE_KINDS] : undefined,
   });
   if (context === null) {

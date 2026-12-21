@@ -25,7 +25,6 @@ import type {
 import {
   commandError,
   commandOk,
-  isCommandResult,
   parsePageOptions,
   resolveSymbolOrError,
   type CommandResult,
@@ -104,8 +103,8 @@ export function runAnalyze(
   opts: AnalyzeCommandOptions
 ): CommandResult {
   const page = parsePageOptions('analyze', opts);
-  if (isCommandResult(page)) return page;
-  const { limit, offset } = page;
+  if (!page.ok) return page.result;
+  const { limit, offset } = page.value;
 
   switch (opts.kind) {
     case 'dead-code': {

@@ -7,7 +7,6 @@ import { callees, callers } from '../graph/query.js';
 import type { CallHit, Page } from '../types.js';
 import {
   commandOk,
-  isCommandResult,
   parsePageOptions,
   resolveSymbolOrError,
   type CommandResult,
@@ -42,15 +41,15 @@ export function runCall(
   opts: CallCommandOptions
 ): CommandResult {
   const pageOptions = parsePageOptions(direction, opts);
-  if (isCommandResult(pageOptions)) return pageOptions;
+  if (!pageOptions.ok) return pageOptions.result;
 
   const target = resolveSymbolOrError(db, direction, opts.symbol);
   if (!target.ok) return target.result;
 
   const page =
     direction === 'callers'
-      ? callers(db, target.symbol.id, pageOptions)
-      : callees(db, target.symbol.id, pageOptions);
+      ? callers(db, target.symbol.id, pageOptions.value)
+      : callees(db, target.symbol.id, pageOptions.value);
   if (opts.json) return commandOk(JSON.stringify(page, null, 2));
   return commandOk(renderPage(page, direction));
 }

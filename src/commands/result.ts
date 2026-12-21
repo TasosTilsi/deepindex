@@ -29,45 +29,30 @@ export function commandError(message: string, exitCode = 2): CommandResult {
   return { output: '', error: message, exitCode };
 }
 
-/**
- * Parse a numeric CLI option.
- *
- * Returns `undefined` when the option was not supplied, `null` when it was
- * supplied but is not an integer at or above `min`, and the parsed number
- * otherwise. Callers turn `null` into a usage error (exit 2).
- */
-export function parseIntegerOption(
-  value: number | string | undefined,
-  min: number
-): number | undefined | null {
-  if (value === undefined) return undefined;
-  const parsed = typeof value === 'number' ? value : Number.parseInt(value, 10);
-  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min) {
-    return null;
-  }
-  return parsed;
-}
-
-/** Whether a parsed option turned into a usage error. */
-export function isCommandResult(value: unknown): value is CommandResult {
-  return typeof value === 'object' && value !== null && 'exitCode' in value;
-}
+export type ParsedOption =
+  | { ok: true; value: number | undefined }
+  | { ok: false; result: CommandResult };
 
 /**
- * Parse a numeric CLI option, returning a ready-to-return usage error on a bad
- * value. Callers only need to check {@link isCommandResult}.
+ * Parse a numeric CLI option. `value` is `undefined` when the option was not
+ * supplied; a supplied value that is not an integer at or above `min` becomes a
+ * ready-to-return usage error (exit 2).
  */
 export function parseOptionOrError(
   verb: string,
   flag: string,
   raw: number | string | undefined,
   min: number
-): number | CommandResult | undefined {
-  const parsed = parseIntegerOption(raw, min);
-  if (parsed === null) {
-    return commandError(`deepindex ${verb}: invalid --${flag}: ${String(raw)}`);
+): ParsedOption {
+  if (raw === undefined) return { ok: true, value: undefined };
+  const parsed = typeof raw === 'number' ? raw : Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || !Number.isInteger(parsed) || parsed < min) {
+    return {
+      ok: false,
+      result: commandError(`deepindex ${verb}: invalid --${flag}: ${String(raw)}`),
+    };
   }
-  return parsed;
+  return { ok: true, value: parsed };
 }
 
 export interface PageOptions {
@@ -75,16 +60,20 @@ export interface PageOptions {
   offset: number;
 }
 
+export type ParsedPageOptions =
+  | { ok: true; value: PageOptions }
+  | { ok: false; result: CommandResult };
+
 /** Parse the shared `--limit`/`--offset` pair (limit defaults to 20). */
 export function parsePageOptions(
   verb: string,
   opts: { limit?: number | string; offset?: number | string }
-): PageOptions | CommandResult {
+): ParsedPageOptions {
   const limit = parseOptionOrError(verb, 'limit', opts.limit, 1);
-  if (isCommandResult(limit)) return limit;
+  if (!limit.ok) return limit;
   const offset = parseOptionOrError(verb, 'offset', opts.offset, 0);
-  if (isCommandResult(offset)) return offset;
-  return { limit: limit ?? DEFAULT_LIMIT, offset: offset ?? 0 };
+  if (!offset.ok) return offset;
+  return { ok: true, value: { limit: limit.value ?? DEFAULT_LIMIT, offset: offset.value ?? 0 } };
 }
 
 /** Render `path:name (line N)` candidates for an ambiguous-target error, deterministically. */

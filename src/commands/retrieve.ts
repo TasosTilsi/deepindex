@@ -5,7 +5,7 @@ import type Database from 'better-sqlite3';
 import { repoRootFor } from '../graph/db.js';
 import { syncSafe } from '../git/indexer.js';
 import { DEFAULT_TOP_K, retrieve } from '../retrieve.js';
-import { commandError, commandOk, parseIntegerOption, type CommandResult } from './result.js';
+import { commandError, commandOk, parseOptionOrError, type CommandResult } from './result.js';
 
 export interface RetrieveCommandOptions {
   query: string;
@@ -20,11 +20,9 @@ export function runRetrieve(
   db: Database.Database,
   opts: RetrieveCommandOptions
 ): CommandResult {
-  const parsedTopK = parseIntegerOption(opts.topK, 1);
-  if (parsedTopK === null) {
-    return commandError(`deepindex retrieve: invalid --top-k: ${String(opts.topK)}`);
-  }
-  const topK = parsedTopK ?? DEFAULT_TOP_K;
+  const parsedTopK = parseOptionOrError('retrieve', 'top-k', opts.topK, 1);
+  if (!parsedTopK.ok) return parsedTopK.result;
+  const topK = parsedTopK.value ?? DEFAULT_TOP_K;
   const repoPath = repoRootFor(db, opts.repoPath);
 
   try {
