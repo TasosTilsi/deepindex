@@ -351,22 +351,29 @@ function relatedEntities(
  *
  * `commits` is capped at the requested limit, but `authors`/`firstSeen`/
  * `lastChanged` always describe the full known history: exact history is read
- * with a generous cap (`AGGREGATE_FETCH_LIMIT`), and file-level aggregates come
- * from uncapped SQL. A span longer than that generous cap is best-effort for
- * those three fields. Each `related` bucket (decisions/bugs/patterns) is capped
- * at 20 entities.
+ * with a generous cap (`AGGREGATE_FETCH_LIMIT`, or a caller's smaller
+ * `aggregateLimit`), and file-level aggregates come from uncapped SQL. A span
+ * longer than that generous cap is best-effort for those three fields. Each
+ * `related` bucket (decisions/bugs/patterns) is capped at 20 entities.
  */
 export function symbolHistory(
   db: Database.Database,
   repoRoot: string,
   target: string | number,
-  opts: { limit?: number } = {}
+  opts: { limit?: number; aggregateLimit?: number } = {}
 ): SymbolHistory | null {
   const resolution = resolveSymbolTarget(db, target);
   if (resolution.kind !== 'symbol') return null;
 
   const symbol = resolution.symbol;
   const limit = normalizePositiveLimit(opts.limit, DEFAULT_LIMIT, MAX_LIMIT);
+  // The dashboard asks for a narrower aggregate window than library callers
+  // (default 10,000 commits for authors/firstSeen/lastChanged).
+  const aggregateLimit = normalizePositiveLimit(
+    opts.aggregateLimit,
+    AGGREGATE_FETCH_LIMIT,
+    AGGREGATE_FETCH_LIMIT
+  );
 
   // Resolve the work-tree top level once: both the HEAD comparison and the
   // `git log -L` fetch need it, and they would otherwise each run `rev-parse`.
@@ -388,7 +395,7 @@ export function symbolHistory(
         symbol.path,
         symbol.startLine + 1,
         symbol.endLine + 1,
-        AGGREGATE_FETCH_LIMIT,
+        aggregateLimit,
         topLevel
       )
     : [];

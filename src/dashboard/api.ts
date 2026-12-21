@@ -178,14 +178,56 @@ export function apiImpact(db: Database.Database, id: number): ImpactReport | nul
 
 /** Git-history timeline for one symbol id, or null when the id is unknown.
  *  `symbolHistory` degrades to indexed file-level history on non-git / dirty /
- *  shallow repos and never throws, so the endpoint stays read-only and safe. */
+ *  shallow repos and never throws, so the endpoint stays read-only and safe.
+ *  Results are cached by (repo, symbol, indexed file hash, limit) for a short
+ *  TTL: a dashboard panel re-renders the same timeline far more often than the
+ *  file changes, and each miss runs synchronous git (`log -L`). */
+const HISTORY_CACHE_TTL_MS = 5_000;
+const HISTORY_CACHE_MAX_ENTRIES = 256;
+/** The HTTP path fetches a narrower aggregate window than library callers. */
+const HTTP_AGGREGATE_FETCH_LIMIT = 1_000;
+
+interface HistoryCacheEntry {
+  value: SymbolHistory | null;
+  at: number;
+}
+
+const historyCache = new Map<string, HistoryCacheEntry>();
+
+/** Test-only: drop every cached timeline. */
+export function clearHistoryCache(): void {
+  historyCache.clear();
+}
+
 export function apiHistory(
   db: Database.Database,
   repoRoot: string,
   id: number,
   limit = 50
 ): SymbolHistory | null {
-  return symbolHistory(db, repoRoot, id, { limit });
+  const fileHash =
+    (
+      db
+        .prepare(
+          `SELECT f.hash AS hash FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?`
+        )
+        .get(id) as { hash: string } | undefined
+    )?.hash ?? '';
+  // The repo root is part of the key: one store can be served against different
+  // roots in tests and tooling, and the root decides exact vs file-level history.
+  const key = `${repoRoot}\u0000${id}\u0000${fileHash}\u0000${limit}`;
+  const now = Date.now();
+  const cached = historyCache.get(key);
+  if (cached !== undefined && now - cached.at < HISTORY_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const value = symbolHistory(db, repoRoot, id, {
+    limit,
+    aggregateLimit: HTTP_AGGREGATE_FETCH_LIMIT,
+  });
+  if (historyCache.size >= HISTORY_CACHE_MAX_ENTRIES) historyCache.clear();
+  historyCache.set(key, { value, at: now });
+  return value;
 }
 
 /** Architecture rollup: file import edges, module rollups and entry points,
