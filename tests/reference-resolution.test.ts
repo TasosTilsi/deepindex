@@ -1636,6 +1636,58 @@ describe('deterministic reference resolution', () => {
     expect(call).toMatchObject({ target: null, confidence: 'unresolved' });
   });
 
+  it('scopes a Python class attribute to the class body', async () => {
+    const repo = await makeRepo({
+      'a.py': [
+        'def helper():',
+        '    return 1',
+        '',
+        'class A:',
+        '    helper = 2',
+        '',
+        '',
+        'def f():',
+        '    return helper()',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.py', 'helper');
+    const call = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(repo.fileId('a.py')) as { target: number | null; confidence: string };
+    expect(call).toMatchObject({ target: helper, confidence: 'exact' });
+  });
+
+  it('scopes a Ruby class attribute to the class body', async () => {
+    const repo = await makeRepo({
+      'a.rb': [
+        'def helper',
+        '  1',
+        'end',
+        '',
+        'class A',
+        '  helper = 2',
+        'end',
+        '',
+        'def f',
+        '  helper()',
+        'end',
+      ].join('\n'),
+    });
+
+    const helper = repo.symbolId('a.rb', 'helper');
+    const call = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' AND kind = 'call'`
+      )
+      .get(repo.fileId('a.rb')) as { target: number | null; confidence: string };
+    expect(call).toMatchObject({ target: helper, confidence: 'exact' });
+  });
+
   it('leaves calls shadowed by Rust for/if-let/match bindings unresolved', async () => {
     const repo = await makeRepo({
       'a.rs': [

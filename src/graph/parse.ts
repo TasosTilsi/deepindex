@@ -2040,6 +2040,19 @@ function nearestAncestorOfType(node: SyntaxNode, types: ReadonlySet<string>): Sy
   return null;
 }
 
+/** The nearest ancestor the language maps to a class (Python `class_definition`, Ruby
+ *  `class`/`module`), or null. */
+function nearestClassAncestor(
+  node: SyntaxNode,
+  config: LanguageConfig | undefined
+): SyntaxNode | null {
+  if (!config) return null;
+  for (let cur = node.parent; cur; cur = cur.parent) {
+    if (config.nodeMap[cur.type] === 'class') return cur;
+  }
+  return null;
+}
+
 /** Whether the binding identifier sits in the parameter area of `fnScope` rather than its body. */
 function isParameterOccurrence(node: SyntaxNode, fnScope: SyntaxNode): boolean {
   for (let cur = node.parent; cur && !sameNode(cur, fnScope); cur = cur.parent) {
@@ -2089,17 +2102,18 @@ function bindingScope(
     scope = fnScope;
   } else if (langKey === 'python') {
     // A comprehension target binds inside the comprehension; every other Python local is
-    // function-scoped (an assignment in an `if`/`with` suite outlives the suite).
+    // function-scoped (an assignment in an `if`/`with` suite outlives the suite). A class
+    // attribute belongs to the class body, not the module.
     scope = nearestAncestorOfType(node, COMPREHENSION_NODES);
     if (!scope) {
-      if (!fnScope) return fileScope();
-      scope = fnScope;
+      scope = fnScope ?? nearestClassAncestor(node, config);
+      if (!scope) return fileScope();
     }
   } else if (langKey === 'ruby') {
-    // Ruby locals are method-scoped; block parameters keep the nearest block. A module-level
-    // local covers the file.
-    if (!fnScope) return fileScope();
-    scope = fnScope;
+    // Ruby locals are method-scoped; block parameters keep the nearest block. A class/module
+    // body attribute belongs to that body; a module-level local covers the file.
+    scope = fnScope ?? nearestClassAncestor(node, config);
+    if (!scope) return fileScope();
   }
   if (!scope && isVarBinding(node, fnScope, blockTypes, langKey)) {
     scope = fnScope;
