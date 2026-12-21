@@ -10,11 +10,13 @@ from a recorded run in the repository named in the entry; nothing is estimated.
 
 ## [0.4.0] — 2026-12-12
 
-Reference graph & code intelligence. The schema reaches **v11**: raw symbol occurrences,
-resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
-columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
-them. Also ships the post-0.3.4 fixes (#3–#17), the
-pre-release backlog items (#23), and the Claude Code hook corrections (#25) recorded below.
+Reference graph & code intelligence. The schema reaches **v12** (the v12 binding-scope
+migration is part of this unreleased 0.4.0 line; until it lands, the on-disk shape is v11 and
+the same one-time re-parse rule applies): raw symbol occurrences, resolved references/calls,
+SimHash fingerprints, scope/import bindings, and per-symbol source columns; new CLI verbs, six
+MCP tools, dashboard endpoints and an Architecture view expose them. Also ships the post-0.3.4
+fixes (#3–#17), the pre-release backlog items (#23), and the Claude Code hook corrections (#25)
+recorded below.
 
 ### Added — reference graph and code intelligence
 
@@ -289,6 +291,52 @@ model (#7), a `--from-playwright` parser (#4), full `.gitignore` semantics for t
 fallback if trusted publishing fails again (#11), Linear/Azure DevOps adapters (#7), and the
 intermittent `repair.test.ts` rebuild flake (#18).
 
+## [0.3.5] — 2026-10-15
+
+Health-score correctness, import coverage, and install onboarding. This line also carries the
+security fixes the pre-release review found before tagging.
+
+### Fixed
+
+- External specifiers (`node:` builtins, package ids, workspace aliases) no longer count as
+  broken imports; `imports.external` records the classification and consistency is computed
+  over in-repo imports only. (#8)
+- `health` reports the true issue total and pages the list; the signal contract stores the
+  ratio it documents. (#9, #12)
+- Relative imports written with the emitted `.js`/`.mts`/`.cts` extension resolve to their
+  TypeScript source. The walk has one shared ignore set with default-covered toolchain caches
+  plus `[index] ignore`. (#10, #16)
+- `git-index` diffs a merge commit against its first parent instead of passing two SHAs as one
+  argument. (#3)
+- The release workflow can fail a bad publish, gates on the version being released, and can
+  write the GitHub release. (#11)
+
+### Added
+
+- Import extraction and in-tree resolution for 18 languages, including Java, Python, Rust,
+  Ruby, C/C++, Go, Kotlin, Scala, Swift, PHP, Elixir, C#, Lua, Bash and Dart. (#5, #13, #20)
+- `deepindex signal` feeds test and lint results into the health score. (#4)
+- Offline `model_path` support and working checksum verification; no load path touches the
+  network. (#6, #14)
+- Offline requirements import and derived ticket-to-commit links; the requirements tables move
+  into the shared schema. (#7, #15)
+- `deepindex install` onboards a repository in one command (config, gitignore, scripts, harness
+  wiring, optional instructions-file entry, first index), retiring the bootstrap shell script.
+  A refused harness write exits non-zero. (#19)
+
+### Security
+
+- All directory walks skip symbolic links, so a repository cannot index or retrieve files
+  outside itself, and a symlink cycle cannot explode the walk. (#24)
+- `npm pack` ships only `.tree-sitter/*.wasm`, not agent-session state from the working tree.
+- `serve` ships only the bundled dashboard and refuses a foreign `Host`/`Origin` and a
+  non-JSON POST; installers back up and refuse an unparseable harness config and a symlinked
+  target. (#24)
+
+### Documentation
+
+- The CHANGELOG (Keep a Changelog) and upgrade notes ship in the npm tarball.
+
 ## [0.3.4] — 2026-09-12
 
 The integration release: everything found while wiring deepindex into
@@ -354,7 +402,8 @@ test-first (`docs/ISSUES.md`, DI-01…DI-09 and N-01).
 - Local-only inference with an explicit `--fetch-model` opt-in as the single network path,
   and a lexical fallback whenever the vector layer is unavailable.
 
-[0.4.0]: https://github.com/TasosTilsi/deepindex/compare/v0.3.4...v0.4.0
+[0.4.0]: https://github.com/TasosTilsi/deepindex/compare/v0.3.5...v0.4.0
+[0.3.5]: https://github.com/TasosTilsi/deepindex/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/TasosTilsi/deepindex/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/TasosTilsi/deepindex/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/TasosTilsi/deepindex/compare/v0.3.1...v0.3.2

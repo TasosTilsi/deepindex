@@ -2,7 +2,7 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-12
-- **Release:** 0.4.0 (schema v10)
+- **Release:** 0.4.0 (schema v12)
 
 ## Context
 
@@ -21,7 +21,7 @@ outputs.
 Extract raw symbol occurrences once at index time and resolve them against the symbol/import
 graph that already exists.
 
-- **Schema v8, extended by v9, v10 and v11.** `symbol_refs` stores one row per identifier
+- **Schema v8, extended by v9, v10, v11 and v12.** `symbol_refs` stores one row per identifier
   occurrence of an indexed name (`file_id`, optional enclosing `from_symbol_id`, name, kind,
   span, `receiver`, `receiver_type`, `target_symbol_id`, `confidence`).
   `symbol_fingerprints` stores only a 64-bit SimHash and token count — never source bodies.
@@ -29,7 +29,9 @@ graph that already exists.
   `(from_symbol_id, to_symbol_id, kind)` makes edge writes idempotent. Schema v9 adds
   `local_bindings`/`import_bindings` for scope-aware shadowing and namespace aliases; v10 adds
   `symbols.start_col`/`end_col` so span containment is exact on one-line and same-line sibling
-  declarations. v11 changes what `symbol_fingerprints.hash` means (see the SimHash bullet).
+  declarations. v11 changes what `symbol_fingerprints.hash` means (see the SimHash bullet);
+  v12 gives each local binding its own source scope (and lets a top-level callback binding
+  exist without an owner symbol) so shadowing follows lexical scope, not symbol nesting.
   Each migration is gated on `user_version`; existing stores are marked stale and re-parse
   once on the next build, so the store self-heals — `--rebuild` is not required.
 - **Similarity is structural, and rename-invariant by construction.** The fingerprint

@@ -4,7 +4,7 @@
 
 DeepIndex is a **context engineering framework** for AI coding harnesses. It turns a repository into a persistent, queryable, self-repairing knowledge store. The core idea: **deterministic-first, LLM-optional** — all indexing and retrieval works without an LLM; LLM is configurable enrichment only.
 
-The system is built around a **single SQLite database** (schema v10) that holds four interlinked knowledge layers:
+The system is built around a **single SQLite database** (schema v12) that holds four interlinked knowledge layers:
 
 1. **Symbol/import/reference graph** — what the code is, where it is used, and what calls what.
 2. **Data-flow graph** — how data moves through the code.
@@ -32,7 +32,7 @@ The system is built around a **single SQLite database** (schema v10) that holds 
         └───────────────┴──────────┬───────────┴────────────────┘
                                    │
                           ┌────────▼────────┐
-                          │   SQLite (v10)  │
+                          │   SQLite (v12)  │
                           │  one .db store  │
                           └─────────────────┘
 ```
@@ -50,7 +50,7 @@ The system is built around a **single SQLite database** (schema v10) that holds 
 
 ---
 
-## Data Model (SQLite schema v10)
+## Data Model (SQLite schema v12)
 
 ### Symbol/import/reference graph
 - **`files`** — repo-relative path (unique), sha256 hash, mtime, size, language, `checked_at` (monotonic freshness).
@@ -155,7 +155,7 @@ The project was built in 9 GSD phases:
 | 6 | Merge: Unified Interfaces (MCP, hooks, CLI/HTTP) |
 | 7 | UI Dashboard |
 | 8 | Semantic retrieval & embeddings (hybrid search) |
-| 9 | Reference graph & code intelligence (schema v10, 0.4.0) |
+| 9 | Reference graph & code intelligence (schema v8–v12, 0.4.0) |
 
 ---
 

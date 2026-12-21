@@ -43,7 +43,7 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 ## Features
 
 - **Deterministic-first, LLM-optional** — all indexing/retrieval works with zero LLM calls; LLM is configurable enrichment only.
-- **One database** — a single SQLite store (schema v10) holds the symbol/import/reference graph, data-flow graph, and temporal knowledge graph.
+- **One database** — a single SQLite store (schema v12) holds the symbol/import/reference graph, data-flow graph, and temporal knowledge graph.
 - **Deterministic code intelligence** — reference extraction and resolution run at index time. `explain <symbol>` returns definitions, usages, callers, callees, impact, risk, and history in one budgeted call; nothing is silently claimed as exact.
 - **Local-first** — no SaaS, no API key, no cloud. Runs entirely on your machine.
 - **Multi-harness** — MCP + hooks for Claude Code, Codex, OpenCode, and DeepSeek Harness.
