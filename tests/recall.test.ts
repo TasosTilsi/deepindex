@@ -7,7 +7,7 @@
 // approximate-token formula the existing composite tool reports.
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { cpSync, mkdtempSync, rmSync, unlinkSync } from 'node:fs';
+import { cpSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type Database from 'better-sqlite3';
@@ -67,6 +67,20 @@ describe('recall: golden output on fixtures/sample-repo', () => {
     expect(group?.lines[2]).toBe('5: }');
     for (const entry of r.source ?? []) {
       for (const line of entry.lines) expect(line).toMatch(/^\d+: /);
+    }
+  });
+
+  it('returns call paths between the matched symbols', () => {
+    const r = recall(db, SAMPLE, 'foo bar', { budgetTokens: 8000 });
+    expect(r.paths?.callPaths.length).toBeGreaterThan(0);
+    expect(r.paths?.callPaths).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ from: 'foo', to: 'bar' }),
+      ])
+    );
+    for (const path of r.paths?.callPaths ?? []) {
+      expect(path.nodes[0]).toBe(path.from);
+      expect(path.nodes[path.nodes.length - 1]).toBe(path.to);
     }
   });
 
@@ -166,7 +180,17 @@ describe('recall: knowledge fusion and budget accounting', () => {
     const decision = decisions[0];
     expect(decision.summary.length).toBeGreaterThan(0);
     expect(decision.summary).not.toContain('\n');
-    expect(Array.isArray(decision.related)).toBe(true);
+    // The fixture carries a real backlink from the decision; the fused item
+    // must expose it with a relationship, not just an empty array.
+    expect(decision.related.length).toBeGreaterThan(0);
+    for (const related of decision.related) {
+      expect(related).toMatchObject({
+        id: expect.any(String),
+        type: expect.any(String),
+        name: expect.any(String),
+        relationship: expect.any(String),
+      });
+    }
     const stored = db
       .prepare('SELECT id, type FROM entities WHERE id = ?')
       .get(decision.id) as { id: string; type: string } | undefined;
@@ -243,6 +267,14 @@ describe('recall: knowledge fusion and budget accounting', () => {
       'source',
       'symbols',
     ]);
+  });
+
+  it("measures through explain's exported tokenCost, not a private copy", () => {
+    const harness = readFileSync(resolve(process.cwd(), 'scripts/measure-recall.ts'), 'utf8');
+    expect(harness).toMatch(/import \{ tokenCost as tokens \} from '\.\.\/src\/explain\.js'/);
+    // A second formula in the harness would drift silently from the surface it
+    // claims to measure.
+    expect(harness).not.toContain('Math.ceil(JSON.stringify');
   });
 });
 

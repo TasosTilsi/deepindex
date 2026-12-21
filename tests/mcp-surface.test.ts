@@ -58,7 +58,7 @@ describe('MCP surface flip', () => {
     expect(names).toEqual(expect.arrayContaining([...OTHERS, 'deepindex_recall']));
   });
 
-  it('lists only the named tools, plus recall, from a comma-separated list', () => {
+  it('lists the named tools plus the always-listed recall entry point', () => {
     process.env.DEEPINDEX_MCP_TOOLS = ' search_knowledge , explain_symbol , not_a_tool ';
     const names = listedTools();
     expect(names.sort()).toEqual(['deepindex_recall', 'explain_symbol', 'search_knowledge']);
