@@ -18,7 +18,7 @@ import type {
   TestHit,
 } from '../types.js';
 import { basename } from 'node:path';
-import { resolveSymbolTarget } from './query.js';
+import { callEdgePage, resolveSymbolTarget } from './query.js';
 import {
   MAX_LIMIT,
   clampFloat,
@@ -29,7 +29,6 @@ import {
 } from './paging.js';
 import {
   SYMBOL_COLUMNS,
-  callVia,
   compareByPathAndId,
   mapSymbol,
   type SymbolRow,
@@ -81,50 +80,15 @@ function moduleKey(path: string): string {
   return dirs.slice(0, 2).join('/');
 }
 
-interface DirectCallerRow extends SymbolRow {
-  line: number;
-  refKind: string;
-  confidence: string;
-}
-
 function directCallers(
   db: Database.Database,
   symbol: SymbolDef
 ): { callers: CallHit[]; total: number } {
-  const placeholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
-  const rows = db
-    .prepare(
-      `SELECT r.start_line AS line, r.kind AS refKind, r.confidence AS confidence,
-              ${SYMBOL_COLUMNS}
-         FROM symbol_refs r
-         JOIN symbols s ON s.id = r.from_symbol_id
-         JOIN files f ON f.id = s.file_id
-        WHERE r.target_symbol_id = ?
-          AND r.from_symbol_id IS NOT NULL
-          AND r.from_symbol_id != r.target_symbol_id
-          AND r.kind IN (${placeholders})
-        ORDER BY f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC`
-    )
-    .all(symbol.id, ...CALL_REFERENCE_KINDS) as DirectCallerRow[];
-
   // One hit per caller symbol: several occurrences in one caller are the same blast
-  // radius, and the first row is the deterministic representative.
-  const seen = new Set<number>();
-  const callers: CallHit[] = [];
-  for (const row of rows) {
-    if (seen.has(row.id)) continue;
-    seen.add(row.id);
-    callers.push({
-      symbol: mapSymbol(row),
-      callSitePath: row.path,
-      line: row.line,
-      confidence: row.confidence as ResolutionConfidence,
-      via: callVia(row.refKind),
-    });
-  }
-  // Deterministic order is already established; callers are capped only at the
-  // report boundary so affected-file totals can still count every caller.
-  return { callers, total: callers.length };
+  // radius. Callers are capped only at the report boundary so affected-file totals can
+  // still count every caller.
+  const page = callEdgePage(db, symbol, 'callers', { dedupe: true });
+  return { callers: page.items, total: page.total };
 }
 
 const DEFAULT_IMPACT_DEPTH = 3;

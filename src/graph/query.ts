@@ -459,83 +459,83 @@ function queryUsages(
   return { total, items, omitted: total - items.length };
 }
 
-function queryCallers(
-  db: Database.Database,
-  symbol: SymbolDef,
-  opts: { limit: number; offset: number }
-): Page<CallHit> {
-  const kindPlaceholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
-  const where = `r.target_symbol_id = ? AND r.kind IN (${kindPlaceholders})
-                 AND r.from_symbol_id != r.target_symbol_id`;
-  const params: Array<string | number> = [symbol.id, ...CALL_REFERENCE_KINDS];
-
-  const total = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS total
-           FROM symbol_refs r
-           JOIN symbols s ON s.id = r.from_symbol_id
-          WHERE ${where}`
-      )
-      .get(...params) as { total: number }
-  ).total;
-
-  const rows = db
-    .prepare(
-      `SELECT r.id AS refId, r.start_line AS line, r.start_col AS col,
-              f.path AS callSitePath, r.kind AS refKind, r.confidence AS confidence,
-              ${SYMBOL_COLUMNS}
-         FROM symbol_refs r
-         JOIN symbols s ON s.id = r.from_symbol_id
-         JOIN files f ON f.id = s.file_id
-        WHERE ${where}
-        ORDER BY f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC
-        LIMIT ? OFFSET ?`
-    )
-    .all(...params, opts.limit, opts.offset) as CallSqlRow[];
-
-  const items = rows.map(mapCall);
-  return { total, items, omitted: total - items.length };
+interface CallEdgeOptions {
+  /** Page size; omit for every row. */
+  limit?: number;
+  offset?: number;
+  /** Keep one hit per caller symbol. `total` then counts distinct callers, not occurrences. */
+  dedupe?: boolean;
 }
 
-function queryCallees(
+/**
+ * Direct call edges in one direction. Callers project the calling symbol and its file as
+ * the call site; callees project the occurrence's own file, since the reference may sit
+ * anywhere. Both order deterministically; only the caller side sorts by call-site path.
+ */
+export function callEdgePage(
   db: Database.Database,
   symbol: SymbolDef,
-  opts: { limit: number; offset: number }
+  direction: 'callers' | 'callees',
+  opts: CallEdgeOptions = {}
 ): Page<CallHit> {
+  const isCallers = direction === 'callers';
   const kindPlaceholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
-  const where = `r.from_symbol_id = ? AND r.target_symbol_id IS NOT NULL
+  const where = isCallers
+    ? `r.target_symbol_id = ? AND r.kind IN (${kindPlaceholders})
+                 AND r.from_symbol_id != r.target_symbol_id`
+    : `r.from_symbol_id = ? AND r.target_symbol_id IS NOT NULL
                    AND r.kind IN (${kindPlaceholders})`;
   const params: Array<string | number> = [symbol.id, ...CALL_REFERENCE_KINDS];
+  const joinSymbol = isCallers ? 'r.from_symbol_id' : 'r.target_symbol_id';
+  const callSitePath = isCallers ? 'f.path' : 'rf.path';
+  const callSiteJoin = isCallers ? '' : 'JOIN files rf ON rf.id = r.file_id';
+  const orderBy = isCallers
+    ? 'f.path ASC, r.start_line ASC, r.start_col ASC, r.id ASC'
+    : 'r.start_line ASC, r.start_col ASC, r.id ASC';
 
-  const total = (
-    db
-      .prepare(
-        `SELECT COUNT(*) AS total
-           FROM symbol_refs r
-           JOIN symbols s ON s.id = r.target_symbol_id
-          WHERE ${where}`
-      )
-      .get(...params) as { total: number }
-  ).total;
+  let total = 0;
+  if (!opts.dedupe) {
+    total = (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS total
+             FROM symbol_refs r
+             JOIN symbols s ON s.id = ${joinSymbol}
+            WHERE ${where}`
+        )
+        .get(...params) as { total: number }
+    ).total;
+  }
 
+  const paged = opts.limit !== undefined;
   const rows = db
     .prepare(
       `SELECT r.id AS refId, r.start_line AS line, r.start_col AS col,
-              rf.path AS callSitePath, r.kind AS refKind, r.confidence AS confidence,
+              ${callSitePath} AS callSitePath, r.kind AS refKind, r.confidence AS confidence,
               ${SYMBOL_COLUMNS}
          FROM symbol_refs r
-         JOIN symbols s ON s.id = r.target_symbol_id
+         JOIN symbols s ON s.id = ${joinSymbol}
          JOIN files f ON f.id = s.file_id
-         JOIN files rf ON rf.id = r.file_id
+         ${callSiteJoin}
         WHERE ${where}
-        ORDER BY r.start_line ASC, r.start_col ASC, r.id ASC
-        LIMIT ? OFFSET ?`
+        ORDER BY ${orderBy}
+        ${paged ? 'LIMIT ? OFFSET ?' : ''}`
     )
-    .all(...params, opts.limit, opts.offset) as CallSqlRow[];
+    .all(...params, ...(paged ? [opts.limit!, opts.offset ?? 0] : [])) as CallSqlRow[];
 
   const items = rows.map(mapCall);
-  return { total, items, omitted: total - items.length };
+  if (!opts.dedupe) return { total, items, omitted: total - items.length };
+
+  // One hit per caller symbol: several occurrences in one caller are the same blast radius,
+  // and the first row is the deterministic representative.
+  const seen = new Set<number>();
+  const distinct: CallHit[] = [];
+  for (const hit of items) {
+    if (seen.has(hit.symbol.id)) continue;
+    seen.add(hit.symbol.id);
+    distinct.push(hit);
+  }
+  return { total: distinct.length, items: distinct, omitted: 0 };
 }
 
 /**
@@ -574,11 +574,11 @@ export function symbolContext(
       kinds: opts.kinds,
       includeUnresolved: opts.includeUnresolved === true,
     }),
-    callers: queryCallers(db, symbol, {
+    callers: callEdgePage(db, symbol, 'callers', {
       limit: normalizeLimit(opts.callerLimit),
       offset,
     }),
-    callees: queryCallees(db, symbol, {
+    callees: callEdgePage(db, symbol, 'callees', {
       limit: normalizeLimit(opts.calleeLimit),
       offset,
     }),
@@ -594,7 +594,7 @@ export function callers(
 ): Page<CallHit> {
   const resolution = resolveSymbolTarget(db, target);
   if (resolution.kind !== 'symbol') return { total: 0, items: [], omitted: 0 };
-  return queryCallers(db, resolution.symbol, {
+  return callEdgePage(db, resolution.symbol, 'callers', {
     limit: normalizeLimit(opts.limit),
     offset: normalizeOffset(opts.offset),
   });
@@ -608,7 +608,7 @@ export function callees(
 ): Page<CallHit> {
   const resolution = resolveSymbolTarget(db, target);
   if (resolution.kind !== 'symbol') return { total: 0, items: [], omitted: 0 };
-  return queryCallees(db, resolution.symbol, {
+  return callEdgePage(db, resolution.symbol, 'callees', {
     limit: normalizeLimit(opts.limit),
     offset: normalizeOffset(opts.offset),
   });
