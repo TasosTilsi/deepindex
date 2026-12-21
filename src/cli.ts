@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { buildGraph, RootMismatchError } from './graph/build.js';
 import { BuildLockedError } from './graph/lock.js';
 import { initDb, StoreVersionError } from './graph/db.js';
@@ -899,14 +899,34 @@ program
 
   program
     .command('search')
-    .description('Search the knowledge graph for typed entities via FTS5')
+    .description('Search the knowledge graph (hybrid when vectors are ready; lexical fallback)')
     .argument('<query>', 'search query')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
     .option('--limit <n>', 'number of results', '10')
-    .option('--semantic', 'semantic (vector) search — shorthand for --mode semantic', false)
-    .option('--mode <mode>', 'search mode: lexical | semantic | hybrid (hybrid fuses FTS5 + vectors + file retrieval by RRF)')
+    .option('--lexical', 'force lexical search (no vectors)', false)
+    .addOption(
+      new Option('--mode <mode>', 'removed in 0.4.0: search is hybrid by default; use --lexical').hideHelp()
+    )
+    .addOption(
+      new Option('--semantic', 'removed in 0.4.0: search is hybrid by default').hideHelp()
+    )
     .option('--json', 'emit JSON to stdout', false)
-    .action(async (query: string, opts: { db: string; limit: string; semantic?: boolean; mode?: string; json: boolean }) => {
+    .action(async (query: string, opts: { db: string; limit: string; lexical: boolean; semantic?: boolean; mode?: string; json: boolean }) => {
+      // Both flags were removed in 0.4.0. Keeping them as hidden options lets
+      // the error name the replacement instead of Commander's generic
+      // "unknown option" — a migration note, not a silent acceptance.
+      if (opts.mode !== undefined) {
+        console.error(
+          'deepindex search: --mode was removed in 0.4.0 — search is hybrid by default; use --lexical to force lexical search'
+        );
+        process.exit(2);
+      }
+      if (opts.semantic) {
+        console.error(
+          'deepindex search: --semantic was removed in 0.4.0 — search is hybrid by default (lexical fallback when vectors are unavailable)'
+        );
+        process.exit(2);
+      }
       const dbPath = resolve(opts.db);
       if (!existsSync(dbPath)) {
         console.error(`deepindex search: no index — run \`deepindex git-index <repo>\` first`);
@@ -917,8 +937,7 @@ program
         const result = await runSearch(db, {
           query,
           limit: opts.limit,
-          mode: opts.mode,
-          semantic: opts.semantic,
+          lexical: opts.lexical,
           json: opts.json,
         });
         if (result.output !== '') console.log(result.output);

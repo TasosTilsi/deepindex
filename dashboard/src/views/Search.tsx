@@ -223,7 +223,7 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
                 className={mode === m ? 'on' : ''}
                 aria-pressed={mode === m}
                 disabled={disabled}
-                title={disabled ? 'Semantic index unavailable — run deepindex embed --fetch-model' : undefined}
+                title={disabled ? 'Semantic index unavailable — run deepindex semantic setup' : undefined}
                 onClick={() => changeMode(m)}
               >
                 {m}
@@ -257,6 +257,11 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
             )}
           </span>
           <span>MODE: {(request.resultMode ?? mode).toUpperCase()}</span>
+          {/* Server degrades to lexical when vectors are unavailable; the mode
+              label alone would claim hybrid rows that are actually lexical. */}
+          {semanticUnavailable && mode !== 'lexical' && (
+            <span className="score-badge">fallback: lexical</span>
+          )}
         </div>
       )}
       {symbolMatches.length > 0 && (kindFilter === 'all' || kindFilter === 'symbol') && (
@@ -295,7 +300,7 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
       )}
       {semanticUnavailable && mode !== 'lexical' && (
         <div className="hint-card">
-          Semantic index unavailable. Run <code>deepindex embed --fetch-model</code> to enable.
+          Semantic index unavailable. Run <code>deepindex semantic setup</code> to enable.
         </div>
       )}
       {loading && <div className="state"><h2>Searching…</h2></div>}

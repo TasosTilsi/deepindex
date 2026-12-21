@@ -3,7 +3,7 @@
 // exercise the verb logic without spawning a process.
 
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
@@ -18,6 +18,8 @@ import { runExplain } from '../src/commands/explain.js';
 import { runHistory } from '../src/commands/history.js';
 import { runAnalyze } from '../src/commands/analyze.js';
 import { formatCandidates } from '../src/commands/result.js';
+import { embed } from '../src/semantic/embed.js';
+import { topicEmbedder } from './helpers/semantic-mock.js';
 
 /** A non-git directory: syncSafe fails silently and never touches the test repo. */
 let repoPath: string;
@@ -97,11 +99,11 @@ describe('runSearch', () => {
     db.close();
   });
 
-  it('emits lexical entity hits in the existing text shape', async () => {
+  it('--lexical emits lexical entity hits in the existing text shape', async () => {
     const result = await runSearch(db, {
       query: 'auth',
       limit: 10,
-      mode: 'lexical',
+      lexical: true,
       repoPath,
     });
     expect(result.exitCode).toBe(0);
@@ -109,29 +111,89 @@ describe('runSearch', () => {
     expect(result.output).toMatch(/rank -?\d+\.\d{2}/);
   });
 
-  it('emits the API hits as JSON when --json is set', async () => {
+  it('--lexical emits the API hits as JSON with the mode envelope', async () => {
     const result = await runSearch(db, {
       query: 'auth',
       limit: 10,
-      mode: 'lexical',
+      lexical: true,
       json: true,
       repoPath,
     });
     expect(result.exitCode).toBe(0);
-    const parsed = JSON.parse(result.output) as Array<{ type: string; name: string }>;
-    expect(parsed[0]!.name).toBe('auth decision');
+    const parsed = JSON.parse(result.output) as {
+      mode: string;
+      degraded: boolean;
+      results: Array<{ type: string; name: string }>;
+    };
+    expect(parsed.mode).toBe('lexical');
+    expect(parsed.degraded).toBe(false);
+    expect(parsed.results[0]!.name).toBe('auth decision');
   });
 
-  it('treats --semantic as the semantic mode shorthand', async () => {
-    const result = await runSearch(db, {
-      query: 'auth',
-      limit: 10,
-      semantic: true,
-      repoPath,
-    });
-    expect(result.exitCode).toBe(0);
-    // Semantic is disabled by default, so hybridSearch degrades to a lexical page.
-    expect(result.output).toContain('auth decision');
+  it('defaults to lexical when the vector layer is not ready, with a degraded reason', async () => {
+    // "Not cached" is a property of the test, not of the developer's machine.
+    const emptyCache = mkdtempSync(join(tmpdir(), 'deepindex-search-empty-'));
+    const savedCache = process.env.DEEPINDEX_MODEL_CACHE_DIR;
+    const savedPath = process.env.DEEPINDEX_MODEL_PATH;
+    process.env.DEEPINDEX_MODEL_CACHE_DIR = emptyCache;
+    delete process.env.DEEPINDEX_MODEL_PATH;
+    try {
+      const result = await runSearch(db, {
+        query: 'auth',
+        limit: 10,
+        json: true,
+        repoPath,
+      });
+      expect(result.exitCode).toBe(0);
+      const parsed = JSON.parse(result.output) as {
+        mode: string;
+        degraded: boolean;
+        degraded_reason?: string;
+        results: unknown[];
+      };
+      expect(parsed.mode).toBe('lexical');
+      expect(parsed.degraded).toBe(true);
+      expect(parsed.degraded_reason).toMatch(/semantic setup|model/);
+      expect(parsed.results.length).toBeGreaterThan(0);
+    } finally {
+      if (savedCache === undefined) delete process.env.DEEPINDEX_MODEL_CACHE_DIR;
+      else process.env.DEEPINDEX_MODEL_CACHE_DIR = savedCache;
+      if (savedPath !== undefined) process.env.DEEPINDEX_MODEL_PATH = savedPath;
+      rmSync(emptyCache, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults to hybrid when vectors are ready', async () => {
+    const readyRepo = mkdtempSync(join(tmpdir(), 'deepindex-search-ready-'));
+    const modelDir = join(readyRepo, 'models', 'minilm');
+    for (const rel of ['config.json', 'tokenizer.json', 'onnx/model.onnx']) {
+      mkdirSync(join(modelDir, rel, '..'), { recursive: true });
+      writeFileSync(join(modelDir, rel), '{}');
+    }
+    const savedPath = process.env.DEEPINDEX_MODEL_PATH;
+    process.env.DEEPINDEX_MODEL_PATH = modelDir;
+    const readyDb = makeRefDb();
+    try {
+      readyDb
+        .prepare('INSERT INTO entities (id, type, name, content) VALUES (?, ?, ?, ?)')
+        .run('e-ready', 'decision', 'auth decision', 'we chose auth tokens');
+      await embed(readyDb, { rootDir: readyRepo, embedder: topicEmbedder() });
+
+      const result = await runSearch(readyDb, {
+        query: 'auth',
+        limit: 10,
+        repoPath: readyRepo,
+        embedder: topicEmbedder(),
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.output).toContain('[entity] auth decision');
+      expect(result.output).toMatch(/score -?\d+\.\d{3}/);
+    } finally {
+      readyDb.close();
+      if (savedPath === undefined) delete process.env.DEEPINDEX_MODEL_PATH;
+      else process.env.DEEPINDEX_MODEL_PATH = savedPath;
+      rmSync(readyRepo, { recursive: true, force: true });
+    }
   });
 
   it('rejects an invalid --limit with exit 2', async () => {
@@ -140,16 +202,6 @@ describe('runSearch', () => {
       expect(result.exitCode).toBe(2);
       expect(result.error).toMatch(/invalid --limit/);
     }
-  });
-
-  it('rejects an unknown --mode with exit 2', async () => {
-    const result = await runSearch(db, {
-      query: 'auth',
-      mode: 'telepathic',
-      repoPath,
-    });
-    expect(result.exitCode).toBe(2);
-    expect(result.error).toMatch(/invalid --mode/);
   });
 });
 

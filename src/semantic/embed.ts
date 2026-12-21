@@ -191,11 +191,14 @@ export interface SemanticState {
  *  embedded row; every other state names why the lexical path is in effect. */
 export function semanticState(
   db: Database.Database | null,
-  repoPath: string
+  repoPath: string,
+  opts: { modelAvailable?: boolean } = {}
 ): SemanticState {
   const cfg = loadSemanticConfig(repoPath) ?? DEFAULT_SEMANTIC_CONFIG;
   const model = resolveModelName(cfg);
-  const cached = hasCachedModel(model, cfg.modelPath);
+  // An injected embedder/loader is the model for this run (tests, and any
+  // caller that supplies one); otherwise the cache/local export decides.
+  const cached = opts.modelAvailable === true || hasCachedModel(model, cfg.modelPath);
   const base = { enabled: cfg.enabled, cached, model, vectors: 0, vecOk: false };
   const state = (name: SemanticStateName, extra: Partial<SemanticState> = {}): SemanticState => ({
     ...base,

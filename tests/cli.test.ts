@@ -7,6 +7,11 @@ import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { waitFor } from './helpers/wait.js';
 
 const FIXTURE = resolve(process.cwd(), 'fixtures/sample-repo');
+// The suite must not inherit a developer's model cache: with semantic on by
+// default, `index` would auto-embed and a cached model would change search's
+// mode decision (and load native code in CI).
+const EMPTY_MODEL_CACHE = mkdtempSync(join(tmpdir(), 'deepindex-cli-model-cache-'));
+afterAll(() => rmSync(EMPTY_MODEL_CACHE, { recursive: true, force: true }));
 // A fixed port collides with whatever else is listening (another checkout of this suite, a local
 // dev server). Ask the OS for a free one at import time instead — serve.test.ts already uses port 0.
 const SERVE_PORT = (() => {
@@ -30,7 +35,12 @@ function run(
     const cliPath = resolve(process.cwd(), 'src/cli.ts');
     const child = spawn(tsxBin, [cliPath, ...args], {
       cwd: opts.cwd ?? process.cwd(),
-      env: { ...process.env, ...(opts.env ?? {}) },
+      env: {
+        ...process.env,
+        DEEPINDEX_MODEL_CACHE_DIR: EMPTY_MODEL_CACHE,
+        DEEPINDEX_MODEL_PATH: '',
+        ...(opts.env ?? {}),
+      },
     });
     let stdout = '';
     let stderr = '';
@@ -307,10 +317,33 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     expect(r.stderr).toMatch(/invalid --limit/);
   });
 
-  it('search with a bad --mode exits 2', async () => {
+  it('search --mode is rejected with a migration hint', async () => {
     const r = await run(['search', 'auth', '--db', indexedDb, '--mode', 'bogus']);
     expect(r.code).toBe(2);
-    expect(r.stderr).toMatch(/invalid --mode/);
+    expect(r.stderr).toMatch(/--mode was removed/);
+    expect(r.stderr).toMatch(/--lexical/);
+  });
+
+  it('search --semantic is rejected with a migration hint', async () => {
+    const r = await run(['search', 'auth', '--db', indexedDb, '--semantic']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/--semantic was removed/);
+    expect(r.stderr).toMatch(/hybrid by default/);
+  });
+
+  it('search --lexical returns the lexical page', async () => {
+    const r = await run(['search', 'auth', '--db', indexedDb, '--lexical']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toMatch(/\[.*\].*\(rank /);
+  });
+
+  it('search defaults to the lexical fallback when vectors are absent', async () => {
+    const r = await run(['search', 'auth', '--db', indexedDb, '--json']);
+    expect(r.code).toBe(0);
+    const parsed = JSON.parse(r.stdout) as { mode: string; degraded: boolean; results: unknown[] };
+    expect(parsed.mode).toBe('lexical');
+    expect(parsed.degraded).toBe(true);
+    expect(parsed.results.length).toBeGreaterThan(0);
   });
 
   it('install with an unknown --harness exits 2', async () => {
