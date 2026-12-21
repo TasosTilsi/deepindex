@@ -1,12 +1,6 @@
 import { useEffect, useState } from 'react';
-import {
-  State,
-  fetchArchitecture,
-  fetchHotspots,
-  type ArchitectureData,
-  type Hotspot,
-  type Page,
-} from '../useApi';
+import { State, fetchArchitecture, fetchHotspots, type ArchitectureData } from '../useApi';
+import type { Hotspot, Page } from '../../../src/types.js';
 
 interface Props {
   qs: string;

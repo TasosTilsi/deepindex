@@ -1,6 +1,6 @@
 import { useApi, State } from '../useApi';
 import { withProject, timeAgo } from '../util';
-import type { CommitEntry } from '../DetailPanel';
+import type { CommitEntry } from '../../../src/types.js';
 
 interface Props {
   qs: string;

@@ -1,5 +1,6 @@
 import { useState, useEffect, lazy, Suspense } from 'react';
-import DetailPanel, { type Selection, type CommitEntry } from './DetailPanel';
+import DetailPanel, { type Selection } from './DetailPanel';
+import type { CommitEntry } from '../../src/types.js';
 import { withProject } from './util';
 // Lazy-loaded: keeps vis-network out of the initial bundle.
 const Dashboard = lazy(() => import('./views/Dashboard'));

@@ -5,37 +5,14 @@ import { withProject } from './util';
 // dashboard compiles against the same shapes the API returns.
 import type {
   ArchitectureReport,
-  CallHit,
   CycleReport,
-  EntitySummary,
   Hotspot,
   ImpactReport,
   Page,
-  ReferenceKind,
-  ResolutionConfidence,
-  SymbolCommit,
   SymbolContext,
   SymbolDef,
   SymbolHistory,
-  UsageHit,
 } from '../../src/types.js';
-
-export type {
-  ReferenceKind,
-  ResolutionConfidence,
-  SymbolDef,
-  UsageHit,
-  CallHit,
-  Page,
-  SymbolContext,
-  ImpactReport,
-  CycleReport,
-  ArchitectureReport,
-  Hotspot,
-  EntitySummary,
-  SymbolCommit,
-  SymbolHistory,
-};
 
 export type SymbolContextResponse =
   | SymbolContext

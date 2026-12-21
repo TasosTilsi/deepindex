@@ -371,3 +371,23 @@ export interface ExplainResult {
     dropped?: Record<string, number>;
   };
 }
+
+/** One extracted entity inside a commit (dashboard episode view). */
+export interface CommitEntity {
+  id: string;
+  name: string;
+  type: string;
+}
+
+/** One commit with its extracted entities (dashboard episode view). */
+export interface CommitEntry {
+  sha: string;
+  message: string;
+  author: string;
+  author_date: string;
+  insertions: number;
+  deletions: number;
+  commit_type: string;
+  entityCount: number;
+  entities: CommitEntity[];
+}

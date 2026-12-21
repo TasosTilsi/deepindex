@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { useApi, fetchSymbolSearch, type SymbolDef } from '../useApi';
+import { useApi, fetchSymbolSearch } from '../useApi';
+import type { SymbolDef } from '../../../src/types.js';
 import { withProject } from '../util';
 import {
   acceptResponse,

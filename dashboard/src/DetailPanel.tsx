@@ -4,10 +4,9 @@ import {
   fetchHistory,
   fetchImpact,
   fetchSymbolContext,
-  type ImpactReport,
   type SymbolContextResponse,
-  type SymbolHistory,
 } from './useApi';
+import type { CommitEntry, ImpactReport, SymbolHistory } from '../../src/types.js';
 import { withProject, timeAgo } from './util';
 
 /** What is shown in the right detail panel. Entity selections carry just an
@@ -19,24 +18,6 @@ export type Selection =
   | { kind: 'symbol'; id: number }
   | { kind: 'commit'; commit: CommitEntry }
   | null;
-
-export interface CommitEntity {
-  id: string;
-  name: string;
-  type: string;
-}
-
-export interface CommitEntry {
-  sha: string;
-  message: string;
-  author: string;
-  author_date: string;
-  insertions: number;
-  deletions: number;
-  commit_type: string;
-  entityCount: number;
-  entities: CommitEntity[];
-}
 
 interface EntityDetail {
   entity: {

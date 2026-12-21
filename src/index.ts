@@ -90,8 +90,6 @@ export {
   apiEntity,
   apiActivity,
   handleApi,
-  type CommitEntry,
-  type CommitEntity,
   type RelationEntry,
   type ActivityWeek,
 } from './dashboard/api.js';
@@ -256,4 +254,6 @@ export type {
   EntitySummary,
   ExplainResult,
   TargetResolution,
+  CommitEntry,
+  CommitEntity,
 } from './types.js';

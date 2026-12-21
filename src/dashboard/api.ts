@@ -20,6 +20,8 @@ import { symbolHistory } from '../git/history.js';
 import { listProjects, discoverProjects, type ProjectEntry } from '../registry.js';
 import type {
   ArchitectureReport,
+  CommitEntity,
+  CommitEntry,
   CycleReport,
   Hotspot,
   ImpactReport,
@@ -250,24 +252,6 @@ export function apiHealth(db: Database.Database) {
   return getHealth(db);
 }
 
-export interface CommitEntity {
-  id: string;
-  name: string;
-  type: string;
-}
-
-export interface CommitEntry {
-  sha: string;
-  message: string;
-  author: string;
-  author_date: string;
-  insertions: number;
-  deletions: number;
-  commit_type: string;
-  entityCount: number;
-  entities: CommitEntity[];
-}
-
 /** Commit timeline ("episodes") with per-commit extracted entities. */
 export function apiCommits(db: Database.Database, limit = 50): { commits: CommitEntry[] } {
   const commits = db
@@ -406,9 +390,13 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   // Clamp query-supplied limits: NaN or negative values must not reach SQLite
   // (better-sqlite3 rejects NaN binds; LIMIT -1 means "no limit"). A missing
   // param must fall back to the default — Number(null) is 0, so guard it.
-  const limitParam = (raw: string | null, dflt: number): number => {
+  const limitParam = (
+    raw: string | null,
+    dflt: number,
+    max = Number.POSITIVE_INFINITY
+  ): number => {
     const n = raw === null ? Number.NaN : Number(raw);
-    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : dflt;
+    return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), max) : dflt;
   };
   // Symbol ids are integers; a missing/empty/non-integer id is a malformed
   // request (400), while a well-formed unknown id is a 404.
@@ -417,6 +405,10 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     if (raw === null || raw.trim() === '') return null;
     const n = Number(raw);
     return Number.isInteger(n) ? n : null;
+  };
+  const requireId = (): number | { status: 400; body: { error: string } } => {
+    const id = idParam();
+    return id === null ? { status: 400, body: { error: 'invalid id' } } : id;
   };
 
   if (path === '/api/projects') return { status: 200, body: apiProjects(registryPath, rootDir) };
@@ -466,37 +458,37 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   }
   if (path === '/api/symbols/search') {
     const query = q.get('q') ?? '';
-    const limit = Math.min(limitParam(q.get('limit'), DEFAULT_LIMIT), MAX_LIMIT);
+    const limit = limitParam(q.get('limit'), DEFAULT_LIMIT, MAX_LIMIT);
     return { status: 200, body: apiSymbolSearch(db, query, limit) };
   }
   if (path === '/api/symbol') {
-    const id = idParam();
-    if (id === null) return { status: 400, body: { error: 'invalid id' } };
+    const id = requireId();
+    if (typeof id !== 'number') return id;
     const body = apiSymbol(db, id);
     if (!body) return { status: 404, body: { error: 'symbol not found' } };
     return { status: 200, body };
   }
   if (path === '/api/impact') {
-    const id = idParam();
-    if (id === null) return { status: 400, body: { error: 'invalid id' } };
+    const id = requireId();
+    if (typeof id !== 'number') return id;
     const body = apiImpact(db, id);
     if (!body) return { status: 404, body: { error: 'symbol not found' } };
     return { status: 200, body };
   }
   if (path === '/api/history') {
-    const id = idParam();
-    if (id === null) return { status: 400, body: { error: 'invalid id' } };
-    const limit = Math.min(limitParam(q.get('limit'), 50), MAX_LIMIT);
+    const id = requireId();
+    if (typeof id !== 'number') return id;
+    const limit = limitParam(q.get('limit'), 50, MAX_LIMIT);
     const body = apiHistory(db, repoRootFor(db, rootDir), id, limit);
     if (!body) return { status: 404, body: { error: 'symbol not found' } };
     return { status: 200, body };
   }
   if (path === '/api/architecture') {
-    const limit = Math.min(limitParam(q.get('limit'), MAX_LIMIT), MAX_LIMIT);
+    const limit = limitParam(q.get('limit'), MAX_LIMIT, MAX_LIMIT);
     return { status: 200, body: apiArchitecture(db, limit) };
   }
   if (path === '/api/hotspots') {
-    const limit = Math.min(limitParam(q.get('limit'), DEFAULT_LIMIT), MAX_LIMIT);
+    const limit = limitParam(q.get('limit'), DEFAULT_LIMIT, MAX_LIMIT);
     return { status: 200, body: apiHotspots(db, limit) };
   }
   return { status: 404, body: { error: 'not found' } };
