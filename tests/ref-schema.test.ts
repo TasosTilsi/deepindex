@@ -1,6 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import Database from 'better-sqlite3';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb, StoreVersionError } from '../src/graph/db.js';
@@ -196,17 +196,26 @@ describe('schema v8/v9/v10/v11/v12', () => {
     }
   });
 
-  it('refuses a store newer than this binary before running any DDL', () => {
+  it('refuses a store newer than this binary before touching the file or running DDL', () => {
     const dir = mkdtempSync(join(tmpdir(), 'deepindex-ref-schema-'));
     const dbPath = join(dir, 'test.db');
     try {
       const db = initDb(dbPath);
-      db.pragma('user_version = 13');
       db.exec('DROP TABLE IF EXISTS local_bindings');
+      // Rollback journal: opening the store used to flip it to WAL (a write) before the guard.
+      db.pragma('journal_mode = DELETE');
+      db.pragma('user_version = 13');
       closeDb();
 
+      const before = readFileSync(dbPath);
+      const mtimeBefore = statSync(dbPath).mtimeMs;
       expect(() => initDb(dbPath)).toThrow(StoreVersionError);
-      // The guard ran before the v12 DDL: the dropped table was not recreated.
+      // The guard reads user_version first, so neither the WAL pragma nor the v12 DDL
+      // touched the file.
+      expect(readFileSync(dbPath).equals(before)).toBe(true);
+      expect(statSync(dbPath).mtimeMs).toBe(mtimeBefore);
+
+      // The dropped table was not recreated either.
       const raw = new Database(dbPath, { readonly: true });
       const tables = raw
         .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'local_bindings'")

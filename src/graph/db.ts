@@ -458,12 +458,16 @@ let _db: Database.Database | null = null;
 export function initDb(dbPath: string): Database.Database {
   mkdirSync(dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
+  // Read the version BEFORE any pragma or DDL. A store written by a newer deepindex must be
+  // refused untouched: switching the journal mode is already a write, and running this
+  // package's DDL against an unknown shape could only mis-migrate it.
+  const v = db.pragma('user_version', { simple: true }) as number;
+  if (v > SCHEMA_VERSION) {
+    db.close();
+    throw new StoreVersionError(v);
+  }
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
-  // Read the version BEFORE any DDL. A store written by a newer deepindex must be refused
-  // untouched: running this package's DDL against an unknown shape could only mis-migrate it.
-  const v = db.pragma('user_version', { simple: true }) as number;
-  if (v > SCHEMA_VERSION) throw new StoreVersionError(v);
   db.exec(SCHEMA);
   db.exec(SCHEMA_V2);
   db.exec(SCHEMA_V3);
