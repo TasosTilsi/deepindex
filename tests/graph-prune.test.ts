@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { initDb } from '../src/graph/db.js';
@@ -420,11 +420,16 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
     const repo = makeRepo({ 'a.ts': 'export function keep() { return 1; }\n' });
     await buildGraph(repo.db, repo.dir);
     const filesBefore = count(repo.db, 'SELECT COUNT(*) AS c FROM files');
+    // The same root path is gone. Indexing a *different* root is refused by the root
+    // guard (root-switch.test.ts); this test is about the transient missing-root prune guard.
+    const gone = `${repo.dir}-gone`;
+    renameSync(repo.dir, gone);
+    cleanup.push(() => rmSync(gone, { recursive: true, force: true }));
 
     const spy = vi.spyOn(console, 'error').mockImplementation(() => {});
     let warned = false;
     try {
-      await buildGraph(repo.db, join(repo.dir, 'does-not-exist'));
+      await buildGraph(repo.db, repo.dir);
       warned = spy.mock.calls.some((call) =>
         String(call[0]).includes('not an existing directory')
       );
@@ -443,13 +448,13 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
     const symbolsBefore = count(repo.db, 'SELECT COUNT(*) AS c FROM symbols');
     expect(filesBefore).toBe(1);
 
-    const emptyDir = mkdtempSync(join(tmpdir(), 'deepindex-empty-walk-'));
-    cleanup.push(() => rmSync(emptyDir, { recursive: true, force: true }));
+    // Empty the same root: a transient walk of zero files, not a deliberate root switch.
+    repo.remove('a.ts');
 
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     let warned = false;
     try {
-      await buildGraph(repo.db, emptyDir);
+      await buildGraph(repo.db, repo.dir);
       warned = errSpy.mock.calls.some((call) => String(call[0]).includes('refusing to prune'));
     } finally {
       // mockRestore() also clears the recorded calls, so read them first.
