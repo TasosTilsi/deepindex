@@ -8,15 +8,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries reference the issue that drove the change. Every measured number in this file comes
 from a recorded run in the repository named in the entry; nothing is estimated.
 
-## [0.4.0] — 2026-12-12
+## [0.4.0] — 2026-12-21
 
-Reference graph & code intelligence. The schema reaches **v12** (the v12 binding-scope
-migration is part of this unreleased 0.4.0 line; until it lands, the on-disk shape is v11 and
-the same one-time re-parse rule applies): raw symbol occurrences, resolved references/calls,
-SimHash fingerprints, scope/import bindings, and per-symbol source columns; new CLI verbs, six
-MCP tools, dashboard endpoints and an Architecture view expose them. Also ships the post-0.3.4
-fixes (#3–#17), the pre-release backlog items (#23), and the Claude Code hook corrections (#25)
-recorded below.
+Reference graph & code intelligence. The schema reaches **v12**: raw symbol occurrences,
+resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
+columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
+them. Semantic search is now the default: install enables it and fetches the pinned model on a
+terminal, while pipes stay network-free and every command degrades to lexical. The
+`embed --fetch-model` and `search --mode` flags are removed in favor of `deepindex semantic
+setup` and hybrid-by-default search. No-change git sync and incremental builds are
+substantially faster. Also ships the post-0.3.4 fixes (#3–#17), the pre-release backlog items
+(#23), and the Claude Code hook corrections (#25) recorded below.
 
 ### Added — reference graph and code intelligence
 
