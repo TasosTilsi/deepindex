@@ -3,6 +3,7 @@
 
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { REFERENCE_KINDS } from '../types.js';
 import { searchEntities, getRelatedRecursive, type SearchHit } from '../git/search.js';
 import { syncSafe } from '../git/indexer.js';
 import { projectFullGraph } from '../graph/projection.js';
@@ -79,17 +80,6 @@ const symbolTargetSchema = z
   .union([z.string(), z.number().int()])
   .describe('Symbol id, #id, path:name, path#name, bare name, or Class.method');
 
-const REFERENCE_KIND_VALUES = [
-  'call',
-  'reference',
-  'type',
-  'extends',
-  'implements',
-  'new',
-  'jsx',
-  'decorator',
-] as const;
-
 export const findSymbolSchema = {
   query: z.string().describe('Symbol name or substring to search for'),
   limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
@@ -98,7 +88,7 @@ export const findSymbolSchema = {
 
 export const findUsagesSchema = {
   symbol: symbolTargetSchema,
-  kind: z.enum(REFERENCE_KIND_VALUES).optional().describe('Only return this reference kind'),
+  kind: z.enum(REFERENCE_KINDS).optional().describe('Only return this reference kind'),
   limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
   offset: z.number().int().min(0).default(0).optional(),
   includeUnresolved: z

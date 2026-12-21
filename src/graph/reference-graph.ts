@@ -1,7 +1,11 @@
 import type Database from 'better-sqlite3';
 import type { ParsedBinding, ParsedImportBinding, ParsedReference } from './parse.js';
 import { LANGUAGE_CONFIGS } from '../parser/languages.js';
-import { INTERNAL_SYMBOL_KINDS, NESTED_TYPE_KINDS } from './taxonomy.js';
+import {
+  CALL_PATH_EDGE_KINDS,
+  INTERNAL_SYMBOL_KINDS,
+  NESTED_TYPE_KINDS,
+} from './taxonomy.js';
 import { buildSpanLineIndex, innermostContaining } from './span-index.js';
 
 /** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
@@ -509,7 +513,7 @@ const RECEIVER_MEMBER_KINDS: ReadonlySet<string> = new Set([
 /** Reference kind → graph edge kind. Plain usages (`reference`, `type`, `decorator`)
  *  are not call edges and stay out of the edge table. */
 const EDGE_KIND_BY_REFERENCE_KIND: Readonly<
-  Record<string, 'calls' | 'extends' | 'implements' | undefined>
+  Record<string, (typeof CALL_PATH_EDGE_KINDS)[number] | undefined>
 > = {
   call: 'calls',
   new: 'calls',
@@ -1124,14 +1128,14 @@ export function buildReferenceEdges(db: Database.Database): number {
     .all() as Array<{ fromId: number; toId: number; kind: string }>;
 
   const deleteStale = db.prepare(
-    `DELETE FROM edges WHERE kind IN ('calls', 'extends', 'implements')`
+    `DELETE FROM edges WHERE kind IN (${CALL_PATH_EDGE_KINDS.map(() => '?').join(', ')})`
   );
   const insert = db.prepare(
     'INSERT OR IGNORE INTO edges (from_symbol_id, to_symbol_id, kind) VALUES (?, ?, ?)'
   );
 
   const rebuild = db.transaction(() => {
-    deleteStale.run();
+    deleteStale.run(...CALL_PATH_EDGE_KINDS);
     let inserted = 0;
     for (const row of rows) {
       const edgeKind = EDGE_KIND_BY_REFERENCE_KIND[row.kind];

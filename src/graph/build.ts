@@ -6,6 +6,7 @@ import { parseFile, type ParseResult } from './parse.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
 import { ignoredDirs } from './ignore.js';
 import { readDirSafe } from './walk.js';
+import { CALL_REFERENCE_KINDS } from './taxonomy.js';
 import {
   buildPackageIndex,
   fqnForSource,
@@ -90,16 +91,6 @@ function sameRoot(left: string, right: string): boolean {
  *  absence means a store can carry file rows with no occurrences (an upgrade, or an interrupted
  *  build), which the name-set comparison alone cannot detect. */
 const REFERENCES_EXTRACTED_KEY = 'references_extracted_at';
-
-/** Reference kinds retained regardless of the final symbol-name set. Must match the
- *  parser's `NON_FILTERABLE_KINDS`: calls and heritage are always useful to resolve. */
-const NON_FILTERABLE_KINDS: ReadonlySet<string> = new Set([
-  'call',
-  'new',
-  'jsx',
-  'extends',
-  'implements',
-]);
 
 // Supported extensions = every tree-sitter language (single source:
 // EXT_TO_LANG from languages.ts) + '.sql' (handled by extractSql, not a
@@ -500,7 +491,7 @@ async function buildGraphLocked(
     // Filter against the final name set (call/heritage kinds are always kept) and insert in
     // the same transaction, so a file never exposes a half-rebuilt occurrence set.
     const kept = references.filter(
-      (ref) => NON_FILTERABLE_KINDS.has(ref.kind) || namesAfter.has(ref.name)
+      (ref) => CALL_REFERENCE_KINDS.includes(ref.kind) || namesAfter.has(ref.name)
     );
     insertReferences(db, fileId, kept, insertedSymbols);
     writeFingerprints(db, fileId, content, insertedSymbols);

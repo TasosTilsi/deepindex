@@ -19,6 +19,7 @@ import {
   type SymbolRow,
 } from './symbol-rows.js';
 import {
+  CALL_PATH_EDGE_KINDS,
   CALL_REFERENCE_KINDS,
   INTERNAL_SYMBOL_KINDS,
   NESTED_TYPE_KINDS,
@@ -613,9 +614,6 @@ export function callees(
     offset: normalizeOffset(opts.offset),
   });
 }
-
-/** Edge kinds the call-path tracer follows (reference-graph edges, not imports). */
-const CALL_PATH_EDGE_KINDS: readonly string[] = ['calls', 'extends', 'implements'];
 
 const DEFAULT_MAX_DEPTH = 5;
 const MAX_MAX_DEPTH = 10;

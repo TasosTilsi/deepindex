@@ -33,6 +33,9 @@ export const CALL_REFERENCE_KINDS: readonly ReferenceKind[] = [
   'implements',
 ];
 
+/** `edges.kind` values that form the symbol call graph (call-path traversal and rebuild). */
+export const CALL_PATH_EDGE_KINDS = ['calls', 'extends', 'implements'] as const;
+
 /**
  * Reference kinds `usages --calls-only` keeps. Deliberately narrower than the
  * call-graph set: inheritance occurrences are not call sites.

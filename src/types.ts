@@ -145,16 +145,19 @@ export interface RepairCost {
 // storage counterpart is schema v8–v10 (`symbol_refs`/`symbol_fingerprints` are
 // v8 tables; v10 adds the symbol span columns).
 
-/** Occurrence kinds stored in `symbol_refs.kind`. */
-export type ReferenceKind =
-  | 'call'
-  | 'reference'
-  | 'type'
-  | 'extends'
-  | 'implements'
-  | 'new'
-  | 'jsx'
-  | 'decorator';
+/** Occurrence kinds stored in `symbol_refs.kind`, as a runtime tuple for validators. */
+export const REFERENCE_KINDS = [
+  'call',
+  'reference',
+  'type',
+  'extends',
+  'implements',
+  'new',
+  'jsx',
+  'decorator',
+] as const;
+
+export type ReferenceKind = (typeof REFERENCE_KINDS)[number];
 
 /** Resolution outcome stored in `symbol_refs.confidence`. */
 export type ResolutionConfidence = 'exact' | 'heuristic' | 'unresolved';

@@ -12,7 +12,7 @@ import {
   type NormalizedKind,
 } from '../parser/languages.js';
 import type { ReferenceKind } from '../types.js';
-import { INTERNAL_SYMBOL_KINDS } from './taxonomy.js';
+import { CALL_REFERENCE_KINDS, INTERNAL_SYMBOL_KINDS } from './taxonomy.js';
 import { buildSpanLineIndex, innermostContaining } from './span-index.js';
 
 export interface ParsedSymbol {
@@ -1065,14 +1065,6 @@ function rustUseBindings(argument: SyntaxNode, source: string): ParsedImportBind
 // Reference occurrence extraction (Task 1.2).
 
 /** Kinds that incremental builds must retain even when their name is filtered out. */
-const NON_FILTERABLE_KINDS: ReadonlySet<ReferenceKind> = new Set<ReferenceKind>([
-  'call',
-  'new',
-  'jsx',
-  'extends',
-  'implements',
-]);
-
 /** Node types that build a value rather than call one. */
 const CONSTRUCTION_NODES: ReadonlySet<string> = new Set([
   'new_expression',
@@ -2194,7 +2186,7 @@ function collectReferences(
         !isDeclarationKeywordTarget(node, langKey)
       ) {
         const classified = classifyReference(node, callTypes, referenceTypes);
-        const keepRegardless = NON_FILTERABLE_KINDS.has(classified.kind);
+        const keepRegardless = CALL_REFERENCE_KINDS.includes(classified.kind);
         const filtered =
           opts.nameFilter !== undefined &&
           !keepRegardless &&
