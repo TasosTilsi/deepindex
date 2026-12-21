@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "better-sqlite3": "^11.5.0",
+    "better-sqlite3": "^12.11.1",
     "chokidar": "^4.0.0",
     "commander": "^12.1.0",
     "js-yaml": "^5.4.1",
