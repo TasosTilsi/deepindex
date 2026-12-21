@@ -16,6 +16,8 @@ import { getProject, defaultRegistryPath } from './registry.js';
 export interface ServeOptions {
   port?: number;
   host?: string;
+  /** Required to bind a non-loopback host: the dashboard has no authentication. */
+  allowRemote?: boolean;
   dbPath?: string;
   dashboardDir?: string;
   registryPath?: string;
@@ -172,6 +174,17 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
   return new Promise((resolvePromise, reject) => {
     const port = opts.port ?? DEFAULT_PORT;
     const host = opts.host ?? DEFAULT_HOST;
+    // The API is unauthenticated. A non-loopback bind is a deliberate act, not a default.
+    if (
+      opts.allowRemote !== true &&
+      !LOOPBACK_HOSTS.has(host) &&
+      !LOOPBACK_HOSTS.has(hostOnly(host))
+    ) {
+      throw new Error(
+        `serve: refusing to bind ${host} without authentication — pass allowRemote: true ` +
+          'to expose the unauthenticated dashboard'
+      );
+    }
     const dbPath = opts.dbPath ?? DEFAULT_DB;
     const dashboardDir = resolveDashboardDir(opts.dashboardDir);
     const registryPath = opts.registryPath ?? defaultRegistryPath();

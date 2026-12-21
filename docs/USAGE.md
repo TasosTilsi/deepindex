@@ -433,7 +433,7 @@ The following commands are hidden from `deepindex --help` (they're niche or inte
 deepindex serve --port 7331
 ```
 
-`deepindex serve` reads the **project registry** (`~/.deepindex/projects.json`) and serves a **multi-project dashboard** on localhost. Every `deepindex index <repo>` registers the project, so the dashboard shows all indexed projects with a project selector.
+`deepindex serve` reads the **project registry** (`~/.deepindex/projects.json`) and serves a **multi-project dashboard** on localhost. The CLI binds loopback only; the library `serve({ host })` refuses a non-loopback host unless the caller passes `allowRemote: true`, because the dashboard and its API have no authentication. Every `deepindex index <repo>` registers the project, so the dashboard shows all indexed projects with a project selector.
 
 ```bash
 # Dashboard API

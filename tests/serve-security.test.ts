@@ -120,6 +120,22 @@ describe('local request guard', () => {
       ).ok
     ).toBe(false);
   });
+
+  it('refuses a non-loopback bind unless the caller opts in', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-serve-remote-'));
+    try {
+      await expect(
+        serve({
+          port: 0,
+          host: '0.0.0.0',
+          dbPath: join(dir, 'test.db'),
+          dashboardDir: join(dir, 'none'),
+        })
+      ).rejects.toThrow(/allowRemote/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
 
 // Port 0 lets the OS pick a free port. CTX_TEST_SKIP_SERVE mirrors the convention in serve.test.ts
