@@ -61,14 +61,23 @@ export async function sessionStart(
   const elapsed = () => now() - start;
   const parts: string[] = [];
   try {
-    // Step 1: git sync (sync, deterministic, cursor-guarded).
-    const r = gitSync(db, absRepo);
-    parts.push(`git sync: ${r.commitsProcessed} commits, ${r.entitiesInserted} entities inserted`);
+    // Budget gate covers every step: a session that is already past its budget
+    // defers git sync and re-index too. Both are cursor/hash guarded, so the
+    // next session resumes exactly where this one stopped.
+    if (elapsed() < budgetMs) {
+      // Step 1: git sync (sync, deterministic, cursor-guarded).
+      const r = gitSync(db, absRepo);
+      parts.push(`git sync: ${r.commitsProcessed} commits, ${r.entitiesInserted} entities inserted`);
 
-    // Step 2: incremental re-index (buildGraph hash-diff). Always applied —
-    // deterministic and cheap for unchanged repos.
-    const stats = await buildGraph(db, absRepo);
-    parts.push(`indexed ${stats.fileCount} files, ${stats.symbolCount} symbols`);
+      // Step 2: incremental re-index (buildGraph hash-diff). Always applied —
+      // deterministic and cheap for unchanged repos.
+      const stats = await buildGraph(db, absRepo);
+      parts.push(`indexed ${stats.fileCount} files, ${stats.symbolCount} symbols`);
+    } else {
+      parts.push(
+        `session budget (${budgetMs}ms) expired before git sync — sync and index deferred (safe: cursor/hash guards resume them next session)`
+      );
+    }
 
     // Step 3: budget-gated staleness-first re-embed (lazy model load, D-26c).
     // REVIEW-FIX W1: the auto-embed step is GATED before any work — a default

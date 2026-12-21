@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -68,6 +69,31 @@ describe('git indexer', () => {
   it('gitSync processes 0 commits when up to date', () => {
     const r = gitSync(db, FIXTURE);
     expect(r.commitsProcessed).toBe(0);
+  });
+
+  it('no-change sync runs exactly one git command (rev-parse HEAD)', () => {
+    const head = (
+      execFileSync('git', ['rev-parse', 'HEAD'], { cwd: FIXTURE, encoding: 'utf8' }) as string
+    ).trim();
+    const cursor = db
+      .prepare("SELECT value FROM metadata WHERE key = 'last_indexed_sha'")
+      .get() as { value: string };
+    expect(cursor.value).toBe(head);
+
+    const calls: string[][] = [];
+    const r = gitSync(db, FIXTURE, {
+      runGit: (_root, args) => {
+        calls.push(args);
+        return head;
+      },
+    });
+    expect(r).toEqual({
+      commitsProcessed: 0,
+      entitiesInserted: 0,
+      entitiesUpdated: 0,
+      relationshipsWritten: 0,
+    });
+    expect(calls).toEqual([['rev-parse', 'HEAD']]);
   });
 
   it('gitSync auto-inits on a fresh DB (no cursor)', () => {

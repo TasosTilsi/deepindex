@@ -227,9 +227,9 @@ describe('sessionStart auto-chain (HOOK-04, D-26c/D-29)', () => {
     expect(loader).toHaveBeenCalledTimes(0);
   });
 
-  // (c) Budget expiry: budgetMs 0 skips the embed step but git sync + index
-  // still apply, ok stays true (cursor/hash guards make deferral safe).
-  it('budgetMs 0 defers the embed step while git sync and index still apply', async () => {
+  // (c) Budget expiry: budgetMs 0 defers every step — git sync, re-index and
+  // embed — and ok stays true (cursor/hash guards make deferral safe).
+  it('budgetMs 0 defers git sync, re-index and embed', async () => {
     const { appendFileSync } = await import('node:fs');
     appendFileSync(join(fixture, 'src', 'mul.ts'), '// budget test mutation\n');
     const loader = vi.fn(async (m: string) => fakeEmbedder(m));
@@ -238,8 +238,8 @@ describe('sessionStart auto-chain (HOOK-04, D-26c/D-29)', () => {
       loader,
     });
     expect(r.ok).toBe(true);
-    expect(r.message).toContain('git sync');
-    expect(r.message).toContain('indexed');
+    expect(r.message).not.toContain('git sync:');
+    expect(r.message).not.toContain('indexed ');
     expect(r.message).toContain('deferred');
     expect(loader).toHaveBeenCalledTimes(0);
   });

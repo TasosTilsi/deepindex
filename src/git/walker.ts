@@ -21,6 +21,9 @@ export interface CommitRecord {
   parentSha: string | null;
 }
 
+/** Runs one git command; injectable so tests can observe or replace invocations. */
+export type GitRunner = (repoRoot: string, args: string[]) => string;
+
 /** Run a git command against repoRoot, returning trimmed stdout or '' on error. */
 export function git(repoRoot: string, args: string[]): string {
   try {
@@ -39,6 +42,11 @@ export function git(repoRoot: string, args: string[]): string {
   } catch {
     return '';
   }
+}
+
+/** Current HEAD commit, or '' when `repoRoot` is not a git work tree. */
+export function headSha(repoRoot: string, run: GitRunner = git): string {
+  return run(repoRoot, ['rev-parse', 'HEAD']);
 }
 
 /**
@@ -176,8 +184,8 @@ function parseLog(raw: string): Array<{
 }
 
 /** Walk all non-merge commits oldest-first. */
-export function walkCommits(repoRoot: string): CommitRecord[] {
-  const raw = git(repoRoot, [
+export function walkCommits(repoRoot: string, run: GitRunner = git): CommitRecord[] {
+  const raw = run(repoRoot, [
     'log',
     '--reverse',
     '--format=%H%x1f%an%x1f%aI%x1f%cI%x1f%P%x1f%s%x1e',
@@ -194,8 +202,8 @@ export function walkCommits(repoRoot: string): CommitRecord[] {
       authorDate: c.authorDate,
       committerDate: c.committerDate,
       message: c.message,
-      diff: fetchDiff(repoRoot, c.sha, c.parentSha),
-      filesChanged: fetchFilesChanged(repoRoot, c.sha, c.parentSha),
+      diff: fetchDiff(repoRoot, c.sha, c.parentSha, run),
+      filesChanged: fetchFilesChanged(repoRoot, c.sha, c.parentSha, run),
       insertions: 0,
       deletions: 0,
       parentSha: c.parentSha,
@@ -205,21 +213,31 @@ export function walkCommits(repoRoot: string): CommitRecord[] {
 }
 
 /** Diff vs first parent, truncated to DIFF_MAX_CHARS; initial commit uses --stat. */
-export function fetchDiff(repoRoot: string, sha: string, parentSha: string | null): string {
+export function fetchDiff(
+  repoRoot: string,
+  sha: string,
+  parentSha: string | null,
+  run: GitRunner = git
+): string {
   let diff: string;
   if (parentSha) {
-    diff = git(repoRoot, ['diff', parentSha, sha, '--']);
+    diff = run(repoRoot, ['diff', parentSha, sha, '--']);
   } else {
-    diff = git(repoRoot, ['show', '--stat', sha, '--']);
+    diff = run(repoRoot, ['show', '--stat', sha, '--']);
   }
   return diff.slice(0, DIFF_MAX_CHARS);
 }
 
 /** Changed file paths for a commit (via --name-only). */
-export function fetchFilesChanged(repoRoot: string, sha: string, parentSha: string | null): string[] {
+export function fetchFilesChanged(
+  repoRoot: string,
+  sha: string,
+  parentSha: string | null,
+  run: GitRunner = git
+): string[] {
   const raw = parentSha
-    ? git(repoRoot, ['diff', '--name-only', parentSha, sha, '--'])
-    : git(repoRoot, ['show', '--name-only', '--format=', sha, '--']);
+    ? run(repoRoot, ['diff', '--name-only', parentSha, sha, '--'])
+    : run(repoRoot, ['show', '--name-only', '--format=', sha, '--']);
   return raw ? raw.split('\n').filter(Boolean) : [];
 }
 

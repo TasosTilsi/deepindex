@@ -3,7 +3,15 @@
 // last_indexed_sha cursor (D-13).
 
 import type Database from 'better-sqlite3';
-import { fromTopLevelPaths, gitTopLevel, walkCommits, type CommitRecord } from './walker.js';
+import {
+  fromTopLevelPaths,
+  git,
+  gitTopLevel,
+  headSha,
+  walkCommits,
+  type CommitRecord,
+  type GitRunner,
+} from './walker.js';
 import {
   extractDeterministic,
   deriveRelationships,
@@ -21,6 +29,18 @@ export interface IndexResult {
   entitiesUpdated: number;
   relationshipsWritten: number;
 }
+
+export interface GitSyncOptions {
+  /** Test seam: observe or replace every git invocation made by the sync. */
+  runGit?: GitRunner;
+}
+
+const ZERO_RESULT: IndexResult = {
+  commitsProcessed: 0,
+  entitiesInserted: 0,
+  entitiesUpdated: 0,
+  relationshipsWritten: 0,
+};
 
 /** Derive commit_type from conventional-commit prefix (D-16). */
 export function deriveCommitType(message: string): string {
@@ -197,14 +217,26 @@ export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
 }
 
 /** Incremental sync: only commits since last_indexed_sha; auto-init if no DB. */
-export function gitSync(db: Database.Database, repoRoot: string): IndexResult {
+export function gitSync(
+  db: Database.Database,
+  repoRoot: string,
+  opts: GitSyncOptions = {}
+): IndexResult {
+  const run = opts.runGit ?? git;
+  // One `rev-parse HEAD` decides whether there is anything to walk: an unchanged
+  // HEAD means no new commits, so skip the `git log` and its two subprocesses per
+  // commit. A merge HEAD differs from the recorded non-merge cursor and falls
+  // through to the walk, which still returns zeros.
+  const head = headSha(repoRoot, run);
   const lastSha = readLastSha(db);
-  const all = walkCommits(repoRoot);
+  if (head !== '' && lastSha !== null && head === lastSha) return ZERO_RESULT;
+
+  const all = walkCommits(repoRoot, run);
   // Filter first: only the commits that will be processed need their paths rebased.
   const newCommits = commitsAfter(all, lastSha);
   rebaseChangedPaths(newCommits, repoRoot);
   if (newCommits.length === 0) {
-    return { commitsProcessed: 0, entitiesInserted: 0, entitiesUpdated: 0, relationshipsWritten: 0 };
+    return ZERO_RESULT;
   }
   const tx = db.transaction(() => {
     const r = processCommits(db, newCommits);
