@@ -39,8 +39,9 @@ export interface ExplainAmbiguity {
 
 export type ExplainOutcome = ExplainResult | ExplainAmbiguity | null;
 
-/** Approximate token count used by every budget decision. */
-function tokenCost(value: unknown): number {
+/** Approximate token count used by every budget decision. Exported so the
+ *  task-scoped recall surface measures with this one function, not a copy. */
+export function tokenCost(value: unknown): number {
   return Math.ceil(JSON.stringify(value).length / 4);
 }
 

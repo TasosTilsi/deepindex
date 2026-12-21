@@ -15,6 +15,7 @@ import { callPath } from './graph/query.js';
 import { impact, testsFor } from './graph/analysis.js';
 import { searchEntities, getRelatedRecursive } from './git/search.js';
 import { retrieve, tokenize } from './retrieve.js';
+import { tokenCost } from './explain.js';
 import type {
   RecallCallPath,
   RecallKnowledgeItem,
@@ -30,6 +31,11 @@ export interface RecallOptions {
   budgetTokens?: number;
   /** Only match files under this repository-relative prefix. */
   path?: string;
+  /**
+   * Weakest confidence this answer may carry without a `fallback` notice.
+   * Defaults to `heuristic`, which means only a zero-match (`unresolved`) answer falls back.
+   */
+  confidenceFloor?: ResolutionConfidence;
 }
 
 const DEFAULT_BUDGET_TOKENS = 4_000;
@@ -44,9 +50,11 @@ const MAX_RELATED = 3;
 const SIGNATURE_LIMIT = 120;
 const KNOWLEDGE_TYPES = ['decision', 'bug_fix', 'pattern'] as const;
 
-/** Approximate token count, identical to the existing composite surface. */
-function tokenCost(value: unknown): number {
-  return Math.ceil(JSON.stringify(value).length / 4);
+/** From weakest to strongest, for the confidence-floor comparison. */
+const CONFIDENCE_ORDER: readonly ResolutionConfidence[] = ['unresolved', 'heuristic', 'exact'];
+
+function belowFloor(confidence: ResolutionConfidence, floor: ResolutionConfidence): boolean {
+  return CONFIDENCE_ORDER.indexOf(confidence) < CONFIDENCE_ORDER.indexOf(floor);
 }
 
 /** A symbol row with the file path its declaration lives in. */
@@ -390,9 +398,12 @@ export function recall(
       ? { paths: { callPaths, impact: impactItems, tests: testItems } }
       : {}),
     ...(knowledge.length > 0 ? { knowledge } : {}),
-    ...(confidence === 'unresolved'
+    ...(belowFloor(confidence, opts.confidenceFloor ?? 'heuristic')
       ? {
-          fallback: `No indexed evidence for "${task}". Run a native search; if the index is stale, run deepindex index.`,
+          fallback:
+            confidence === 'unresolved'
+              ? `No indexed evidence for "${task}". Run a native search; if the index is stale, run deepindex index.`
+              : `Only ${confidence} evidence linked "${task}" to this code. Verify with a native search before relying on it.`,
         }
       : {}),
   };

@@ -232,9 +232,14 @@ Each phase is independently revertable.
 
 ## Implementation notes (recorded after landing, 2026-12-21)
 
-- Budget accounting reuses `explain`'s approximate-token formula exactly; a test asserts both
-  surfaces report `usedTokens` through the same `chars / 4` measurement. Sections drop
-  last-to-first as specified here (knowledge, paths, source, symbols), not proportionally.
+- Budget accounting reuses `explain`'s measurement: `tokenCost` is exported from `explain.ts` and
+  imported by `recall.ts`, and the parity test imports that same function rather than re-deriving
+  the formula, so a change in `explain` breaks the recall test. Sections drop last-to-first as
+  specified here (knowledge, paths, source, symbols), not proportionally; a boundary test walks
+  each drop in order.
+- `fallback` is gated on a configured floor: `confidenceFloor` (`minConfidence` on the MCP tool),
+  default `heuristic`, so a zero-match `unresolved` answer falls back and a caller can demand
+  `exact` to flag heuristic matches too.
 - Knowledge linkage uses `entity_symbols` and `commit_files` first, then falls back to a
   deterministic match of the entity's own text against the matched file path or file stem. The
   fallback exists because a first-ever git sync populates `commit_files` only for files already

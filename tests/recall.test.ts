@@ -21,10 +21,9 @@ import { createGitFixture } from './helpers/git-fixture.js';
 
 const SAMPLE = resolve(process.cwd(), 'fixtures/sample-repo');
 
-/** The exact formula both composite surfaces must report. */
-function tokenCost(value: unknown): number {
-  return Math.ceil(JSON.stringify(value).length / 4);
-}
+// The shared measurement, imported from the existing composite surface: if
+// explain.ts changes how it counts tokens, these assertions fail.
+import { tokenCost } from '../src/explain.js';
 
 describe('recall: golden output on fixtures/sample-repo', () => {
   const root = mkdtempSync(join(tmpdir(), 'deepindex-recall-sample-'));
@@ -85,6 +84,41 @@ describe('recall: golden output on fixtures/sample-repo', () => {
     expect(r.fallback).toMatch(/deepindex_recall|search/i);
     expect(r.symbols).toBeUndefined();
     expect(r.source).toBeUndefined();
+  });
+
+  it('honours a confidence floor: a heuristic match below it carries fallback', () => {
+    const exact = recall(db, SAMPLE, 'foo', { budgetTokens: 8000 });
+    expect(exact.coverage.confidence).toBe('exact');
+    expect(exact.fallback).toBeUndefined();
+
+    // A heuristic match (only the file path matched) has no fallback at the
+    // default floor, but does once the caller demands exact confidence.
+    const heuristic = recall(db, SAMPLE, 'counter zzz', { budgetTokens: 8000 });
+    expect(heuristic.coverage.confidence).toBe('heuristic');
+    expect(heuristic.fallback).toBeUndefined();
+    const strict = recall(db, SAMPLE, 'counter zzz', {
+      budgetTokens: 8000,
+      confidenceFloor: 'exact',
+    });
+    expect(strict.coverage.confidence).toBe('heuristic');
+    expect(strict.fallback).toBeTruthy();
+  });
+
+  it('returns zeroed coverage plus fallback for an empty store', () => {
+    const empty = initDb(join(root, 'empty.db'));
+    try {
+      const r = recall(empty, SAMPLE, 'anything at all', { budgetTokens: 8000 });
+      expect(r.coverage).toMatchObject({
+        files: 0,
+        symbols: 0,
+        decisions: 0,
+        confidence: 'unresolved',
+      });
+      expect(r.fallback).toBeTruthy();
+      expect(r.symbols).toBeUndefined();
+    } finally {
+      empty.close();
+    }
   });
 
   it('records a symbol whose source cannot be read instead of throwing', () => {
@@ -163,6 +197,52 @@ describe('recall: knowledge fusion and budget accounting', () => {
     expect(tight.coverage.dropped).toBeDefined();
     expect(Object.keys(tight.coverage.dropped ?? {}).length).toBeGreaterThan(0);
     expect(full.coverage.usedTokens).toBeGreaterThan(tight.coverage.usedTokens);
+  });
+
+  it('drops sections last-to-first: knowledge, then paths, then source, then symbols', () => {
+    const full = recall(db, fixture, 'esm version', { budgetTokens: 8000 });
+    expect(full.knowledge).toBeDefined();
+    expect(full.paths).toBeDefined();
+    expect(full.source).toBeDefined();
+    expect(full.symbols).toBeDefined();
+
+    /** Largest budget under `from` whose response satisfies the boundary. */
+    const firstBudget = (
+      from: number,
+      boundary: (result: ReturnType<typeof recall>) => boolean
+    ): number | null => {
+      for (let budget = from; budget >= 1; budget--) {
+        if (boundary(recall(db, fixture, 'esm version', { budgetTokens: budget }))) return budget;
+      }
+      return null;
+    };
+
+    // Each boundary must be reachable: the section is gone while the next one
+    // in the drop order is still present. A proportional or reversed trimmer
+    // cannot satisfy all three.
+    const afterKnowledge = firstBudget(
+      full.coverage.usedTokens - 1,
+      (result) => result.knowledge === undefined && result.paths !== undefined
+    );
+    expect(afterKnowledge).not.toBeNull();
+    const afterPaths = firstBudget(
+      (afterKnowledge ?? 1) - 1,
+      (result) => result.paths === undefined && result.source !== undefined
+    );
+    expect(afterPaths).not.toBeNull();
+    const afterSource = firstBudget(
+      (afterPaths ?? 1) - 1,
+      (result) => result.source === undefined && result.symbols !== undefined
+    );
+    expect(afterSource).not.toBeNull();
+
+    const tight = recall(db, fixture, 'esm version', { budgetTokens: 1 });
+    expect(Object.keys(tight.coverage.dropped ?? {}).sort()).toEqual([
+      'knowledge',
+      'paths',
+      'source',
+      'symbols',
+    ]);
   });
 });
 

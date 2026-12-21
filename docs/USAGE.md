@@ -510,9 +510,11 @@ deepindex mcp install
 The MCP server lists **one read-only tool by default**: `deepindex_recall`. One call returns
 matched symbols with line-numbered source, the call paths between them, blast radius and
 affected tests, and the decisions, bug fixes, patterns and requirements tied to them, fitted to
-a token budget (`{ task, maxTokens?, path? }`). `coverage` reports what was searched, the
-confidence, the approximate `usedTokens`, and what the budget cut (`dropped`). `fallback`
-appears only when nothing matched.
+a token budget (`{ task, maxTokens?, path?, minConfidence? }`). `coverage` reports what was
+searched, the confidence, the approximate `usedTokens` (measured with the same
+`chars / 4` rule `explain_symbol` reports), and what the budget cut (`dropped`). `fallback`
+appears when confidence is weaker than `minConfidence` — weaker than `heuristic` by default, so
+it carries zero-match answers; set `minConfidence: "exact"` to also flag heuristic-only matches.
 
 The previous menu stays implemented and comes back through `DEEPINDEX_MCP_TOOLS`:
 

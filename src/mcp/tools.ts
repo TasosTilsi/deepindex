@@ -127,6 +127,11 @@ export const recallSchema = {
     .string()
     .optional()
     .describe('Only match files under this repository-relative path prefix'),
+  minConfidence: z
+    .enum(['exact', 'heuristic', 'unresolved'])
+    .default('heuristic')
+    .optional()
+    .describe('Attach a fallback notice when the match is weaker than this'),
 };
 
 /** `history` and the standalone verb default to 50 commits; the other tools page at 20. */
@@ -445,12 +450,18 @@ export function explainSymbol(
 /** deepindex_recall — task-scoped composite: symbols, source, paths, knowledge. */
 export function recallTool(
   db: Database.Database,
-  args: { task: string; maxTokens?: number; path?: string }
+  args: {
+    task: string;
+    maxTokens?: number;
+    path?: string;
+    minConfidence?: 'exact' | 'heuristic' | 'unresolved';
+  }
 ): RecallResult {
   syncSafe(db, repoRootFor(db));
   return recall(db, repoRootFor(db), args.task, {
     budgetTokens: args.maxTokens ?? 4_000,
     path: args.path,
+    confidenceFloor: args.minConfidence ?? 'heuristic',
   });
 }
 

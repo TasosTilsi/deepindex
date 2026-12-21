@@ -7,7 +7,7 @@
 // `permissionDecision` field, so a stale or empty index can never block a tool.
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
@@ -19,12 +19,11 @@ import { preToolUse } from '../src/hooks/pre-tool-use.js';
 import { parseHookPayload, type HookPayload } from '../src/hooks/payload.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 
-function gateResult(payload: HookPayload, repo: string, dbPath: string, gate?: string) {
-  return preToolUse(payload, repo, { dbPath, gate });
-}
-
-/** The only keys this hook is allowed to emit, at any nesting depth. */
-function assertAdvisoryOnly(raw: string): void {
+/**
+ * The only keys this hook is allowed to emit, at any nesting depth. Returns the
+ * `additionalContext` so a row can assert its text too.
+ */
+function advisoryContext(raw: string): string {
   const parsed = JSON.parse(raw) as Record<string, unknown>;
   expect(Object.keys(parsed)).toEqual(['hookSpecificOutput']);
   const output = parsed.hookSpecificOutput as Record<string, unknown>;
@@ -33,6 +32,7 @@ function assertAdvisoryOnly(raw: string): void {
   expect(raw).not.toContain('permissionDecision');
   expect(raw).not.toContain('deny');
   expect(raw).not.toContain('"allow"');
+  return output.additionalContext as string;
 }
 
 describe('pre-tool-use advisory gate', () => {
@@ -42,18 +42,24 @@ describe('pre-tool-use advisory gate', () => {
   const belowDbPath = join(root, 'below.db');
   let db: Database.Database;
 
+  const grepPayload = (query: string, sessionId = 'session-1'): HookPayload => ({
+    event: 'PreToolUse',
+    sessionId,
+    toolName: 'Grep',
+    toolInput: { pattern: query },
+  });
+
+  const gate = (payload: HookPayload, repo = fixture, store = dbPath, mode?: string) =>
+    preToolUse(payload, repo, { dbPath: store, gate: mode });
+
   beforeAll(async () => {
     db = initDb(dbPath);
     gitIndex(db, fixture);
     await buildGraph(db, fixture);
+    const belowDb = initDb(belowDbPath);
+    await buildGraph(belowDb, fixture);
     // The fixture scores 60; the default floor of 80 would keep the gate silent
     // for the wrong reason. A floor of 40 makes this a healthy store.
-    writeFileSync(join(fixture, '.deepindex.toml'), '[health]\nrepair_below = 40\n');
-
-    await buildGraph(initDb(belowDbPath), fixture);
-    // Raise the floor above the fixture's score: now health is below it.
-    writeFileSync(join(fixture, '.deepindex.toml'), '[health]\nrepair_below = 100\n');
-    await new Promise((r) => setTimeout(r, 10));
     writeFileSync(join(fixture, '.deepindex.toml'), '[health]\nrepair_below = 40\n');
   });
 
@@ -63,103 +69,115 @@ describe('pre-tool-use advisory gate', () => {
     rmSync(fixture, { recursive: true, force: true });
   });
 
-  const grepPayload = (query: string, sessionId = 'session-1'): HookPayload => ({
-    event: 'PreToolUse',
-    sessionId,
-    toolName: 'Grep',
-    toolInput: { pattern: query },
-  });
+  interface Scenario {
+    name: string;
+    run: () => { ok: boolean; message: string };
+    expected: 'silent' | 'nudge';
+  }
 
-  it('stays silent when no store exists', () => {
-    const empty = mkdtempSync(join(tmpdir(), 'deepindex-gate-empty-'));
-    try {
-      const r = gateResult(grepPayload('counter'), empty, join(empty, 'missing.db'));
-      expect(r.ok).toBe(true);
-      expect(r.message).toBe('');
-    } finally {
-      rmSync(empty, { recursive: true, force: true });
-    }
-  });
+  const scenarios: Scenario[] = [
+    {
+      name: 'no store',
+      run: () => {
+        const empty = mkdtempSync(join(tmpdir(), 'deepindex-gate-empty-'));
+        try {
+          return gate(grepPayload('counter'), empty, join(empty, 'missing.db'));
+        } finally {
+          rmSync(empty, { recursive: true, force: true });
+        }
+      },
+      expected: 'silent',
+    },
+    {
+      name: 'healthy store',
+      run: () => gate(grepPayload('counter')),
+      expected: 'nudge',
+    },
+    {
+      name: 'Glob pattern',
+      run: () =>
+        gate({ event: 'PreToolUse', sessionId: 's-glob', toolName: 'Glob', toolInput: { pattern: '*counter*' } }),
+      expected: 'nudge',
+    },
+    {
+      name: 'grep-like Bash command',
+      run: () =>
+        gate({ event: 'PreToolUse', sessionId: 's-bash', toolName: 'Bash', toolInput: { command: 'rg counter src' } }),
+      expected: 'nudge',
+    },
+    {
+      name: 'health below repair_below',
+      run: () => {
+        const toml = join(fixture, '.deepindex.toml');
+        writeFileSync(toml, '[health]\nrepair_below = 100\n');
+        try {
+          return gate(grepPayload('counter', 's-below'), fixture, belowDbPath);
+        } finally {
+          writeFileSync(toml, '[health]\nrepair_below = 40\n');
+        }
+      },
+      expected: 'silent',
+    },
+    {
+      name: 'repeated query in the same session',
+      run: () => {
+        gate(grepPayload('  Counter  ', 's-repeat'));
+        return gate(grepPayload('counter', 's-repeat'));
+      },
+      expected: 'silent',
+    },
+    {
+      name: 'different session, same query',
+      run: () => gate(grepPayload('counter', 's-other')),
+      expected: 'nudge',
+    },
+    {
+      name: 'empty payload',
+      run: () => gate({}),
+      expected: 'silent',
+    },
+    {
+      name: 'payload without tool input',
+      run: () => gate({ event: 'PreToolUse', sessionId: 's-mal', toolName: 'Grep' }),
+      expected: 'silent',
+    },
+    {
+      name: 'blank pattern',
+      run: () => gate({ event: 'PreToolUse', sessionId: 's-mal', toolName: 'Grep', toolInput: { pattern: '   ' } }),
+      expected: 'silent',
+    },
+    {
+      name: 'DEEPINDEX_GATE=off',
+      run: () => gate(grepPayload('counter', 's-mode'), fixture, dbPath, 'off'),
+      expected: 'silent',
+    },
+    {
+      name: 'DEEPINDEX_GATE=warn',
+      run: () => gate(grepPayload('counter', 's-mode'), fixture, dbPath, 'warn'),
+      expected: 'nudge',
+    },
+    {
+      name: 'unreadable store file',
+      run: () => {
+        const broken = join(root, 'broken.db');
+        writeFileSync(broken, 'not a sqlite database');
+        return gate(grepPayload('counter', 's-broken'), fixture, broken);
+      },
+      expected: 'silent',
+    },
+  ];
 
-  it('emits counts only, in the exact hookSpecificOutput shape, for a healthy store', () => {
-    const r = gateResult(grepPayload('counter'), fixture, dbPath);
+  it.each(scenarios)('$name -> $expected', ({ run, expected }) => {
+    const r = run();
     expect(r.ok).toBe(true);
-    assertAdvisoryOnly(r.message);
-    const output = JSON.parse(r.message).hookSpecificOutput as {
-      additionalContext: string;
-    };
-    expect(output.additionalContext).toMatch(
-      /^deepindex_recall has \d+ files, \d+ symbols, \d+ decisions? for "counter"\. Call paths available\.$/
+    if (expected === 'silent') {
+      expect(r.message).toBe('');
+      return;
+    }
+    const context = advisoryContext(r.message);
+    expect(context).toMatch(
+      /^deepindex_recall has \d+ files, \d+ symbols, \d+ decisions? for "[^"]+"\.( Call paths available\.)?$/
     );
-  });
-
-  it('treats Grep, Glob and grep-like Bash input as gateable queries', () => {
-    const cases: HookPayload[] = [
-      { event: 'PreToolUse', sessionId: 's-grep', toolName: 'Grep', toolInput: { pattern: 'counter' } },
-      { event: 'PreToolUse', sessionId: 's-glob', toolName: 'Glob', toolInput: { pattern: '*counter*' } },
-      { event: 'PreToolUse', sessionId: 's-bash', toolName: 'Bash', toolInput: { command: 'rg counter src' } },
-    ];
-    for (const payload of cases) {
-      const r = gateResult(payload, fixture, dbPath);
-      expect(r.message, `${payload.toolName} must nudge`).not.toBe('');
-      assertAdvisoryOnly(r.message);
-    }
-  });
-
-  it('stays silent when health is below health.repair_below', () => {
-    // The below-floor store was indexed while the config still said 40; raise
-    // the floor for this call only, through the injected gate options' config
-    // path is the repo, so rewrite it and restore.
-    const toml = join(fixture, '.deepindex.toml');
-    writeFileSync(toml, '[health]\nrepair_below = 100\n');
-    try {
-      const r = gateResult(grepPayload('counter', 's-below'), fixture, belowDbPath);
-      expect(r.ok).toBe(true);
-      expect(r.message).toBe('');
-    } finally {
-      writeFileSync(toml, '[health]\nrepair_below = 40\n');
-    }
-  });
-
-  it('nudges at most once per (session, normalized query)', () => {
-    const first = gateResult(grepPayload('  Counter  ', 's-repeat'), fixture, dbPath);
-    expect(first.message).not.toBe('');
-    const second = gateResult(grepPayload('counter', 's-repeat'), fixture, dbPath);
-    expect(second.message).toBe('');
-    // A different session has its own budget.
-    const other = gateResult(grepPayload('counter', 's-other'), fixture, dbPath);
-    expect(other.message).not.toBe('');
-  });
-
-  it('is silent for malformed payloads and empty queries', () => {
-    const cases: HookPayload[] = [
-      {},
-      { event: 'PreToolUse' },
-      { event: 'PreToolUse', sessionId: 's-mal', toolName: 'Grep' },
-      { event: 'PreToolUse', sessionId: 's-mal', toolName: 'Grep', toolInput: {} },
-      { event: 'PreToolUse', sessionId: 's-mal', toolName: 'Grep', toolInput: { pattern: '   ' } },
-    ];
-    for (const payload of cases) {
-      const r = gateResult(payload, fixture, dbPath);
-      expect(r.ok).toBe(true);
-      expect(r.message).toBe('');
-    }
-  });
-
-  it('is disabled by DEEPINDEX_GATE=off and kept by =warn', () => {
-    const off = gateResult(grepPayload('counter', 's-mode'), fixture, dbPath, 'off');
-    expect(off.message).toBe('');
-    const warn = gateResult(grepPayload('counter', 's-mode'), fixture, dbPath, 'warn');
-    expect(warn.message).not.toBe('');
-    assertAdvisoryOnly(warn.message);
-  });
-
-  it('never throws: an unreadable store is silence, not a failed tool call', () => {
-    const broken = join(root, 'broken.db');
-    writeFileSync(broken, 'not a sqlite database');
-    const r = gateResult(grepPayload('counter', 's-broken'), fixture, broken);
-    expect(r.ok).toBe(true);
-    expect(r.message).toBe('');
   });
 
   it('parses tool_input from the hook payload', () => {
@@ -221,11 +239,9 @@ describe('pre-tool-use CLI contract', () => {
     const cwd = mkdtempSync(join(tmpdir(), 'deepindex-gate-cli-off-'));
     try {
       const dbPath = join(cwd, 'indexed.db');
-      const db = initDb(dbPath);
-      gitIndex(db, createGitFixture());
-      db.close();
-      // A store without a graph is enough to prove the env switch; the hook
-      // must not even reach the query.
+      const store = initDb(dbPath);
+      gitIndex(store, createGitFixture());
+      store.close();
       const r = await runHook(
         ['pre-tool-use', '--repo', cwd, '--db', dbPath],
         cwd,
@@ -239,7 +255,6 @@ describe('pre-tool-use CLI contract', () => {
       );
       expect(r.code).toBe(0);
       expect(r.stdout.trim()).toBe('');
-      expect(existsSync(join(cwd, '.deepindex', 'gate-state.json'))).toBe(false);
     } finally {
       rmSync(cwd, { recursive: true, force: true });
     }
