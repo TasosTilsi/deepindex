@@ -71,6 +71,7 @@ describe('install: the whole onboarding', () => {
       const toml = readFileSync(join(repo, '.deepindex.toml'), 'utf8');
       expect(toml).toContain('[health]');
       expect(toml).toContain('[semantic]');
+      expect(toml).toContain('enabled = true');
       expect(toml).toContain('[index]');
 
       // the index artifact must never be committed

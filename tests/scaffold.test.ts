@@ -196,6 +196,7 @@ describe('the files install creates or edits', () => {
       expect(ensureRepoConfig(repo, false)).toBe(true);
       const text = readFileSync(join(repo, '.deepindex.toml'), 'utf8');
       expect(text).toContain('[semantic]');
+      expect(text).toContain('enabled = true');
 
       writeFileSync(join(repo, '.deepindex.toml'), '[health]\nrepair_below = 50\n');
       expect(ensureRepoConfig(repo, false)).toBe(false);

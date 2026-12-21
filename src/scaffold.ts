@@ -41,7 +41,7 @@ repair_below = 80        # score below this -> \`deepindex repair\`
 session_budget_ms = 10000  # per-session time budget for harness hooks
 
 [semantic]
-enabled = false          # local embeddings (opt-in; \`deepindex embed --fetch-model\`)
+enabled = true           # local embeddings (default; \`deepindex semantic setup\`)
 
 [index]
 # ignore = ["vendor", "generated"]   # extra directories the index walk must skip

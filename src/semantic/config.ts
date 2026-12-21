@@ -4,7 +4,8 @@ import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
 // [semantic] / [hooks] config sections in .deepindex.toml — same
 // regex-per-section pattern as loadConfig in health.ts (R5). Unknown values
 // fall back to defaults without throwing (CONTEXT: config key naming edge
-// cases; D-26b: semantic is opt-in so degradation is the default posture).
+// cases; v0.4.0: semantic is on by default, an explicit `enabled = false`
+// keeps the lexical-only posture).
 
 export interface SemanticConfig {
   enabled: boolean;
@@ -23,7 +24,7 @@ export interface HooksConfig {
 }
 
 export const DEFAULT_SEMANTIC_CONFIG: SemanticConfig = {
-  enabled: false,
+  enabled: true,
   model: 'minilm',
 };
 
