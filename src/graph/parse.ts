@@ -13,6 +13,7 @@ import {
 } from '../parser/languages.js';
 import type { ReferenceKind } from '../types.js';
 import { INTERNAL_SYMBOL_KINDS } from './taxonomy.js';
+import { buildSpanLineIndex, innermostContaining } from './span-index.js';
 
 export interface ParsedSymbol {
   name: string;
@@ -1948,93 +1949,6 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   return false;
 }
 
-/** A symbol candidate indexed by the source lines its span covers. */
-interface BindingLineCandidate {
-  index: number;
-  span: number;
-  nameLine: number;
-  nameStartCol: number;
-}
-
-/**
- * Line -> every symbol whose span covers that line, built once per file. Binding
- * attribution then costs O(candidates on the binding's own line) instead of scanning
- * every symbol for every binding.
- */
-function buildBindingSymbolIndex(
-  symbols: readonly ParsedSymbol[]
-): Array<BindingLineCandidate[] | undefined> {
-  let maxLine = -1;
-  for (const symbol of symbols) if (symbol.endLine > maxLine) maxLine = symbol.endLine;
-  if (maxLine < 0) return [];
-
-  const byLine: Array<BindingLineCandidate[] | undefined> = new Array(maxLine + 1);
-  for (let index = 0; index < symbols.length; index++) {
-    const symbol = symbols[index]!;
-    const candidate: BindingLineCandidate = {
-      index,
-      span: symbol.endLine - symbol.startLine,
-      nameLine: symbol.nameLine,
-      nameStartCol: symbol.nameStartCol,
-    };
-    const start = Math.max(0, symbol.startLine);
-    const end = Math.min(maxLine, symbol.endLine);
-    for (let line = start; line <= end; line++) {
-      const list = byLine[line];
-      if (list) list.push(candidate);
-      else byLine[line] = [candidate];
-    }
-  }
-  return byLine;
-}
-
-/**
- * Innermost symbol whose span contains the binding, with the declaration's own
- * symbol excluded (a local `const helper` must be attributed to its enclosing
- * function, not to the `helper` const row itself). The tie-break mirrors
- * `reference-graph.ts#enclosingSymbolId`: prefer a declaration whose name sits at
- * or before the binding on that row (so two declarations sharing a line do not
- * capture each other's parameters); fall back to the tightest span.
- */
-function enclosingSymbolIndex(
-  node: SyntaxNode,
-  byLine: ReadonlyArray<BindingLineCandidate[] | undefined>
-): number {
-  const row = node.startPosition.row;
-  const col = node.startPosition.column;
-  const candidates = byLine[row];
-  if (!candidates || candidates.length === 0) return -1;
-
-  const isOwnDeclaration = (candidate: BindingLineCandidate): boolean =>
-    candidate.nameLine === row + 1 && candidate.nameStartCol === col;
-
-  const isInnermost = (
-    candidate: BindingLineCandidate,
-    best: BindingLineCandidate | undefined
-  ): boolean => {
-    if (!best) return true;
-    if (candidate.span !== best.span) return candidate.span < best.span;
-    if (candidate.nameLine !== best.nameLine) return candidate.nameLine > best.nameLine;
-    return candidate.nameStartCol > best.nameStartCol;
-  };
-
-  let best: BindingLineCandidate | undefined;
-  for (const candidate of candidates) {
-    if (isOwnDeclaration(candidate)) continue;
-    const precedes =
-      candidate.nameLine < row + 1 ||
-      (candidate.nameLine === row + 1 && candidate.nameStartCol <= col);
-    if (precedes && isInnermost(candidate, best)) best = candidate;
-  }
-  if (!best) {
-    for (const candidate of candidates) {
-      if (isOwnDeclaration(candidate)) continue;
-      if (isInnermost(candidate, best)) best = candidate;
-    }
-  }
-  return best ? best.index : -1;
-}
-
 /** Python targets in a comprehension bind inside the comprehension node, not the block. */
 const COMPREHENSION_NODES: ReadonlySet<string> = new Set([
   'list_comprehension',
@@ -2180,7 +2094,7 @@ function collectBindings(
   config: LanguageConfig | undefined,
   langKey: string
 ): boolean {
-  const byLine = buildBindingSymbolIndex(symbols);
+  const byLine = buildSpanLineIndex(symbols);
   const functionTypes = new Set(config?.functionScopeNodes ?? DEFAULT_FUNCTION_SCOPE_NODES);
   const blockTypes = new Set([
     ...(config?.blockScopeNodes ?? DEFAULT_BLOCK_SCOPE_NODES),
@@ -2194,7 +2108,16 @@ function collectBindings(
   const visit = (node: SyntaxNode): boolean => {
     // `_` is a discard (Go), never a name a call can refer to.
     if (node.text !== '_' && isLocalBindingName(node)) {
-      const symbolIndex = enclosingSymbolIndex(node, byLine);
+      // Exclude the declaration's own symbol: a local `const helper` belongs to its
+      // enclosing function, not to the `helper` const row itself.
+      const row = node.startPosition.row;
+      const col = node.startPosition.column;
+      const enclosing = innermostContaining(
+        byLine,
+        { line: row + 1, col },
+        (candidate) => candidate.nameLine === row + 1 && candidate.nameStartCol === col
+      );
+      const symbolIndex = enclosing ? enclosing.index : -1;
       // A binding outside every symbol (a top-level callback parameter) is still recorded;
       // its lexical scope is what keeps it from shadowing the rest of the file.
       const owner = symbolIndex >= 0 ? symbols[symbolIndex] : undefined;

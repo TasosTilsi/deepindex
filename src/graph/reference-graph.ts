@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import type { ParsedBinding, ParsedImportBinding, ParsedReference } from './parse.js';
 import { LANGUAGE_CONFIGS } from '../parser/languages.js';
 import { INTERNAL_SYMBOL_KINDS, NESTED_TYPE_KINDS } from './taxonomy.js';
+import { buildSpanLineIndex, innermostContaining } from './span-index.js';
 
 /** 64 precomputed bit masks. Hoisting them avoids a BigInt shift per token per bit. */
 const BIT_MASKS: readonly bigint[] = Array.from(
@@ -137,7 +138,7 @@ export function insertReferences(
 ): number {
   if (refs.length === 0) return 0;
 
-  const byLine = buildLineCandidates(symbols);
+  const byLine = buildSpanLineIndex(symbols);
   const insert = db.prepare(
     `INSERT INTO symbol_refs
        (file_id, from_symbol_id, name, kind, start_line, start_col, end_line, end_col,
@@ -148,7 +149,8 @@ export function insertReferences(
   let inserted = 0;
   const writeAll = db.transaction(() => {
     for (const ref of refs) {
-      const owner = byLine ? enclosingSymbolId(byLine, ref) : null;
+      const owner =
+        innermostContaining(byLine, { line: ref.startLine, col: ref.startCol })?.item.id ?? null;
       insert.run(
         fileId,
         owner,
@@ -166,86 +168,6 @@ export function insertReferences(
   });
   writeAll();
   return inserted;
-}
-
-interface LineCandidate {
-  id: number;
-  span: number;
-  nameLine: number;
-  nameStartCol: number;
-}
-
-/** Line -> every symbol whose span covers that line. Built once per file. */
-function buildLineCandidates(
-  symbols: ReferenceSymbol[]
-): Array<LineCandidate[] | undefined> | null {
-  if (symbols.length === 0) return null;
-  let maxLine = -1;
-  for (const symbol of symbols) {
-    if (symbol.endLine > maxLine) maxLine = symbol.endLine;
-  }
-  if (maxLine < 0) return null;
-
-  const byLine: Array<LineCandidate[] | undefined> = new Array(maxLine + 1);
-  for (const symbol of symbols) {
-    const candidate: LineCandidate = {
-      id: symbol.id,
-      span: symbol.endLine - symbol.startLine,
-      nameLine: symbol.nameLine,
-      nameStartCol: symbol.nameStartCol,
-    };
-    const start = Math.max(0, symbol.startLine);
-    const end = Math.min(maxLine, symbol.endLine);
-    for (let line = start; line <= end; line++) {
-      const list = byLine[line];
-      if (list) list.push(candidate);
-      else byLine[line] = [candidate];
-    }
-  }
-  return byLine;
-}
-
-/**
- * Innermost containing declaration for an occurrence. Smallest line span is the primary
- * rule; when spans tie (several declarations on one line) the candidate whose name sits
- * latest at or before the occurrence's column wins — `m` over its one-line class `A`,
- * or the right sibling function on a shared row. A reference preceding every candidate
- * name (a decorator/annotation) falls back to the tightest span.
- */
-function enclosingSymbolId(
-  byLine: Array<LineCandidate[] | undefined>,
-  ref: ParsedReference
-): number | null {
-  const row = ref.startLine - 1;
-  if (row < 0 || row >= byLine.length) return null;
-  const candidates = byLine[row];
-  if (!candidates || candidates.length === 0) return null;
-
-  let best: LineCandidate | undefined;
-  for (const candidate of candidates) {
-    if (!namePrecedesOccurrence(candidate, ref)) continue;
-    if (isInnermost(candidate, best)) best = candidate;
-  }
-  if (!best) {
-    for (const candidate of candidates) {
-      if (isInnermost(candidate, best)) best = candidate;
-    }
-  }
-  return best ? best.id : null;
-}
-
-function namePrecedesOccurrence(candidate: LineCandidate, ref: ParsedReference): boolean {
-  return (
-    candidate.nameLine < ref.startLine ||
-    (candidate.nameLine === ref.startLine && candidate.nameStartCol <= ref.startCol)
-  );
-}
-
-function isInnermost(candidate: LineCandidate, best: LineCandidate | undefined): boolean {
-  if (!best) return true;
-  if (candidate.span !== best.span) return candidate.span < best.span;
-  if (candidate.nameLine !== best.nameLine) return candidate.nameLine > best.nameLine;
-  return candidate.nameStartCol > best.nameStartCol;
 }
 
 const TOKEN_RE = /[A-Za-z_][A-Za-z0-9_]*|\d+|[^\sA-Za-z0-9_]+/g;
