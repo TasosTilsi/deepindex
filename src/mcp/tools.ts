@@ -13,12 +13,14 @@ import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
 import { findSymbols, resolveTarget, symbolContext, callers, callees } from '../graph/query.js';
 import { impact } from '../graph/analysis.js';
 import { explain } from '../explain.js';
+import { recall } from '../recall.js';
 import { symbolHistory, fileHistory } from '../git/history.js';
 import type {
   CallHit,
   ExplainResult,
   ImpactReport,
   Page,
+  RecallResult,
   ReferenceKind,
   SymbolCommit,
   SymbolDef,
@@ -115,6 +117,16 @@ export const explainSymbolSchema = {
   budget: z.number().int().min(0).max(20_000).default(4_000).optional(),
   history: z.boolean().default(true).optional(),
   include_snippets: z.boolean().default(false).optional(),
+};
+
+/** 0.4.0 task-scoped surface: one call for "what do I need for this task?". */
+export const recallSchema = {
+  task: z.string().describe('Task or question to gather context for'),
+  maxTokens: z.number().int().min(0).max(20_000).default(4_000).optional(),
+  path: z
+    .string()
+    .optional()
+    .describe('Only match files under this repository-relative path prefix'),
 };
 
 /** `history` and the standalone verb default to 50 commits; the other tools page at 20. */
@@ -428,6 +440,18 @@ export function explainSymbol(
   });
   if (result === null) return { error: 'not found', symbol: args.symbol };
   return result;
+}
+
+/** deepindex_recall — task-scoped composite: symbols, source, paths, knowledge. */
+export function recallTool(
+  db: Database.Database,
+  args: { task: string; maxTokens?: number; path?: string }
+): RecallResult {
+  syncSafe(db, repoRootFor(db));
+  return recall(db, repoRootFor(db), args.task, {
+    budgetTokens: args.maxTokens ?? 4_000,
+    path: args.path,
+  });
 }
 
 /** symbol_history — exactly one of `symbol` (timeline) or `path` (file page). */

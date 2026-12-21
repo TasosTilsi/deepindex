@@ -72,7 +72,7 @@ describe('mcp', () => {
     }
   }
 
-  it('createMcpServer registers 13 read-only tools (7 existing + 6 symbol intelligence)', () => {
+  it('createMcpServer registers 14 read-only tools (recall + 7 existing + 6 symbol intelligence)', () => {
     const server = createMcpServer(db);
     const tools = (server as unknown as {
       _registeredTools: Record<string, { description?: string }>;
@@ -93,9 +93,10 @@ describe('mcp', () => {
         'impact',
         'explain_symbol',
         'symbol_history',
+        'deepindex_recall',
       ])
     );
-    expect(names.length).toBe(13);
+    expect(names.length).toBe(14);
     // Every new tool advertises read-only behavior and the sync-on-read caveat.
     for (const name of [
       'find_symbol',

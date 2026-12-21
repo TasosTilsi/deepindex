@@ -21,6 +21,7 @@ import {
   impactTool,
   explainSymbol,
   symbolHistoryTool,
+  recallTool,
   searchKnowledgeSchema,
   semanticSearchSchema,
   getEntitySchema,
@@ -32,6 +33,7 @@ import {
   impactSchema,
   explainSymbolSchema,
   symbolHistorySchema,
+  recallSchema,
 } from './tools.js';
 
 export interface McpServeOptions {
@@ -88,7 +90,7 @@ function registerReadTool<S extends ReadToolSchema>(
   );
 }
 
-/** Create the MCP server with 13 read-only tools registered. */
+/** Create the MCP server with 14 read-only tools registered. */
 export function createMcpServer(db: Database.Database): McpServer {
   const server = new McpServer(
     // N-01: serverInfo must report the real package version (was a stale
@@ -109,6 +111,17 @@ export function createMcpServer(db: Database.Database): McpServer {
         'These code-intelligence tools are read-only too, and each may sync index metadata on read. ' +
         'All responses are JSON.',
     }
+  );
+
+  registerReadTool(
+    server,
+    'deepindex_recall',
+    'Recall task context',
+    'One task-scoped call: matched symbols, verbatim line-numbered source, call paths, ' +
+      'blast radius, affected tests, and the decisions/bugs/patterns/requirements tied to ' +
+      'them, fitted to a token budget.',
+    recallSchema,
+    (args) => recallTool(db, args)
   );
 
   registerReadTool(

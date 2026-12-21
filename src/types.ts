@@ -394,3 +394,82 @@ export interface CommitEntry {
   entityCount: number;
   entities: CommitEntity[];
 }
+
+// --- 0.4.0 task-scoped recall surface ---
+
+/** What one `recall` call searched, how sure it is, and what it cost. */
+export interface RecallCoverage {
+  files: number;
+  symbols: number;
+  decisions: number;
+  bugs: number;
+  patterns: number;
+  requirements: number;
+  confidence: ResolutionConfidence;
+  /** Approximate token cost of the response, excluding this field itself. */
+  usedTokens: number;
+  /** Items cut per section by the budget; absent when nothing was cut. */
+  dropped?: Record<string, number>;
+}
+
+/** One matched declaration, with the signature line read from source. */
+export interface RecallSymbol {
+  id: number;
+  name: string;
+  kind: string;
+  path: string;
+  /** 0-based first row. */
+  startLine: number;
+  /** 0-based last row, inclusive. */
+  endLine: number;
+  /** First source line of the declaration, trimmed and capped. */
+  signature: string;
+}
+
+/** Verbatim line-numbered slices for the matched symbols of one file. */
+export interface RecallSourceGroup {
+  path: string;
+  /** `<line>: <text>` entries, 1-based, ascending, spans merged. */
+  lines: string[];
+}
+
+/** One call path between two matched symbols. */
+export interface RecallCallPath {
+  from: string;
+  to: string;
+  /** Symbol names along the path, endpoints included. */
+  nodes: string[];
+}
+
+/** Blast radius and affected tests for the symbols the task names. */
+export interface RecallPaths {
+  callPaths: RecallCallPath[];
+  impact: Array<{
+    symbol: string;
+    affectedFiles: string[];
+    affectedTests: string[];
+    breakingChange: string;
+  }>;
+  tests: Array<{ symbol: string; paths: string[] }>;
+}
+
+/** One knowledge entity tied to the matched symbols. */
+export interface RecallKnowledgeItem {
+  id: string;
+  type: string;
+  name: string;
+  /** One line of content. */
+  summary: string;
+  related: Array<{ id: string; type: string; name: string; relationship: string }>;
+}
+
+/** The single-call answer to "what do I need for this task?". */
+export interface RecallResult {
+  coverage: RecallCoverage;
+  symbols?: RecallSymbol[];
+  source?: RecallSourceGroup[];
+  paths?: RecallPaths;
+  knowledge?: RecallKnowledgeItem[];
+  /** Only when confidence is `unresolved`: what was searched and what to do next. */
+  fallback?: string;
+}
