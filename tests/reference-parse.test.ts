@@ -1112,3 +1112,109 @@ describe('import binding extraction', () => {
     ]);
   });
 });
+
+describe('lexical scope spans for bindings', () => {
+  it('scopes an arrow parameter to the arrow, not the enclosing symbol', async () => {
+    const { bindings } = await parseFile(
+      'a.ts',
+      ['const f = (p) => {', '  return p;', '};', 'const after = 1;'].join('\n'),
+      '.ts'
+    );
+    const p = bindings.find((binding) => binding.name === 'p')!;
+    // 0-based, end-exclusive rows: the arrow_function spans rows 0-2.
+    expect(p.scopeStartLine).toBe(0);
+    expect(p.scopeEndLine).toBe(2);
+    expect(p.scopeEndCol).toBeGreaterThan(0);
+  });
+
+  it('gives sibling callbacks disjoint scopes for the same parameter name', async () => {
+    const { bindings } = await parseFile(
+      'a.ts',
+      ['const a = (helper) => helper();', 'const b = (helper) => helper();'].join('\n'),
+      '.ts'
+    );
+    const helpers = bindings.filter((binding) => binding.name === 'helper');
+    expect(helpers).toHaveLength(2);
+    expect(helpers[0]!.scopeStartLine).toBe(0);
+    expect(helpers[0]!.scopeEndLine).toBe(0);
+    expect(helpers[1]!.scopeStartLine).toBe(1);
+    expect(helpers[1]!.scopeEndLine).toBe(1);
+    expect(helpers[0]!.scopeEndLine).toBeLessThan(helpers[1]!.scopeStartLine);
+  });
+
+  it('records a symbol-less top-level callback parameter with its own scope', async () => {
+    const { bindings } = await parseFile('a.ts', '(p) => p;\n', '.ts');
+    const p = bindings.find((binding) => binding.name === 'p')!;
+    expect(p.symbolIndex).toBe(-1);
+    expect(p.scopeStartLine).toBe(0);
+    expect(p.scopeEndLine).toBe(0);
+  });
+
+  it('distinguishes a block-scoped const from a function-scoped var', async () => {
+    const { bindings } = await parseFile(
+      'a.ts',
+      ['function f() {', '  { const x = 1; var y = 2; }', '}'].join('\n'),
+      '.ts'
+    );
+    const x = bindings.find((binding) => binding.name === 'x')!;
+    const y = bindings.find((binding) => binding.name === 'y')!;
+    expect(x.scopeStartLine).toBe(1);
+    expect(x.scopeEndLine).toBe(1);
+    // `var` binds the function body.
+    expect(y.scopeStartLine).toBe(0);
+    expect(y.scopeEndLine).toBe(2);
+  });
+
+  it('scopes a Python comprehension target to the comprehension', async () => {
+    const { bindings } = await parseFile(
+      'a.py',
+      ['ys = [', '    y for y in items', ']'].join('\n'),
+      '.py'
+    );
+    const y = bindings.find((binding) => binding.name === 'y')!;
+    expect(y.scopeStartLine).toBe(0);
+    expect(y.scopeEndLine).toBe(2);
+  });
+
+  it('scopes a Java parameter to its method and a local to its block', async () => {
+    const { bindings } = await parseFile(
+      'A.java',
+      [
+        'class A {',
+        '  void f(int helper) {',
+        '    helper();',
+        '  }',
+        '  void g() { int helper = 1; helper(); }',
+        '}',
+      ].join('\n'),
+      '.java'
+    );
+    const helpers = bindings.filter((binding) => binding.name === 'helper');
+    expect(helpers).toHaveLength(2);
+    expect(helpers[0]!.scopeStartLine).toBe(1);
+    expect(helpers[0]!.scopeEndLine).toBe(3);
+    expect(helpers[1]!.scopeStartLine).toBe(4);
+    expect(helpers[1]!.scopeEndLine).toBe(4);
+  });
+
+  it('scopes Go range names to the loop', async () => {
+    const { bindings } = await parseFile(
+      'main.go',
+      [
+        'package main',
+        '',
+        'func f(xs []int) {',
+        '\tfor key, val := range xs {',
+        '\t\t_, _ = key, val',
+        '\t}',
+        '}',
+      ].join('\n'),
+      '.go'
+    );
+    const key = bindings.find((binding) => binding.name === 'key')!;
+    const val = bindings.find((binding) => binding.name === 'val')!;
+    expect(key.scopeStartLine).toBe(3);
+    expect(key.scopeEndLine).toBe(5);
+    expect(val.scopeStartLine).toBe(3);
+  });
+});

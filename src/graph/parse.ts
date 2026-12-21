@@ -6,6 +6,8 @@ import {
   LANGUAGE_CONFIGS,
   langForExt,
   COMMON_CALL_NODES,
+  DEFAULT_BLOCK_SCOPE_NODES,
+  DEFAULT_FUNCTION_SCOPE_NODES,
   type LanguageConfig,
   type NormalizedKind,
 } from '../parser/languages.js';
@@ -227,7 +229,9 @@ export async function parseFile(
       tree.rootNode,
       symbols,
       bindings,
-      opts.maxBindings ?? 20_000
+      opts.maxBindings ?? 20_000,
+      config,
+      langKey
     );
 
     return { symbols, imports, references, referencesTruncated, bindings, bindingsTruncated };
@@ -1890,6 +1894,101 @@ function enclosingSymbolIndex(
   return best ? best.index : -1;
 }
 
+/** Python targets in a comprehension bind inside the comprehension node, not the block. */
+const COMPREHENSION_NODES: ReadonlySet<string> = new Set([
+  'list_comprehension',
+  'set_comprehension',
+  'dictionary_comprehension',
+  'generator_expression',
+]);
+
+/** The nearest ancestor whose type is in `types`, or null. `parent` wrappers are not identity
+ *  stable, so callers must compare with `sameNode` when they need a specific node. */
+function nearestAncestorOfType(node: SyntaxNode, types: ReadonlySet<string>): SyntaxNode | null {
+  for (let cur = node.parent; cur; cur = cur.parent) {
+    if (types.has(cur.type)) return cur;
+  }
+  return null;
+}
+
+/** Whether the binding identifier sits in the parameter area of `fnScope` rather than its body. */
+function isParameterOccurrence(node: SyntaxNode, fnScope: SyntaxNode): boolean {
+  for (let cur = node.parent; cur && !sameNode(cur, fnScope); cur = cur.parent) {
+    if (DIRECT_PARAMETER_LISTS.has(cur.type)) return true;
+    if (PARAMETER_BINDING_NODE_TYPES.has(cur.type)) return true;
+    if (cur.type === 'arrow_function') {
+      return sameNode(cur.childForFieldName('parameter'), node);
+    }
+  }
+  return false;
+}
+
+/**
+ * The lexical scope a binding lives in (schema v12):
+ * - a parameter binds for the nearest function-like node;
+ * - a Python comprehension target binds for the comprehension node;
+ * - JS/TS `var` binds for the nearest function-like node, even across blocks;
+ * - every other local/const/let/catch/for binding binds for the nearest block-like (or
+ *   function-like) node.
+ * No scope node found falls back to the owner symbol span, then the whole file.
+ */
+function bindingScope(
+  node: SyntaxNode,
+  root: SyntaxNode,
+  owner: ParsedSymbol | undefined,
+  config: LanguageConfig | undefined,
+  langKey: string,
+  functionTypes: ReadonlySet<string>,
+  blockTypes: ReadonlySet<string>
+): Pick<
+  ParsedBinding,
+  'scopeStartLine' | 'scopeStartCol' | 'scopeEndLine' | 'scopeEndCol'
+> {
+  let scope: SyntaxNode | null = null;
+  const fnScope = nearestAncestorOfType(node, functionTypes);
+  if (fnScope && isParameterOccurrence(node, fnScope)) {
+    scope = fnScope;
+  } else if (langKey === 'python') {
+    scope = nearestAncestorOfType(node, COMPREHENSION_NODES);
+  }
+  if (!scope && isVarBinding(node, fnScope, blockTypes, langKey)) {
+    scope = fnScope;
+  }
+  if (!scope) scope = nearestAncestorOfType(node, blockTypes) ?? fnScope;
+
+  if (scope) {
+    return {
+      scopeStartLine: scope.startPosition.row,
+      scopeStartCol: scope.startPosition.column,
+      scopeEndLine: scope.endPosition.row,
+      scopeEndCol: scope.endPosition.column,
+    };
+  }
+  return {
+    scopeStartLine: owner?.startLine ?? root.startPosition.row,
+    scopeStartCol: owner?.startCol ?? root.startPosition.column,
+    scopeEndLine: owner?.endLine ?? root.endPosition.row,
+    scopeEndCol: owner?.endCol ?? root.endPosition.column,
+  };
+}
+
+/** JS/TS `var` escapes the block: it binds for the function body. Other languages' val/var
+ *  forms keep block scoping, so the check is gated on the language. */
+function isVarBinding(
+  node: SyntaxNode,
+  fnScope: SyntaxNode | null,
+  blockTypes: ReadonlySet<string>,
+  langKey: string
+): boolean {
+  if (langKey !== 'typescript' && langKey !== 'javascript') return false;
+  if (!fnScope) return false;
+  for (let cur = node.parent; cur && !sameNode(cur, fnScope); cur = cur.parent) {
+    if (cur.type === 'variable_declaration') return true;
+    if (blockTypes.has(cur.type)) return false;
+  }
+  return false;
+}
+
 /**
  * Collect every parameter/local binding, owned by its innermost enclosing symbol.
  * Returns whether the per-file `max` cap was reached; traversal stops there, mirroring
@@ -1899,9 +1998,16 @@ function collectBindings(
   root: SyntaxNode,
   symbols: readonly ParsedSymbol[],
   out: ParsedBinding[],
-  max: number
+  max: number,
+  config: LanguageConfig | undefined,
+  langKey: string
 ): boolean {
   const byLine = buildBindingSymbolIndex(symbols);
+  const functionTypes = new Set(config?.functionScopeNodes ?? DEFAULT_FUNCTION_SCOPE_NODES);
+  const blockTypes = new Set([
+    ...(config?.blockScopeNodes ?? DEFAULT_BLOCK_SCOPE_NODES),
+    ...functionTypes,
+  ]);
   const seen = new Set<string>();
   let truncated = false;
   const visit = (node: SyntaxNode): boolean => {
@@ -1909,8 +2015,17 @@ function collectBindings(
     if (node.text !== '_' && isLocalBindingName(node)) {
       const symbolIndex = enclosingSymbolIndex(node, byLine);
       // A binding outside every symbol (a top-level callback parameter) is still recorded;
-      // the owner span is the scope until lexical scopes arrive, then the file span.
+      // its lexical scope is what keeps it from shadowing the rest of the file.
       const owner = symbolIndex >= 0 ? symbols[symbolIndex] : undefined;
+      const scope = bindingScope(
+        node,
+        root,
+        owner,
+        config,
+        langKey,
+        functionTypes,
+        blockTypes
+      );
       const key = `${symbolIndex}:${node.text}:${node.startPosition.row}:${node.startPosition.column}`;
       if (!seen.has(key)) {
         if (out.length >= max) {
@@ -1924,10 +2039,7 @@ function collectBindings(
           startCol: node.startPosition.column,
           endLine: node.endPosition.row,
           endCol: node.endPosition.column,
-          scopeStartLine: owner?.startLine ?? root.startPosition.row,
-          scopeStartCol: owner?.startCol ?? root.startPosition.column,
-          scopeEndLine: owner?.endLine ?? root.endPosition.row,
-          scopeEndCol: owner?.endCol ?? root.endPosition.column,
+          ...scope,
           symbolIndex,
         });
       }
