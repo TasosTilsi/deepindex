@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import {
   mkdtempSync,
   cpSync,
@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { buildCorpus } from '../src/semantic/knowledge.js';
-import { embed, autoEmbedStep } from '../src/semantic/embed.js';
+import { embed, autoEmbedStep, resetSemanticWarnings } from '../src/semantic/embed.js';
 import { MODEL_CONFIGS, type Embedder } from '../src/semantic/embedder.js';
 
 const FIXTURE = resolve(process.cwd(), 'fixtures/sample-repo');
@@ -52,6 +52,9 @@ describe('semantic embed lifecycle (hash guard + file-scoped re-embed)', () => {
       `INSERT INTO entities (id, type, name, content) VALUES ('e-seed', 'decision', 'seed entity', 'seeded for embed test')`
     ).run();
   });
+
+  // The warning is once per process by design; each test asserts its own first call.
+  beforeEach(() => resetSemanticWarnings());
 
   afterAll(() => {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -185,6 +188,8 @@ describe('semantic embed lifecycle (hash guard + file-scoped re-embed)', () => {
   // (f) D-26b autoEmbedStep gate: enabled=false → silent, loader never called
   // (and never any download attempt).
   it('autoEmbedStep with semantic disabled prints nothing and never loads', async () => {
+    // The fixture copy may carry a developer's config; this test is about the disabled branch.
+    writeFileSync(join(fixtureCopy, '.deepindex.toml'), '[semantic]\nenabled = false\n');
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const loader = vi.fn(async (m: string) => fakeEmbedder(m));

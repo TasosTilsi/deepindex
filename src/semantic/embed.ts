@@ -178,6 +178,11 @@ export function warnSemanticOnce(key: string, message: string): void {
   console.error(message);
 }
 
+/** Test seam: forget the per-process warnings so a test can assert the first one. */
+export function resetSemanticWarnings(): void {
+  warnedSemantic.clear();
+}
+
 export type SemanticStateName = 'ready' | 'lexical-disabled' | 'lexical-uncached' | 'degraded';
 
 /** One degradation contract for every surface (v0.4.0): search, index, MCP,

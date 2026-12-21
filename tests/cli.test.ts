@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createServer } from 'node:net';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
+import Database from 'better-sqlite3';
 import { waitFor } from './helpers/wait.js';
 
 const FIXTURE = resolve(process.cwd(), 'fixtures/sample-repo');
@@ -293,6 +294,16 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     // Build once so index-dependent checks are about the flag, not a missing DB.
     const indexed = await run(['index', FIXTURE, '--db', indexedDb]);
     expect(indexed.code).toBe(0);
+    // The checkout's fixture has no .git history, so seed the entity that the lexical
+    // search assertions read. This keeps the test independent of a local fixture's git state.
+    const seed = new Database(indexedDb);
+    seed
+      .prepare(
+        `INSERT INTO entities (id, type, name, content)
+         VALUES ('e-cli-seed', 'concept', 'auth search seed', 'seeded for lexical search')`
+      )
+      .run();
+    seed.close();
   }, 60_000);
 
   afterAll(() => {
