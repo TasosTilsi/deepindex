@@ -58,7 +58,13 @@ import { gitIndex, gitSync, type IndexResult } from './git/indexer.js';
 import { git } from './git/walker.js';
 import { serveMcp } from './mcp/server.js';
 import { installClaudeSettings } from './mcp/install.js';
-import { installInteractive, installHarness, type Harness } from './install.js';
+import {
+  bootstrapSemantic,
+  embedAfterInstall,
+  installInteractive,
+  installHarness,
+  type Harness,
+} from './install.js';
 import { registerProject } from './registry.js';
 import { sessionStart } from './hooks/session-start.js';
 import { userPromptSubmit } from './hooks/user-prompt-submit.js';
@@ -1044,6 +1050,8 @@ program
     .option('--no-scripts', 'do not add the di:* npm scripts')
     .option('--guidance', 'document deepindex in CLAUDE.md/AGENTS.md without asking', false)
     .option('--skip-guidance', 'never document it, and do not ask')
+    .option('--semantic', 'enable semantic search and fetch the model even if the config disabled it')
+    .option('--no-semantic', 'disable semantic search and never fetch the model')
     .action(
       async (opts: {
         harness?: string;
@@ -1052,6 +1060,7 @@ program
         scripts: boolean;
         guidance: boolean;
         skipGuidance?: boolean;
+        semantic?: boolean;
       }) => {
         const projectRoot = process.cwd();
         const say = (line: string) => console.log(opts.dryRun ? `[dry-run] ${line}` : line);
@@ -1134,6 +1143,19 @@ program
           say(action);
         }
 
+        // 4b. Semantic bootstrap: default-on config, one opt-out. A TTY fetches
+        //     the pinned model once; a pipe stays network-free and says how to.
+        const semantic = await bootstrapSemantic(projectRoot, {
+          force: opts.semantic === true,
+          optOut: opts.semantic === false,
+          dryRun: opts.dryRun,
+        });
+        if (semantic.warning) console.error(semantic.warning);
+        else if (semantic.hint) (opts.dryRun ? say(semantic.hint) : console.log(semantic.hint));
+        else if (semantic.fetched && !opts.dryRun) {
+          console.log('fetched the semantic model');
+        }
+
         // 5. First index + health, so the repository is usable when the command returns.
         if (!opts.index || opts.dryRun) return;
         const db = initDb(join(projectRoot, '.deepindex.db'));
@@ -1146,6 +1168,13 @@ program
           }
           const health = getHealth(db, { config: loadConfig(projectRoot) });
           console.log(`indexed ${stats.fileCount} files, ${stats.symbolCount} symbols — health ${health.score}`);
+          // Only when the model is already available: a failed fetch above
+          // already warned once, and this must not add a second hint.
+          const embedded = await embedAfterInstall(db, projectRoot);
+          if (embedded?.warning) console.error(embedded.warning);
+          else if (embedded && embedded.embedded > 0) {
+            console.log(`embedded ${embedded.embedded} semantic docs`);
+          }
         } catch (err) {
           if (err instanceof RootMismatchError) {
             console.error(err.message);

@@ -4,10 +4,19 @@
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
+import type Database from 'better-sqlite3';
 import { load as yamlLoad, dump as yamlDump } from 'js-yaml';
 import { installClaudeSettings } from './mcp/install.js';
 import { backupFiles, refuseSymlinkedTarget } from './scaffold.js';
 import { npxArgs, npxCommand, readVersion } from './version.js';
+import { embed } from './semantic/embed.js';
+import { loadSemanticConfig, updateSemanticConfig } from './semantic/config.js';
+import {
+  checkModelPath,
+  fetchModel,
+  hasCachedModel,
+  resolveModelName,
+} from './semantic/embedder.js';
 
 export type Harness = 'claude-code' | 'codex' | 'opencode' | 'deepseek-harness';
 
@@ -221,6 +230,126 @@ export function installDsh(configPath = defaultDshConfigPath()): InstallResult {
       ? `DeepSeek Harness MCP already configured in ${configPath}`
       : `installed DeepSeek Harness MCP into ${configPath}`,
   };
+}
+
+// --- Semantic bootstrap ---
+
+export interface SemanticInstallOptions {
+  /** `--semantic`: enable and fetch even when the config said false. */
+  force?: boolean;
+  /** `--no-semantic`: write enabled=false and never fetch. */
+  optOut?: boolean;
+  dryRun?: boolean;
+  /** Defaults to process.stdin.isTTY; injectable so tests never need a terminal. */
+  isTTY?: boolean;
+  /** The one network call, injectable for tests. */
+  fetchModel?: (model: string) => Promise<void>;
+}
+
+export interface SemanticInstallOutcome {
+  enabled: boolean;
+  fetched: boolean;
+  /** A single line telling the user how to fetch (non-TTY install). */
+  hint?: string;
+  /** A single warning line; install still succeeds. */
+  warning?: string;
+}
+
+const SETUP_COMMAND = 'deepindex semantic setup';
+
+/**
+ * Semantic bootstrap for `deepindex install`.
+ *
+ * Default-on without surprising CI: a TTY fetches the pinned model once; a pipe
+ * performs no network call and prints one line pointing at `semantic setup`.
+ * An explicit `enabled = false` in an existing `.deepindex.toml` is honored
+ * unless `--semantic` forces it. A fetch failure warns once, leaves the config
+ * enabled, and never fails the install.
+ */
+export async function bootstrapSemantic(
+  repoRoot: string,
+  opts: SemanticInstallOptions = {}
+): Promise<SemanticInstallOutcome> {
+  if (opts.optOut) {
+    if (!opts.dryRun) updateSemanticConfig(repoRoot, { enabled: false });
+    return { enabled: false, fetched: false };
+  }
+  if (opts.force && !opts.dryRun) {
+    updateSemanticConfig(repoRoot, { enabled: true });
+  }
+
+  const cfg = loadSemanticConfig(repoRoot);
+  if (!(opts.force || cfg.enabled)) return { enabled: false, fetched: false };
+
+  if (cfg.modelPath) {
+    const check = checkModelPath(cfg.modelPath);
+    if (!check.ok) {
+      return {
+        enabled: true,
+        fetched: false,
+        warning: `deepindex install: ${check.message} — continuing without embeddings; re-run \`${SETUP_COMMAND}\` to fix it`,
+      };
+    }
+    return { enabled: true, fetched: false };
+  }
+
+  const model = resolveModelName(cfg);
+  if (hasCachedModel(model)) return { enabled: true, fetched: false };
+
+  if (opts.dryRun) {
+    return { enabled: true, fetched: false, hint: `would fetch the semantic model ${model}` };
+  }
+  const tty = opts.isTTY ?? Boolean(process.stdin.isTTY);
+  if (!tty && !opts.force) {
+    return {
+      enabled: true,
+      fetched: false,
+      hint: `deepindex install: semantic search is enabled; run \`${SETUP_COMMAND}\` to fetch the model`,
+    };
+  }
+
+  const fetchFn = opts.fetchModel ?? fetchModel;
+  try {
+    await fetchFn(model);
+    return { enabled: true, fetched: true };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      enabled: true,
+      fetched: false,
+      warning: `deepindex install: semantic setup failed (${message}) — continuing without embeddings; re-run \`${SETUP_COMMAND}\``,
+    };
+  }
+}
+
+export interface EmbedAfterInstallOptions {
+  /** Test seam; production embeds the open database. */
+  embed?: (rootDir: string) => Promise<{ embedded: number }>;
+}
+
+/**
+ * Embed the freshly built index when the model is already available. A failure
+ * degrades to the lexical path with one warning — install still exits 0.
+ */
+export async function embedAfterInstall(
+  db: Database.Database,
+  repoRoot: string,
+  opts: EmbedAfterInstallOptions = {}
+): Promise<{ embedded: number; warning?: string } | null> {
+  const cfg = loadSemanticConfig(repoRoot);
+  if (!cfg.enabled) return null;
+  if (!hasCachedModel(resolveModelName(cfg), cfg.modelPath)) return null;
+  try {
+    const run = opts.embed ?? ((rootDir: string) => embed(db, { rootDir }));
+    const result = await run(repoRoot);
+    return { embedded: result.embedded };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    return {
+      embedded: 0,
+      warning: `deepindex install: embedding skipped (${message}) — the index is usable; run \`deepindex embed\` after fixing it`,
+    };
+  }
 }
 
 // --- Interactive install ---

@@ -1,9 +1,11 @@
-import { describe, it, expect } from 'vitest';
+import { afterAll, beforeAll, describe, it, expect, vi } from 'vitest';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { spawn } from 'node:child_process';
-import { installHarness } from '../src/install.js';
+import { bootstrapSemantic, embedAfterInstall, installHarness } from '../src/install.js';
+import { loadSemanticConfig } from '../src/semantic/config.js';
+import { initDb } from '../src/graph/db.js';
 
 /**
  * `deepindex install` as the single onboarding command.
@@ -241,4 +243,190 @@ describe('install: the whole onboarding', () => {
   });
 
   // The guidance file (CLAUDE.md / AGENTS.md) has its own suite: tests/install-guidance.test.ts.
+});
+
+describe('install: semantic bootstrap', () => {
+  // "Uncached" must be a property of the test, not of the machine running it.
+  const envDir = mkdtempSync(join(tmpdir(), 'deepindex-install-env-'));
+  let savedCache: string | undefined;
+  let savedPath: string | undefined;
+
+  beforeAll(() => {
+    savedCache = process.env.DEEPINDEX_MODEL_CACHE_DIR;
+    savedPath = process.env.DEEPINDEX_MODEL_PATH;
+    process.env.DEEPINDEX_MODEL_CACHE_DIR = join(envDir, 'cache');
+    delete process.env.DEEPINDEX_MODEL_PATH;
+  });
+
+  afterAll(() => {
+    if (savedCache === undefined) delete process.env.DEEPINDEX_MODEL_CACHE_DIR;
+    else process.env.DEEPINDEX_MODEL_CACHE_DIR = savedCache;
+    if (savedPath !== undefined) process.env.DEEPINDEX_MODEL_PATH = savedPath;
+    rmSync(envDir, { recursive: true, force: true });
+  });
+
+  function repoWithCache(): { repo: string; cacheDir: string } {
+    const repo = tempRepo();
+    const cacheDir = join(repo, '.model-cache');
+    mkdirSync(join(cacheDir, 'Xenova', 'all-MiniLM-L6-v2'), { recursive: true });
+    return { repo, cacheDir };
+  }
+
+  it('a TTY fetches the pinned model once', async () => {
+    const repo = tempRepo();
+    const fetchModel = vi.fn(async () => {});
+    try {
+      const out = await bootstrapSemantic(repo, { isTTY: true, fetchModel });
+      expect(out).toMatchObject({ enabled: true, fetched: true });
+      expect(fetchModel).toHaveBeenCalledTimes(1);
+      expect(fetchModel).toHaveBeenCalledWith('Xenova/all-MiniLM-L6-v2');
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('embeds after the first index when the model is cached', async () => {
+    const { repo, cacheDir } = repoWithCache();
+    const saved = process.env.DEEPINDEX_MODEL_CACHE_DIR;
+    process.env.DEEPINDEX_MODEL_CACHE_DIR = cacheDir;
+    const db = initDb(join(repo, 'install.db'));
+    try {
+      const embed = vi.fn(async () => ({ embedded: 7 }));
+      const out = await embedAfterInstall(db, repo, { embed });
+      expect(out?.embedded).toBe(7);
+      expect(embed).toHaveBeenCalledTimes(1);
+      expect(embed).toHaveBeenCalledWith(repo);
+    } finally {
+      db.close();
+      if (saved === undefined) delete process.env.DEEPINDEX_MODEL_CACHE_DIR;
+      else process.env.DEEPINDEX_MODEL_CACHE_DIR = saved;
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('a non-TTY install performs zero network calls and prints one setup line', async () => {
+    const repo = tempRepo();
+    const fetchModel = vi.fn(async () => {});
+    try {
+      const out = await bootstrapSemantic(repo, { isTTY: false, fetchModel });
+      expect(fetchModel).not.toHaveBeenCalled();
+      expect(out.fetched).toBe(false);
+      expect(out.hint).toMatch(/deepindex semantic setup/);
+      expect(out.warning).toBeUndefined();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('--no-semantic writes enabled=false and never fetches', async () => {
+    const repo = tempRepo();
+    const fetchModel = vi.fn(async () => {});
+    try {
+      const out = await bootstrapSemantic(repo, { optOut: true, isTTY: true, fetchModel });
+      expect(out.enabled).toBe(false);
+      expect(fetchModel).not.toHaveBeenCalled();
+      expect(loadSemanticConfig(repo).enabled).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('honors an explicit enabled=false unless --semantic forces it', async () => {
+    const repo = tempRepo();
+    writeFileSync(join(repo, '.deepindex.toml'), '[semantic]\nenabled = false\n');
+    const plainFetch = vi.fn(async () => {});
+    const forcedFetch = vi.fn(async () => {});
+    try {
+      const plain = await bootstrapSemantic(repo, { isTTY: true, fetchModel: plainFetch });
+      expect(plain).toMatchObject({ enabled: false, fetched: false });
+      expect(plainFetch).not.toHaveBeenCalled();
+
+      const forced = await bootstrapSemantic(repo, {
+        force: true,
+        isTTY: true,
+        fetchModel: forcedFetch,
+      });
+      expect(forced).toMatchObject({ enabled: true, fetched: true });
+      expect(forcedFetch).toHaveBeenCalledTimes(1);
+      expect(loadSemanticConfig(repo).enabled).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('a fetch failure warns once, keeps enabled=true, and does not throw', async () => {
+    const repo = tempRepo();
+    const fetchModel = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    try {
+      const out = await bootstrapSemantic(repo, { isTTY: true, fetchModel });
+      expect(out).toMatchObject({ enabled: true, fetched: false });
+      expect(out.warning).toMatch(/semantic setup failed/);
+      expect(out.warning).toMatch(/offline/);
+      expect(loadSemanticConfig(repo).enabled).toBe(true);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('a valid model_path skips the fetch entirely', async () => {
+    const repo = tempRepo();
+    const modelDir = join(repo, 'models', 'minilm');
+    mkdirSync(join(modelDir, 'onnx'), { recursive: true });
+    for (const rel of ['config.json', 'tokenizer.json', 'onnx/model.onnx']) {
+      writeFileSync(join(modelDir, rel), '{}');
+    }
+    writeFileSync(
+      join(repo, '.deepindex.toml'),
+      `[semantic]\nenabled = true\nmodel_path = ${JSON.stringify(modelDir)}\n`
+    );
+    const fetchModel = vi.fn(async () => {});
+    try {
+      const out = await bootstrapSemantic(repo, { isTTY: true, fetchModel });
+      expect(out).toMatchObject({ enabled: true, fetched: false });
+      expect(fetchModel).not.toHaveBeenCalled();
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('an invalid model_path warns instead of downloading', async () => {
+    const repo = tempRepo();
+    writeFileSync(
+      join(repo, '.deepindex.toml'),
+      `[semantic]\nenabled = true\nmodel_path = ${JSON.stringify(join(repo, 'nowhere'))}\n`
+    );
+    const fetchModel = vi.fn(async () => {});
+    try {
+      const out = await bootstrapSemantic(repo, { isTTY: true, fetchModel });
+      expect(fetchModel).not.toHaveBeenCalled();
+      expect(out.warning).toMatch(/model_path/);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('CLI install --no-semantic writes enabled=false and prints no setup hint', async () => {
+    const repo = tempRepo();
+    try {
+      const r = await run(['install', '--harness', 'claude-code', '--no-semantic', '--no-index'], repo);
+      expect(r.code).toBe(0);
+      expect(readFileSync(join(repo, '.deepindex.toml'), 'utf8')).toContain('enabled = false');
+      expect(r.stdout).not.toMatch(/deepindex semantic setup/);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
+
+  it('CLI install without a terminal prints exactly one semantic setup line', async () => {
+    const repo = tempRepo();
+    try {
+      const r = await run(['install', '--harness', 'claude-code', '--no-index'], repo);
+      expect(r.code).toBe(0);
+      expect(r.stdout.match(/deepindex semantic setup/g)).toHaveLength(1);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
