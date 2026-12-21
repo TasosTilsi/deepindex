@@ -207,7 +207,7 @@ Each phase is independently revertable.
 | The nudge arrives after the grep already ran | Skill and prompt-time line establish the entry point; compliance is measured so the claim stays checkable |
 | One listed tool hides a capability | `DEEPINDEX_MCP_TOOLS=all` restores the menu; `recall`'s `fallback` text names it |
 | Rebase conflict with #26 | This work touches MCP registration, `src/hooks/*`, `src/install.ts`, and adds `plugin/`; it never touches resolver or schema |
-| Budget accounting drifts from the existing composite tool | `recall` calls the same builder; a test asserts identical `usedTokens` on identical input |
+| Budget accounting drifts from the existing composite tool | `recall` imports `explain`'s exported `tokenCost`; the parity test imports that same function, so a change in the formula fails recall's tests. The two surfaces return different payloads by design, so identical token counts across them are not a goal |
 
 ## Release notes for 0.4.0
 

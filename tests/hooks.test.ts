@@ -161,6 +161,21 @@ describe('hooks', () => {
     expect(prompt.code).toBe(0);
     expect(prompt.stdout).not.toContain('zzz_no_such_term');
   });
+
+  // `--task` stays accepted for the OpenCode argv path but is deliberately
+  // unused now that the hook reports freshness only: prove it neither errors
+  // nor changes the line.
+  it('accepts --task and ignores it', async () => {
+    const prompt = await runHook(
+      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath, '--task', 'anything at all'],
+      tmpDir,
+      ''
+    );
+    expect(prompt.code).toBe(0);
+    expect(prompt.stdout.trim()).toMatch(
+      /^deepindex: index (?:just now|\d+[smhd]), health \d+, recall available$/
+    );
+  });
 });
 
 describe('sessionStart auto-chain (HOOK-04, D-26c/D-29)', () => {
