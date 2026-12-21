@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { Command } from 'commander';
-import { buildGraph } from './graph/build.js';
+import { buildGraph, RootMismatchError } from './graph/build.js';
 import { initDb } from './graph/db.js';
 import { cacheStats, cacheDelete } from './cache.js';
 import {
@@ -183,6 +183,10 @@ program
         `indexed ${stats.fileCount} files, ${stats.symbolCount} symbols, ${stats.brokenImportCount} broken imports${gitPart}`
       );
     } catch (err) {
+      if (err instanceof RootMismatchError) {
+        console.error(err.message);
+        process.exit(2);
+      }
       const message = err instanceof Error ? err.message : String(err);
       console.error(`deepindex index: ${message}`);
       process.exit(1);
@@ -1136,6 +1140,10 @@ program
           const health = getHealth(db, { config: loadConfig(projectRoot) });
           console.log(`indexed ${stats.fileCount} files, ${stats.symbolCount} symbols — health ${health.score}`);
         } catch (err) {
+          if (err instanceof RootMismatchError) {
+            console.error(err.message);
+            process.exit(2);
+          }
           const message = err instanceof Error ? err.message : String(err);
           console.error(`deepindex install: index failed: ${message}`);
         } finally {

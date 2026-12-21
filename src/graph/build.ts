@@ -14,7 +14,7 @@ import {
 } from './package-resolve.js';
 import { rustMissesInCrate, rustSourceNamesModule } from './rust-resolve.js';
 import { goImportIsInModule, goModulePath } from './go-resolve.js';
-import { REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
+import { getRepoRoot, REPARSE_REQUIRED_KEY, setRepoRoot } from './db.js';
 import {
   buildReferenceEdges,
   deleteImportBindingsForFile,
@@ -42,6 +42,22 @@ export interface BuildStats {
 
 export interface BuildOptions {
   force?: boolean;
+}
+
+/** The store already holds files from a different root. Indexing would either delete them
+ *  (small store) or mix the two roots (prune guard), so the caller must use a separate --db
+ *  or explicitly reset the store. */
+export class RootMismatchError extends Error {
+  constructor(
+    readonly builtFor: string,
+    readonly target: string
+  ) {
+    super(
+      `this database was built for ${builtFor}; refusing to index ${target}. ` +
+        `Use a separate --db, or re-run with --rebuild to reset the store for the new root.`
+    );
+    this.name = 'RootMismatchError';
+  }
 }
 
 /** Metadata marker: references have been extracted for the store's current file set. Its
@@ -83,6 +99,11 @@ export async function buildGraph(
 ): Promise<BuildStats> {
   const start = Date.now();
   const absRoot = resolve(repoPath);
+  const storedRoot = getRepoRoot(db);
+  if (storedRoot !== null && storedRoot !== absRoot) {
+    const { n } = db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number };
+    if (n > 0) throw new RootMismatchError(storedRoot, absRoot);
+  }
   // Remember the indexed root so history/explain/serve work from any cwd.
   setRepoRoot(db, absRoot);
   const files = walk(absRoot, ignoredDirs(repoPath));
