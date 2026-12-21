@@ -1591,6 +1591,69 @@ function patternBinding(node: SyntaxNode): boolean | undefined {
   return undefined;
 }
 
+/**
+ * Binding-target rules shared by usage classification (`isBindingName`) and local-binding
+ * collection (`isLocalBindingName`). Returns the verdict for a shared case, `undefined`
+ * when none applies. Callers check their language-specific extras first.
+ *
+ * Control-flow targets: JS/TS inline the declaration into the loop node —
+ * `for (const x of items)` has no `variable_declarator`, and the grammar exposes the
+ * target as the left field. Python binds `for`/comprehension targets, `with ... as`
+ * aliases and lambda parameters the same way. Iterables, bodies and default values stay
+ * references (a default inside a destructuring target is already classified as ordinary
+ * code by `patternBinding`).
+ */
+function scopedBindingTarget(node: SyntaxNode): boolean | undefined {
+  const parent = node.parent;
+  if (!parent) return false;
+
+  // A single-parameter arrow function has no parameter-list wrapper: the grammar exposes
+  // the identifier directly as the `parameter` field.
+  if (parent.type === 'arrow_function') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  if (parent.type === 'catch_clause') {
+    return sameNode(parent.childForFieldName('parameter'), node);
+  }
+  if (parent.type === 'variable_declarator') {
+    return sameNode(parent.childForFieldName('name'), node);
+  }
+  if (parent.type === 'var_spec') {
+    // Go groups names before one type/initializer: `var a, b int`, `var r, s = 1, 2`.
+    return isLeadingIdentifierOf(node, parent);
+  }
+  // Go `x := ...` binds the left-hand identifiers, and so does a `for ... range` clause:
+  // `for key, val := range xs` declares key/val rather than referencing package functions.
+  if (parent.type === 'expression_list') {
+    const container = parent.parent;
+    return (
+      container !== null &&
+      (container.type === 'short_var_declaration' || container.type === 'range_clause') &&
+      sameNode(container.childForFieldName('left'), parent)
+    );
+  }
+
+  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+    if (cur.type === 'for_in_statement') {
+      // Only the direct target binds; a member/subscript assignment target's own
+      // identifiers and the loop body/iterable stay references.
+      if (sameNode(cur.childForFieldName('left'), node)) return true;
+      continue;
+    }
+    if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
+      const left = cur.childForFieldName('left');
+      if (!left) continue;
+      if (sameNode(left, node)) return true;
+      // Python unpacks tuple/list targets; bare names in them bind, while an
+      // attribute/subscript target's identifiers stay references.
+      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
+      continue;
+    }
+    if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
+  }
+  return undefined;
+}
+
 /** Parameter binding names, declarations, and destructuring patterns are not usages. */
 function isBindingName(node: SyntaxNode): boolean {
   const pattern = patternBinding(node);
@@ -1605,15 +1668,11 @@ function isBindingName(node: SyntaxNode): boolean {
   }
 
   // Parameter bindings (JS/JSX bare identifiers, Python plain `parameter`, annotated/default
-  // forms; Java/Go forms). A single-parameter arrow function has no parameter-list wrapper:
-  // the grammar exposes the identifier directly as the `parameter` field.
+  // forms; Java/Go forms).
   if (
     (parent.type === 'parameters' || parent.type === 'formal_parameters') &&
     node.type === 'identifier'
   ) {
-    return true;
-  }
-  if (parent.type === 'arrow_function' && sameNode(parent.childForFieldName('parameter'), node)) {
     return true;
   }
   if (parent.type === 'parameter_declaration' && parent.childForFieldName('declarator') === null) {
@@ -1637,35 +1696,7 @@ function isBindingName(node: SyntaxNode): boolean {
   if (parent.type === 'required_parameter' || parent.type === 'optional_parameter') {
     return node.type === 'identifier' && parent.namedChildren.some((c) => sameNode(c, node));
   }
-
-  // Control-flow binding targets. JS/TS inline the declaration into the loop node —
-  // `for (const x of items)` has no `variable_declarator`, and the grammar exposes the
-  // target as the left field. Python binds `for`/comprehension targets, `with ... as`
-  // aliases and lambda parameters the same way. Iterables, bodies and default values
-  // stay references (a default inside a destructuring target is already classified as
-  // ordinary code by `patternBinding`).
-  if (parent.type === 'catch_clause') {
-    return sameNode(parent.childForFieldName('parameter'), node);
-  }
   if (parent.type === 'lambda_parameters') return node.type === 'identifier';
-  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
-    if (cur.type === 'for_in_statement') {
-      // Only the direct target binds; a member/subscript assignment target's own
-      // identifiers and the loop body/iterable stay references.
-      if (sameNode(cur.childForFieldName('left'), node)) return true;
-      continue;
-    }
-    if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
-      const left = cur.childForFieldName('left');
-      if (!left) continue;
-      if (sameNode(left, node)) return true;
-      // Python unpacks tuple/list targets; bare names in them bind, while an
-      // attribute/subscript target's identifiers stay references.
-      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
-      continue;
-    }
-    if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
-  }
 
   // Go/Rust declarations: struct/interface member and enum-variant names are names,
   // not usages. Go groups names without a `name` field (`A, B string` has one
@@ -1678,31 +1709,12 @@ function isBindingName(node: SyntaxNode): boolean {
     return sameNode(parent.childForFieldName('name'), node);
   }
 
-  // Local/global declarations. Patterns are handled above.
-  if (parent.type === 'variable_declarator') {
-    return sameNode(parent.childForFieldName('name'), node);
-  }
-  if (parent.type === 'var_spec') {
-    // Go groups names before one type/initializer: `var a, b int`, `var r, s = 1, 2`.
-    return isLeadingIdentifierOf(node, parent);
-  }
   // Python annotated assignment (`s: Service = ...`) is a declaration.
   if (parent.type === 'assignment') {
     return (
       sameNode(parent.childForFieldName('left'), node) &&
       parent.childForFieldName('type') !== null
     );
-  }
-  // Go `x := ...` binds the left-hand identifiers, and so does a `for ... range` clause:
-  // `for key, val := range xs` declares key/val rather than referencing package functions.
-  if (parent.type === 'expression_list') {
-    const container = parent.parent;
-    if (
-      container &&
-      (container.type === 'short_var_declaration' || container.type === 'range_clause')
-    ) {
-      return sameNode(container.childForFieldName('left'), parent);
-    }
   }
 
   // Member/property declarations: object keys, interface/class members, enum members, JSX
@@ -1727,7 +1739,7 @@ function isBindingName(node: SyntaxNode): boolean {
     return node.type === 'property_identifier';
   }
   if (parent.type === 'enum_constant') return sameNode(parent.childForFieldName('name'), node);
-  return false;
+  return scopedBindingTarget(node) ?? false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1879,22 +1891,10 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   const parent = node.parent;
   if (!parent) return false;
 
-  // A single-parameter arrow function binds the identifier directly as the `parameter`
-  // field, with no parameter-list wrapper.
-  if (parent.type === 'arrow_function') {
-    return sameNode(parent.childForFieldName('parameter'), node);
-  }
   // Python/Ruby/JS bare parameter lists hold identifier children directly.
   if (DIRECT_PARAMETER_LISTS.has(parent.type)) return true;
   if (PARAMETER_BINDING_NODE_TYPES.has(parent.type)) return isParameterBinding(node, parent);
 
-  if (parent.type === 'variable_declarator') {
-    return sameNode(parent.childForFieldName('name'), node);
-  }
-  if (parent.type === 'var_spec') {
-    // Go groups names before one type/initializer: `var a, b int`.
-    return isLeadingIdentifierOf(node, parent);
-  }
   // C/C++ locals: `int helper = 1;` and `int a, b;`.
   if (parent.type === 'init_declarator') {
     const target = parent.childForFieldName('declarator');
@@ -1918,35 +1918,7 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   if (parent.type === 'assignment') {
     return node.type === 'identifier' && sameNode(parent.childForFieldName('left'), node);
   }
-  // Go `x := ...` / `_, helper := range ...` bind the left-hand identifiers.
-  if (parent.type === 'expression_list') {
-    const container = parent.parent;
-    if (!container) return false;
-    if (
-      container.type === 'short_var_declaration' ||
-      container.type === 'range_clause'
-    ) {
-      return sameNode(container.childForFieldName('left'), parent);
-    }
-    return false;
-  }
-  if (parent.type === 'catch_clause') {
-    return sameNode(parent.childForFieldName('parameter'), node);
-  }
-  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
-    if (cur.type === 'for_in_statement') {
-      return sameNode(cur.childForFieldName('left'), node);
-    }
-    if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
-      const left = cur.childForFieldName('left');
-      if (!left) continue;
-      if (sameNode(left, node)) return true;
-      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
-      continue;
-    }
-    if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
-  }
-  return false;
+  return scopedBindingTarget(node) ?? false;
 }
 
 /** Python targets in a comprehension bind inside the comprehension node, not the block. */
