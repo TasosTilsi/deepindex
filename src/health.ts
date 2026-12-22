@@ -199,10 +199,17 @@ export function getHealth(
   // [0,1]), so the numerator alone is enough. Requiring the `_total` partner made
   // a lone `tests_pass` move confidence while silently leaving coverage at 0.25.
   const testsPass = signals.tests_pass;
-  const testsRate = typeof testsPass === 'number' ? clamp01(testsPass) : 0.5;
   const lintErrors = signals.lint_errors;
-  const lintFactor = typeof lintErrors === 'number' ? clamp01(1 - lintErrors) : 0.5;
-  const coverage = clamp01(testsRate * lintFactor);
+  // With no signals at all the dimension is genuinely unknown, so it is neutral
+  // (0.5) rather than 0.25. The old 0.5×0.5 product dragged every real repository
+  // below the default repair_below floor, which kept the advisory gate silent.
+  const coverage =
+    testsPass === undefined && lintErrors === undefined
+      ? 0.5
+      : clamp01(
+          (typeof testsPass === 'number' ? clamp01(testsPass) : 1) *
+            (typeof lintErrors === 'number' ? clamp01(1 - lintErrors) : 1)
+        );
 
   const importsResolvedRate =
     inRepoImports === 0 ? 0.5 : clamp01(1 - brokenImports / inRepoImports);

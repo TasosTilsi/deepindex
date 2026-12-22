@@ -248,7 +248,7 @@ score = round(100 * (0.3*freshness + 0.3*consistency + 0.2*coverage + 0.2*confid
 | --- | --- | --- |
 | `freshness` | share of indexed files **checked** in the last 24h (`files.checked_at`, written for every walked file on every build) | 1.0 for an empty store |
 | `consistency` | resolved ÷ **in-repo** imports (external specifiers are not counted — they can never have a target here) | 0.5 with no internal imports |
-| `coverage` | `tests_rate × lint_factor`, both from signals | 0.25 with no signals |
+| `coverage` | `tests_rate × lint_factor`, both from signals | neutral 0.5 when neither signal exists |
 | `confidence` | `0.5 × importsResolvedRate + 0.5 × testsPassRate` | 0.5 |
 
 The issue list is **paged, not capped silently**: the report always carries `issuesTotal` and `issuesTruncated` alongside the returned `issues` page, plus `issueSummary` (the ten most frequent `(type, message)` groups counted over the whole set) for consumers that cannot page.
@@ -675,7 +675,8 @@ DEEPINDEX_REPO="$PWD" docker compose up -d deepindex
 ```
 
 - `DEEPINDEX_REPO` is bind-mounted read-only at `/repo`; the index never writes into the
-  repository. `DEEPINDEX_PORT` changes the host port.
+  repository. `DEEPINDEX_PORT` changes the host port, which is published on `127.0.0.1`
+  only: the dashboard has no authentication and is not exposed to the network.
 - `deepindex-data` holds the SQLite store, `deepindex-models` the semantic model cache
   (`DEEPINDEX_MODEL_CACHE_DIR=/models`). Both are named volumes, so a second `index` run is
   incremental and `docker compose down` does not delete the index.

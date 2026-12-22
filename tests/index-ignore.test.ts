@@ -46,12 +46,12 @@ describe('index ignore set', () => {
   it('skips regenerable tool caches and scratch dirs by default', async () => {
     const dir = makeRepo();
     try {
-      for (const d of ['.nx/workspace-data', '.turbo', '.gradle', 'tmp', '.tmp/next-cache', 'node_modules/pkg']) {
+      for (const d of ['.nx/workspace-data', '.turbo', '.gradle', '.nuxt', '.svelte-kit', 'tmp', '.tmp/next-cache', 'node_modules/pkg']) {
         seed(dir, d);
       }
       const paths = await indexedPaths(dir);
       expect(paths).toContain('src/keep.ts');
-      for (const d of ['.nx/', '.turbo/', '.gradle/', 'tmp/', '.tmp/', 'node_modules/']) {
+      for (const d of ['.nx/', '.turbo/', '.gradle/', '.nuxt/', '.svelte-kit/', 'tmp/', '.tmp/', 'node_modules/']) {
         expect(paths.some((p) => p.startsWith(d))).toBe(false);
       }
     } finally {

@@ -45,6 +45,18 @@ const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
   '.output',
   '.gradle',
   '.idea',
+  '.nuxt',
+  '.svelte-kit',
+  '.parcel-cache',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.terraform',
+  '.dart_tool',
+  'bower_components',
+  'jspm_packages',
+  'DerivedData',
+  'Pods',
   'tmp',
   // Next.js/other toolchains keep dev-server output under `.tmp`; it is generated
   // bundle code, not project source (open-design carried 299 such files).
@@ -60,11 +72,14 @@ interface IndexConfig {
   ignore: string[];
   /** Parse cap in bytes, from `[index] max_file_bytes`. */
   maxFileBytes: number;
+  /** Skip files git ignores, from `[index] respect_gitignore` (default true). */
+  respectGitignore: boolean;
 }
 
 const DEFAULT_INDEX_CONFIG: IndexConfig = {
   ignore: [],
   maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+  respectGitignore: true,
 };
 
 /**
@@ -91,9 +106,14 @@ function loadIndexConfig(repoPath: string): IndexConfig {
     .filter(Boolean);
   const capMatch = body.match(/max_file_bytes\s*=\s*(\d+)/);
   const cap = capMatch ? Number(capMatch[1]) : DEFAULT_MAX_FILE_BYTES;
+  const gitignoreMatch = body.match(/respect_gitignore\s*=\s*(true|false)/i);
   return {
     ignore,
     maxFileBytes: Number.isFinite(cap) && cap > 0 ? cap : DEFAULT_MAX_FILE_BYTES,
+    respectGitignore:
+      gitignoreMatch === null
+        ? true
+        : gitignoreMatch[1]!.toLowerCase() === 'true',
   };
 }
 
@@ -105,4 +125,9 @@ export function ignoredDirs(repoPath: string): Set<string> {
 /** The parse size cap this repository configures, in bytes. */
 export function maxFileBytes(repoPath: string): number {
   return loadIndexConfig(repoPath).maxFileBytes;
+}
+
+/** Whether the walk should honour `.gitignore` (default true). */
+export function respectGitignore(repoPath: string): boolean {
+  return loadIndexConfig(repoPath).respectGitignore;
 }

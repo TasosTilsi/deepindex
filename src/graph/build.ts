@@ -5,8 +5,9 @@ import { createHash } from 'node:crypto';
 import { parseFile, type ParseResult } from './parse.js';
 import { ParsePool } from './parse-pool.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
-import { ignoredDirs, maxFileBytes } from './ignore.js';
+import { ignoredDirs, maxFileBytes, respectGitignore } from './ignore.js';
 import { readDirSafe } from './walk.js';
+import { git, gitRaw } from '../git/walker.js';
 import { CALL_REFERENCE_KINDS } from './taxonomy.js';
 import {
   buildPackageIndex,
@@ -1077,6 +1078,39 @@ function walk(
   root: string,
   ignore: ReadonlySet<string>
 ): Array<{ absPath: string; ext: string; mtime: number; size: number }> {
+  // In a git work tree the file list comes from git itself: tracked plus untracked
+  // files, minus everything .gitignore excludes. Nested ignore files, negations and
+  // directory rules are then exactly git's semantics instead of a re-implementation.
+  if (respectGitignore(root) && git(root, ['rev-parse', '--is-inside-work-tree']) === 'true') {
+    const listed = gitRaw(root, ['ls-files', '-z', '-c', '-o', '--exclude-standard']);
+    if (listed !== '') {
+      const out: Array<{ absPath: string; ext: string; mtime: number; size: number }> = [];
+      const seen = new Set<string>();
+      for (const relPath of listed.split('\0')) {
+        if (!relPath || seen.has(relPath)) continue;
+        seen.add(relPath);
+        const ext = extname(relPath);
+        if (!SUPPORTED_EXTS.has(ext)) continue;
+        const segments = relPath.split('/');
+        if (segments.some((segment) => ignore.has(segment)) || ignore.has(relPath)) continue;
+        const full = join(root, relPath);
+        let st;
+        try {
+          st = statSync(full);
+        } catch {
+          continue;
+        }
+        if (!st.isFile()) continue;
+        out.push({
+          absPath: full,
+          ext,
+          mtime: Math.floor(st.mtimeMs),
+          size: st.size,
+        });
+      }
+      return out;
+    }
+  }
   const out: Array<{ absPath: string; ext: string; mtime: number; size: number }> = [];
   const stack = [root];
   while (stack.length) {

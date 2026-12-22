@@ -359,7 +359,7 @@ describe('hooks: sessionStart auto-repair (step 4, D-06/D-29)', () => {
       writeFileSync(join(fixture, '.deepindex.toml'), '[health]\nrepair_below = 40\n');
       const r = await sessionStart(fixture, join(tmpRepair, 'ok.db'));
       expect(r.ok).toBe(true);
-      expect(r.message).toContain('health OK (score 60 >= threshold 40)');
+      expect(r.message).toContain('health OK (score 65 >= threshold 40)');
       expect(r.message).not.toContain('auto-repair');
     } finally {
       rmSync(fixture, { recursive: true, force: true });

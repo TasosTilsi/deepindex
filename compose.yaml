@@ -15,7 +15,7 @@ services:
     image: deepindex:local
     command: ["serve", "--host", "0.0.0.0", "--allow-remote", "-p", "7352", "-d", "/data/index.db"]
     ports:
-      - "${DEEPINDEX_PORT:-7352}:7352"
+      - "127.0.0.1:${DEEPINDEX_PORT:-7352}:7352"
     environment:
       DEEPINDEX_MODEL_CACHE_DIR: /models
     volumes:

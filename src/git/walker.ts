@@ -65,6 +65,20 @@ function gitStdin(repoRoot: string, args: string[], input: string): string {
   }
 }
 
+/** Run git and return raw (NUL-preserving) stdout, '' on error. */
+export function gitRaw(repoRoot: string, args: string[]): string {
+  try {
+    return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch {
+    return '';
+  }
+}
+
 /** Current HEAD commit, or '' when `repoRoot` is not a git work tree. */
 export function headSha(repoRoot: string, run: GitRunner = git): string {
   return run(repoRoot, ['rev-parse', 'HEAD']);

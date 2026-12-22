@@ -34,7 +34,7 @@ describe('docker packaging', () => {
     expect(file.name).toBe('deepindex');
     const serve = file.services.deepindex;
     expect(serve.build).toBe('.');
-    expect(serve.ports).toContain('${DEEPINDEX_PORT:-7352}:7352');
+    expect(serve.ports).toContain('127.0.0.1:${DEEPINDEX_PORT:-7352}:7352');
     expect(serve.environment?.DEEPINDEX_MODEL_CACHE_DIR).toBe('/models');
     expect(serve.volumes).toEqual(
       expect.arrayContaining([
