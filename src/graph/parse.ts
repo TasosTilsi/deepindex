@@ -1160,7 +1160,24 @@ function sameNode(a: SyntaxNode | null | undefined, b: SyntaxNode | null | undef
   return !!a && !!b && a.startIndex === b.startIndex && a.endIndex === b.endIndex && a.type === b.type;
 }
 
-function isAncestorOrSelf(ancestor: SyntaxNode, node: SyntaxNode): boolean {
+/** Parent wrapper from a carried ancestor chain, avoiding a WASM round-trip. */
+function parentOf(node: SyntaxNode, ancestors?: readonly SyntaxNode[]): SyntaxNode | null {
+  if (ancestors !== undefined) return ancestors.length > 0 ? ancestors[ancestors.length - 1]! : null;
+  return node.parent;
+}
+
+function isAncestorOrSelf(
+  ancestor: SyntaxNode,
+  node: SyntaxNode,
+  ancestors?: readonly SyntaxNode[]
+): boolean {
+  if (ancestors !== undefined) {
+    if (sameNode(node, ancestor)) return true;
+    for (let index = ancestors.length - 1; index >= 0; index--) {
+      if (sameNode(ancestors[index]!, ancestor)) return true;
+    }
+    return false;
+  }
   for (let cur: SyntaxNode | null = node; cur; cur = cur.parent) {
     if (sameNode(cur, ancestor)) return true;
   }
@@ -1194,9 +1211,14 @@ function calleeNode(call: SyntaxNode, fields: readonly string[]): SyntaxNode | n
   return null;
 }
 
-function isInCallee(node: SyntaxNode, call: SyntaxNode, fields: readonly string[]): boolean {
+function isInCallee(
+  node: SyntaxNode,
+  call: SyntaxNode,
+  fields: readonly string[],
+  ancestors?: readonly SyntaxNode[]
+): boolean {
   const callee = calleeNode(call, fields);
-  return callee ? isAncestorOrSelf(callee, node) : false;
+  return callee ? isAncestorOrSelf(callee, node, ancestors) : false;
 }
 
 /**
@@ -1247,16 +1269,21 @@ function extractReceiver(node: SyntaxNode, call: SyntaxNode): string | undefined
 
 function classifyReference(
   node: SyntaxNode,
+  ancestorsFromRoot: readonly SyntaxNode[],
   callTypes: ReadonlySet<string>,
   referenceTypes: ReadonlySet<string>
 ): ClassifiedReference {
-  const ancestors: SyntaxNode[] = [];
-  for (let cur = node.parent; cur; cur = cur.parent) ancestors.push(cur);
+  // `ancestorsFromRoot` is maintained by the DFS below. Walking to the root per
+  // identifier was the dominant cost on large, deeply nested files.
+  const ancestorAt = (index: number): SyntaxNode | undefined =>
+    ancestorsFromRoot[ancestorsFromRoot.length - 1 - index];
+  const ancestorDepth = ancestorsFromRoot.length;
 
   // A JSX element name: `<Service />`. Only the tag's final name identifier is the element
   // name — expressions inside attributes/children and earlier path segments are ordinary
   // references.
-  for (const ancestor of ancestors) {
+  for (let index = 0; index < ancestorDepth; index++) {
+    const ancestor = ancestorAt(index)!;
     if (!JSX_ELEMENT_NODES.has(ancestor.type)) continue;
     const name = ancestor.childForFieldName('name');
     if (name && isAncestorOrSelf(name, node)) {
@@ -1271,8 +1298,9 @@ function classifyReference(
   // `helper(other)` keeps climbing (and ends up a plain reference). Within a callee path,
   // only the FINAL identifier is the call/new: `s` in `s.run()` and `foo` in `foo::bar()`
   // are receiver/namespace references, not calls (no-false-certainty).
-  for (const ancestor of ancestors) {
-    if (CONSTRUCTION_NODES.has(ancestor.type) && isInCallee(node, ancestor, CONSTRUCTED_FIELDS)) {
+  for (let index = 0; index < ancestorDepth; index++) {
+    const ancestor = ancestorAt(index)!;
+    if (CONSTRUCTION_NODES.has(ancestor.type) && isInCallee(node, ancestor, CONSTRUCTED_FIELDS, ancestorsFromRoot)) {
       const constructed = calleeNode(ancestor, CONSTRUCTED_FIELDS);
       if (constructed && NON_NAMEABLE_CALLEE_NODES.has(constructed.type)) {
         return { kind: 'reference' };
@@ -1282,7 +1310,7 @@ function classifyReference(
         ? { kind: 'new', receiver: receiverBefore(constructed, node) }
         : { kind: 'reference' };
     }
-    if (callTypes.has(ancestor.type) && isInCallee(node, ancestor, CALLEE_FIELDS)) {
+    if (callTypes.has(ancestor.type) && isInCallee(node, ancestor, CALLEE_FIELDS, ancestorsFromRoot)) {
       const callee = calleeNode(ancestor, CALLEE_FIELDS);
       if (!callee || NON_NAMEABLE_CALLEE_NODES.has(callee.type)) {
         // The callee cannot be statically named; its identifiers are receiver/index
@@ -1299,11 +1327,13 @@ function classifyReference(
 
   // Generic arguments are type occurrences, even inside a heritage clause:
   // `extends Base<T>` gives `Base: extends` but `T: type`, not `T: extends`.
-  if (ancestors.some((a) => a.type === 'type_arguments' || a.type === 'type_parameter')) {
-    return { kind: 'type' };
+  for (let index = 0; index < ancestorDepth; index++) {
+    const type = ancestorAt(index)!.type;
+    if (type === 'type_arguments' || type === 'type_parameter') return { kind: 'type' };
   }
 
-  for (const ancestor of ancestors) {
+  for (let index = 0; index < ancestorDepth; index++) {
+    const ancestor = ancestorAt(index)!;
     if (EXTENDS_NODES.has(ancestor.type)) return { kind: 'extends' };
     if (IMPLEMENTS_NODES.has(ancestor.type)) return { kind: 'implements' };
     // Python class bases: `class A(Service):` stores them under `superclasses`.
@@ -1314,7 +1344,9 @@ function classifyReference(
   }
 
   if (node.type.endsWith('type_identifier')) return { kind: 'type' };
-  if (ancestors.some((a) => TYPE_NODES.has(a.type))) return { kind: 'type' };
+  for (let index = 0; index < ancestorDepth; index++) {
+    if (TYPE_NODES.has(ancestorAt(index)!.type)) return { kind: 'type' };
+  }
 
   return { kind: 'reference' };
 }
@@ -1351,13 +1383,50 @@ function bindingType(binding: SyntaxNode, receiver: string): string | undefined 
   return typeNode ? normalizeTypeName(typeNode.text) : undefined;
 }
 
-function typeFromParameters(params: SyntaxNode, receiver: string): string | undefined {
+/**
+ * Per-parse cache for receiver-type lookup. Resolving the type behind `x.foo()` used
+ * to rescan the enclosing parameter list and body declarations for every occurrence,
+ * which is quadratic on files with many calls. Both maps are keyed by the node span,
+ * because tree-sitter hands out fresh wrapper objects for the same node.
+ */
+interface ReceiverTypeCache {
+  params: Map<string, Map<string, string>>;
+  bodies: Map<string, Array<{ name: string; type: string; startIndex: number; endIndex: number }>>;
+}
+
+const spanKey = (node: SyntaxNode): string => `${node.startIndex}:${node.endIndex}`;
+
+/** Every binding of a parameter list, name -> normalized type, built once. */
+function parameterTypes(params: SyntaxNode, cache: ReceiverTypeCache): Map<string, string> {
+  const key = spanKey(params);
+  const cached = cache.params.get(key);
+  if (cached) return cached;
+  const types = new Map<string, string>();
   for (const binding of params.namedChildren) {
     if (!BINDING_NODE_TYPES.has(binding.type)) continue;
-    const type = bindingType(binding, receiver);
-    if (type) return type;
+    const nameNode =
+      binding.childForFieldName('name') ??
+      binding.namedChildren.find(
+        (child) => child.type === 'identifier' || child.type === 'simple_identifier'
+      );
+    if (!nameNode) continue;
+    const typeNode =
+      binding.childForFieldName('type') ??
+      binding.descendantsOfType('type_annotation')[0] ??
+      binding.descendantsOfType('type')[0];
+    const type = typeNode ? normalizeTypeName(typeNode.text) : undefined;
+    if (type) types.set(nameNode.text, type);
   }
-  return undefined;
+  cache.params.set(key, types);
+  return types;
+}
+
+function typeFromParameters(
+  params: SyntaxNode,
+  receiver: string,
+  cache: ReceiverTypeCache
+): string | undefined {
+  return parameterTypes(params, cache).get(receiver);
 }
 
 /** Direct statements of a body (Go wraps them in a `statement_list`). */
@@ -1428,17 +1497,45 @@ function localDeclarations(statement: SyntaxNode): LocalBinding[] {
   return out;
 }
 
-/** Local declarations strictly before `beforeIndex`, nearest first. */
-function typeFromLocals(body: SyntaxNode, beforeIndex: number, receiver: string): string | undefined {
-  let best: { startIndex: number; type: string } | undefined;
+/** Every local declaration of a body, built once and then filtered per occurrence. */
+function bodyLocalTypes(
+  body: SyntaxNode,
+  cache: ReceiverTypeCache
+): Array<{ name: string; type: string; startIndex: number; endIndex: number }> {
+  const key = spanKey(body);
+  const cached = cache.bodies.get(key);
+  if (cached) return cached;
+  const entries: Array<{ name: string; type: string; startIndex: number; endIndex: number }> = [];
   for (const statement of bodyStatements(body)) {
-    if (statement.startIndex >= beforeIndex || statement.endIndex > beforeIndex) continue;
     for (const declaration of localDeclarations(statement)) {
-      if (declaration.name?.text !== receiver || !declaration.typeText) continue;
+      if (!declaration.name || !declaration.typeText) continue;
       const normalized = normalizeTypeName(declaration.typeText);
-      if (normalized && (!best || statement.startIndex > best.startIndex)) {
-        best = { startIndex: statement.startIndex, type: normalized };
-      }
+      if (!normalized) continue;
+      entries.push({
+        name: declaration.name.text,
+        type: normalized,
+        startIndex: statement.startIndex,
+        endIndex: statement.endIndex,
+      });
+    }
+  }
+  cache.bodies.set(key, entries);
+  return entries;
+}
+
+/** Local declarations strictly before `beforeIndex`, nearest first. */
+function typeFromLocals(
+  body: SyntaxNode,
+  beforeIndex: number,
+  receiver: string,
+  cache: ReceiverTypeCache
+): string | undefined {
+  let best: { startIndex: number; type: string } | undefined;
+  for (const declaration of bodyLocalTypes(body, cache)) {
+    if (declaration.startIndex >= beforeIndex || declaration.endIndex > beforeIndex) continue;
+    if (declaration.name !== receiver) continue;
+    if (!best || declaration.startIndex > best.startIndex) {
+      best = { startIndex: declaration.startIndex, type: declaration.type };
     }
   }
   return best?.type;
@@ -1477,9 +1574,22 @@ function enclosingTypeName(node: SyntaxNode): string | undefined {
  * the enclosing type declaration's name. TS/JS, Python, Java, Go, Rust and C++ shapes are
  * handled; any other receiver with no type evidence returns undefined rather than guessing.
  */
-function findReceiverType(node: SyntaxNode, receiver: string): string | undefined {
+function findReceiverType(
+  node: SyntaxNode,
+  receiver: string,
+  cache: ReceiverTypeCache,
+  ancestors?: readonly SyntaxNode[]
+): string | undefined {
   let child: SyntaxNode = node;
-  for (let cur = node.parent; cur; child = cur, cur = cur.parent) {
+  const depth = ancestors?.length ?? 0;
+  for (let step = 1; ancestors !== undefined ? step <= depth : node.parent !== null; step++) {
+    const cur: SyntaxNode | null =
+      ancestors !== undefined
+        ? (ancestors[depth - step] ?? null)
+        : step === 1
+          ? node.parent
+          : null;
+    if (cur === null) break;
     const params =
       cur.childForFieldName('parameters') ??
       cur.childForFieldName('formal_parameters') ??
@@ -1487,13 +1597,13 @@ function findReceiverType(node: SyntaxNode, receiver: string): string | undefine
         (c) => c.type === 'formal_parameters' || c.type === 'parameters' || c.type === 'parameter_list'
       );
     if (params) {
-      const type = typeFromParameters(params, receiver);
+      const type = typeFromParameters(params, receiver, cache);
       if (type) return type;
     }
     // Go methods declare their receiver before the body rather than as a parameter.
     const methodReceiver = cur.childForFieldName('receiver');
     if (methodReceiver) {
-      const type = typeFromParameters(methodReceiver, receiver);
+      const type = typeFromParameters(methodReceiver, receiver, cache);
       if (type) return type;
     }
     const body =
@@ -1501,12 +1611,13 @@ function findReceiverType(node: SyntaxNode, receiver: string): string | undefine
       cur.namedChildren.find(
         (c) => c.type === 'statement_block' || c.type === 'block' || c.type === 'function_body'
       );
-    if (body && isAncestorOrSelf(body, child)) {
+    if (body && isAncestorOrSelf(body, child, ancestors)) {
       // Use the occurrence's own position: `child` has already advanced to `body` and
       // would make the local-declaration window empty.
-      const type = typeFromLocals(body, node.startIndex, receiver);
+      const type = typeFromLocals(body, node.startIndex, receiver, cache);
       if (type) return type;
     }
+    child = cur;
   }
   // `this`/`self` name the enclosing class even though no declaration annotates them.
   if (receiver === 'this' || receiver === 'self') return enclosingTypeName(node);
@@ -1548,23 +1659,36 @@ function pythonTargetBinds(root: SyntaxNode, node: SyntaxNode): boolean {
  * split into a binding left side and an expression right side, which is how a call
  * in `{ x = helper() }` is recovered instead of swallowing the whole subtree.
  */
-function patternBinding(node: SyntaxNode): boolean | undefined {
+function patternBinding(
+  node: SyntaxNode,
+  ancestors?: readonly SyntaxNode[]
+): boolean | undefined {
+  const chainLength = ancestors?.length ?? 0;
   for (
-    let child: SyntaxNode = node, parent: SyntaxNode | null = node.parent;
-    parent;
-    child = parent, parent = parent.parent
+    let depth = 1;
+    depth <= chainLength || (ancestors === undefined && node.parent !== null);
+    depth++
   ) {
+    const parent: SyntaxNode | null =
+      ancestors !== undefined
+        ? (ancestors[ancestors.length - depth] ?? null)
+        : depth === 1
+          ? node.parent
+          : null;
+    if (parent === null) break;
+    const child: SyntaxNode =
+      depth === 1 ? node : ancestors !== undefined ? (ancestors[ancestors.length - depth + 1] ?? node) : node;
     switch (parent.type) {
       case 'computed_property_name':
         return false;
       case 'assignment_pattern':
       case 'object_assignment_pattern': {
         const left = parent.childForFieldName('left');
-        return left !== null && isAncestorOrSelf(left, node);
+        return left !== null && isAncestorOrSelf(left, node, ancestors);
       }
       case 'pair_pattern': {
         const key = parent.childForFieldName('key');
-        if (key && isAncestorOrSelf(key, node)) return key.type !== 'computed_property_name';
+        if (key && isAncestorOrSelf(key, node, ancestors)) return key.type !== 'computed_property_name';
         return true; // the value side is a nested binding pattern
       }
       case 'rest_pattern':
@@ -1575,7 +1699,7 @@ function patternBinding(node: SyntaxNode): boolean | undefined {
         // Rust struct patterns: a named field (`Point { y: a }`) names a property and only
         // its value pattern binds; a shorthand field (`Point { x }`) binds `x` itself.
         const name = parent.childForFieldName('name');
-        if (name && isAncestorOrSelf(name, node)) {
+        if (name && isAncestorOrSelf(name, node, ancestors)) {
           return node.type === 'shorthand_field_identifier' || node.type === 'field_identifier';
         }
         break;
@@ -1604,8 +1728,11 @@ function patternBinding(node: SyntaxNode): boolean | undefined {
  * references (a default inside a destructuring target is already classified as ordinary
  * code by `patternBinding`).
  */
-function scopedBindingTarget(node: SyntaxNode): boolean | undefined {
-  const parent = node.parent;
+function scopedBindingTarget(
+  node: SyntaxNode,
+  ancestors?: readonly SyntaxNode[]
+): boolean | undefined {
+  const parent = parentOf(node, ancestors);
   if (!parent) return false;
 
   // A single-parameter arrow function has no parameter-list wrapper: the grammar exposes
@@ -1626,7 +1753,10 @@ function scopedBindingTarget(node: SyntaxNode): boolean | undefined {
   // Go `x := ...` binds the left-hand identifiers, and so does a `for ... range` clause:
   // `for key, val := range xs` declares key/val rather than referencing package functions.
   if (parent.type === 'expression_list') {
-    const container = parent.parent;
+    const container =
+      ancestors !== undefined
+        ? (ancestors[ancestors.length - 2] ?? null)
+        : parent.parent;
     return (
       container !== null &&
       (container.type === 'short_var_declaration' || container.type === 'range_clause') &&
@@ -1634,33 +1764,46 @@ function scopedBindingTarget(node: SyntaxNode): boolean | undefined {
     );
   }
 
-  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+  const controlFlowVerdict = (cur: SyntaxNode): boolean | undefined => {
     if (cur.type === 'for_in_statement') {
       // Only the direct target binds; a member/subscript assignment target's own
       // identifiers and the loop body/iterable stay references.
       if (sameNode(cur.childForFieldName('left'), node)) return true;
-      continue;
+      return undefined;
     }
     if (cur.type === 'for_statement' || cur.type === 'for_in_clause') {
       const left = cur.childForFieldName('left');
-      if (!left) continue;
+      if (!left) return undefined;
       if (sameNode(left, node)) return true;
       // Python unpacks tuple/list targets; bare names in them bind, while an
       // attribute/subscript target's identifiers stay references.
       if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
-      continue;
+      return undefined;
     }
     if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
+    return undefined;
+  };
+
+  if (ancestors !== undefined) {
+    for (let index = ancestors.length - 1; index >= 0; index--) {
+      const verdict = controlFlowVerdict(ancestors[index]!);
+      if (verdict !== undefined) return verdict;
+    }
+    return undefined;
+  }
+  for (let cur: SyntaxNode | null = parent; cur; cur = cur.parent) {
+    const verdict = controlFlowVerdict(cur);
+    if (verdict !== undefined) return verdict;
   }
   return undefined;
 }
 
 /** Parameter binding names, declarations, and destructuring patterns are not usages. */
-function isBindingName(node: SyntaxNode): boolean {
-  const pattern = patternBinding(node);
+function isBindingName(node: SyntaxNode, ancestors?: readonly SyntaxNode[]): boolean {
+  const pattern = patternBinding(node, ancestors);
   if (pattern !== undefined) return pattern;
 
-  const parent = node.parent;
+  const parent = parentOf(node, ancestors);
   if (!parent) return false;
 
   // Type-parameter declarations: `function f<T>()`. Uses of `T` elsewhere stay references.
@@ -1740,7 +1883,7 @@ function isBindingName(node: SyntaxNode): boolean {
     return node.type === 'property_identifier';
   }
   if (parent.type === 'enum_constant') return sameNode(parent.childForFieldName('name'), node);
-  return scopedBindingTarget(node) ?? false;
+  return scopedBindingTarget(node, ancestors) ?? false;
 }
 
 // ---------------------------------------------------------------------------
@@ -1861,7 +2004,20 @@ function isParameterBinding(node: SyntaxNode, parent: SyntaxNode): boolean {
  * or a Scala `val` inside a `for` (whose `for_expression` has no `pattern` field) — the
  * walk continues so the general parameter/declaration rules can bind the name.
  */
-function rustPatternBinding(node: SyntaxNode): boolean | undefined {
+function rustPatternBinding(
+  node: SyntaxNode,
+  ancestors?: readonly SyntaxNode[]
+): boolean | undefined {
+  if (ancestors !== undefined) {
+    for (let index = ancestors.length - 1; index >= 0; index--) {
+      const cur = ancestors[index]!;
+      if (!RUST_PATTERN_NODE_TYPES.has(cur.type)) continue;
+      const pattern = cur.childForFieldName('pattern');
+      if (!pattern || !isAncestorOrSelf(pattern, node, ancestors)) continue;
+      return isWithinBindingTarget(pattern, node);
+    }
+    return undefined;
+  }
   for (let cur: SyntaxNode | null = node.parent; cur; cur = cur.parent) {
     if (!RUST_PATTERN_NODE_TYPES.has(cur.type)) continue;
     const pattern = cur.childForFieldName('pattern');
@@ -1877,19 +2033,19 @@ function rustPatternBinding(node: SyntaxNode): boolean | undefined {
  * `with ... as`). Declaration positions that are not local scopes (fields,
  * object keys, type parameters, member names) are excluded.
  */
-function isLocalBindingName(node: SyntaxNode): boolean {
+function isLocalBindingName(node: SyntaxNode, ancestors?: readonly SyntaxNode[]): boolean {
   if (!BINDING_NAME_NODE_TYPES.has(node.type)) return false;
 
-  const pattern = patternBinding(node);
+  const pattern = patternBinding(node, ancestors);
   if (pattern !== undefined) return pattern;
 
-  const rustPattern = rustPatternBinding(node);
+  const rustPattern = rustPatternBinding(node, ancestors);
   if (rustPattern !== undefined) {
     // In a Rust pattern an uppercase identifier is a constant/unit variant, not a binding.
     return rustPattern && !/^[A-Z]/.test(node.text);
   }
 
-  const parent = node.parent;
+  const parent = parentOf(node, ancestors);
   if (!parent) return false;
 
   // Python/Ruby/JS bare parameter lists hold identifier children directly.
@@ -1919,7 +2075,7 @@ function isLocalBindingName(node: SyntaxNode): boolean {
   if (parent.type === 'assignment') {
     return node.type === 'identifier' && sameNode(parent.childForFieldName('left'), node);
   }
-  return scopedBindingTarget(node) ?? false;
+  return scopedBindingTarget(node, ancestors) ?? false;
 }
 
 /** Python targets in a comprehension bind inside the comprehension node, not the block. */
@@ -2078,9 +2234,11 @@ function collectBindings(
   const declarationNames = new Set(symbols.map((symbol) => `${symbol.nameLine - 1}:${symbol.nameStartCol}`));
   const seen = new Set<string>();
   let truncated = false;
-  const visit = (node: SyntaxNode): boolean => {
-    // `_` is a discard (Go), never a name a call can refer to.
-    if (node.text !== '_' && isLocalBindingName(node)) {
+  const visit = (node: SyntaxNode, ancestors: SyntaxNode[]): boolean => {
+    // `_` is a discard (Go), never a name a call can refer to. The cheap type gate
+    // runs first: `.text` marshals the node's source out of WASM, and reading it for
+    // every node in the tree made large files quadratic in their own size.
+    if (isLocalBindingName(node, ancestors) && node.text !== '_') {
       // Exclude the declaration's own symbol: a local `const helper` belongs to its
       // enclosing function, not to the `helper` const row itself.
       const row = node.startPosition.row;
@@ -2128,12 +2286,17 @@ function collectBindings(
         }
       }
     }
+    ancestors.push(node);
     for (const child of node.namedChildren) {
-      if (!visit(child)) return false;
+      if (!visit(child, ancestors)) {
+        ancestors.pop();
+        return false;
+      }
     }
+    ancestors.pop();
     return true;
   };
-  visit(root);
+  visit(root, []);
   return truncated;
 }
 
@@ -2179,10 +2342,11 @@ function collectReferences(
       .map((s) => `${s.nameLine}:${s.nameStartCol}`)
   );
   const max = opts.maxReferences ?? 20_000;
+  const receiverCache: ReceiverTypeCache = { params: new Map(), bodies: new Map() };
   const seen = new Set<string>();
   let truncated = false;
 
-  const visit = (node: SyntaxNode): boolean => {
+  const visit = (node: SyntaxNode, ancestors: SyntaxNode[]): boolean => {
     // Skip the whole import/re-export subtree.
     if (importTypes.has(node.type)) return true;
     if (node.type === 'export_statement' && node.childForFieldName('source')) return true;
@@ -2191,24 +2355,25 @@ function collectReferences(
       const position = `${node.startPosition.row + 1}:${node.startPosition.column}`;
       if (
         !declarationNames.has(position) &&
-        !isBindingName(node) &&
+        !isBindingName(node, ancestors) &&
         !isDeclarationKeywordTarget(node, langKey)
       ) {
-        const classified = classifyReference(node, callTypes, referenceTypes);
+        const classified = classifyReference(node, ancestors, callTypes, referenceTypes);
         const keepRegardless = CALL_REFERENCE_KINDS.includes(classified.kind);
+        const text = node.text;
         const filtered =
           opts.nameFilter !== undefined &&
           !keepRegardless &&
-          !opts.nameFilter.has(node.text);
+          !opts.nameFilter.has(text);
         if (!filtered) {
-          const dedupeKey = `${position}:${node.text}`;
+          const dedupeKey = `${position}:${text}`;
           if (!seen.has(dedupeKey)) {
             if (out.length >= max) {
               truncated = true;
               return false;
             }
             const reference: ParsedReference = {
-              name: node.text,
+              name: text,
               kind: classified.kind,
               startLine: node.startPosition.row + 1,
               startCol: node.startPosition.column,
@@ -2217,7 +2382,12 @@ function collectReferences(
             };
             if (classified.receiver) {
               reference.receiver = classified.receiver;
-              const receiverType = findReceiverType(node, classified.receiver);
+              const receiverType = findReceiverType(
+                node,
+                classified.receiver,
+                receiverCache,
+                ancestors
+              );
               if (receiverType) reference.receiverType = receiverType;
             }
             seen.add(dedupeKey);
@@ -2227,13 +2397,18 @@ function collectReferences(
       }
     }
 
+    ancestors.push(node);
     for (let i = 0; i < node.childCount; i++) {
       const child = node.child(i);
-      if (child && !visit(child)) return false;
+      if (child && !visit(child, ancestors)) {
+        ancestors.pop();
+        return false;
+      }
     }
+    ancestors.pop();
     return true;
   };
 
-  visit(root);
+  visit(root, []);
   return truncated;
 }

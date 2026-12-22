@@ -4,7 +4,7 @@ import { join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseFile, type ParseResult } from './parse.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
-import { ignoredDirs } from './ignore.js';
+import { ignoredDirs, maxFileBytes } from './ignore.js';
 import { readDirSafe } from './walk.js';
 import { CALL_REFERENCE_KINDS } from './taxonomy.js';
 import {
@@ -45,6 +45,8 @@ export interface BuildStats {
   symbolCount: number;
   brokenImportCount: number;
   elapsedMs: number;
+  /** Repo-relative files left unparsed because they exceed `[index] max_file_bytes`. */
+  skippedOversizeFiles: string[];
   /** Repo-relative paths whose content hash changed this run — the substrate
    *  for file-scoped re-embedding (D-26) and the HOOK-04 sessionStart chain. */
   changedFiles: string[];
@@ -152,6 +154,9 @@ async function buildGraphLocked(
   const candidatesBefore = buildSymbolCandidateSignature(db);
 
   const relPaths = files.map((file) => relative(absRoot, file.absPath));
+  // Parsing a multi-megabyte minified bundle or generated blob costs minutes and
+  // produces noise; files above the cap keep a row but are not parsed.
+  const sizeCap = maxFileBytes(absRoot);
 
   // The walk is authoritative: a file that disappeared (or is no longer indexed because the
   // ignore rules changed) must not keep its symbols/imports/refs/fingerprints alive. Pruning
@@ -242,7 +247,7 @@ async function buildGraphLocked(
   const needsParse: Array<{
     relPath: string;
     fileId: number;
-    content: string;
+    oversize: boolean;
     absPath: string;
     ext: string;
     hash: string;
@@ -254,10 +259,15 @@ async function buildGraphLocked(
   // First pass: insert/upsert all file rows so imports can resolve to them.
   for (const file of files) {
     const relPath = relative(absRoot, file.absPath);
-    const content = readFileSync(file.absPath, 'utf8');
-    const hash = createHash('sha256').update(content).digest('hex');
+    const oversize = file.size > sizeCap;
+    const content = oversize ? '' : readFileSync(file.absPath, 'utf8');
+    // Oversize files hash by size and mtime: they are never parsed, and a real edit
+    // (or a size change) still invalidates the row.
+    const hash = oversize
+      ? `oversize:${file.size}:${file.mtime}`
+      : createHash('sha256').update(content).digest('hex');
 
-    if (isPackageLanguage(langForExt(file.ext))) {
+    if (!oversize && isPackageLanguage(langForExt(file.ext))) {
       // Issue #5: the class map must cover EVERY Java file, including the unchanged
       // ones the hash-cache check below skips — otherwise an incremental run would lose
       // the classes of every file it did not re-parse. The content is already in hand.
@@ -285,7 +295,7 @@ async function buildGraphLocked(
     needsParse.push({
       relPath,
       fileId: row.id,
-      content,
+      oversize,
       absPath: file.absPath,
       ext: file.ext,
       hash,
@@ -312,38 +322,49 @@ async function buildGraphLocked(
   // reference, not a dependency, and the module path is what tells the two apart.
   const goModule = goModulePath(absRoot);
 
-  // Second pass: parse every changed file into memory before touching the store. A file that
-  // failed keeps its old rows and old hash, so the next build retries it; nothing is deleted
-  // until its replacement is ready.
-  const parsedFiles: Array<(typeof needsParse)[number] & { result: ParseResult }> = [];
+  // Second pass. A FULL build streams: each file is parsed and written before the next one
+  // starts, so peak memory is one file rather than the whole repository. Reference rows are
+  // inserted unfiltered and pruned once every symbol exists; the final table is identical to
+  // the filtered-insert path. A PARTIAL build still buffers the changed files, because the
+  // sweep needs the post-parse name set and the changed set is small.
+  const parsedFiles: Array<
+    (typeof needsParse)[number] & { content: string; result: ParseResult }
+  > = [];
   const failedFiles = new Set<string>();
-  for (const file of needsParse) {
-    const result = await parseFile(file.absPath, file.content, file.ext);
-    if (result.failed) {
-      failedFiles.add(file.relPath);
-      continue;
-    }
-    parsedFiles.push({ ...file, result });
-  }
-
-  // The name set the reference filter sees after the rebuild: stored names for files this run
-  // does not re-parse (including failed ones), plus every name parsed above. References are
-  // filtered against this final set, which is why parsing must finish before insertion.
-  const reparsedIds = new Set(parsedFiles.map((file) => file.fileId));
-  const namesAfter = new Set<string>();
-  for (const row of db.prepare('SELECT file_id, name FROM symbols').all() as Array<{
-    file_id: number;
-    name: string;
-  }>) {
-    if (!reparsedIds.has(row.file_id)) namesAfter.add(row.name);
-  }
-  for (const { result } of parsedFiles) {
-    for (const symbol of result.symbols) namesAfter.add(symbol.name);
-  }
+  const skippedOversizeFiles: string[] = [];
+  const EMPTY_PARSE: ParseResult = {
+    symbols: [],
+    imports: [],
+    references: [],
+    referencesTruncated: false,
+    bindings: [],
+    bindingsTruncated: false,
+    failed: false,
+  };
+  const allFilesChanged = needsParse.length === files.length;
+  let parsedCount = 0;
+  const parsedFileIds: number[] = [];
+  let namesAfter = new Set<string>();
+  const recordWritten = (file: (typeof needsParse)[number], written: {
+    symbolCount: number;
+    broken: number;
+    referencesTruncated: boolean;
+    bindingsTruncated: boolean;
+  }): void => {
+    symbolCount += written.symbolCount;
+    brokenImportCount += written.broken;
+    fileCount++;
+    parsedCount++;
+    parsedFileIds.push(file.fileId);
+    changedFiles.push(file.relPath);
+    if (written.referencesTruncated) truncatedReferenceFiles.add(file.relPath);
+    if (written.bindingsTruncated) truncatedBindingFiles.add(file.relPath);
+  };
 
   // One transaction per file around every delete and insert, with the hash advanced LAST. A
   // throw rolls the whole file back, leaving its previous rows and previous hash in place.
-  const rebuildFile = db.transaction((file: (typeof parsedFiles)[number]) => {
+  const rebuildFile = db.transaction(
+    (file: (typeof parsedFiles)[number], filterReferences: boolean) => {
     const { relPath, fileId, content, ext } = file;
     const {
       symbols,
@@ -489,10 +510,13 @@ async function buildGraphLocked(
     }
 
     // Filter against the final name set (call/heritage kinds are always kept) and insert in
-    // the same transaction, so a file never exposes a half-rebuilt occurrence set.
-    const kept = references.filter(
-      (ref) => CALL_REFERENCE_KINDS.includes(ref.kind) || namesAfter.has(ref.name)
-    );
+    // the same transaction, so a file never exposes a half-rebuilt occurrence set. A full
+    // build inserts everything and prunes once all names are known, which lets it stream.
+    const kept = filterReferences
+      ? references.filter(
+          (ref) => CALL_REFERENCE_KINDS.includes(ref.kind) || namesAfter.has(ref.name)
+        )
+      : references;
     insertReferences(db, fileId, kept, insertedSymbols);
     writeFingerprints(db, fileId, content, insertedSymbols);
 
@@ -521,16 +545,63 @@ async function buildGraphLocked(
       referencesTruncated,
       bindingsTruncated,
     };
-  });
+  }
+  );
 
-  for (const file of parsedFiles) {
-    const written = rebuildFile(file);
-    symbolCount += written.symbolCount;
-    brokenImportCount += written.broken;
-    fileCount++;
-    changedFiles.push(file.relPath);
-    if (written.referencesTruncated) truncatedReferenceFiles.add(file.relPath);
-    if (written.bindingsTruncated) truncatedBindingFiles.add(file.relPath);
+  if (allFilesChanged) {
+    for (const file of needsParse) {
+      const content = file.oversize ? '' : readFileSync(file.absPath, 'utf8');
+      let result: ParseResult;
+      if (file.oversize) {
+        // An empty result clears any previously stored rows for this path.
+        skippedOversizeFiles.push(file.relPath);
+        result = EMPTY_PARSE;
+      } else {
+        result = await parseFile(file.absPath, content, file.ext);
+        if (result.failed) {
+          failedFiles.add(file.relPath);
+          continue;
+        }
+      }
+      recordWritten(file, rebuildFile({ ...file, content, result }, false));
+    }
+    pruneUndeclaredReferences(db);
+  } else {
+    for (const file of needsParse) {
+      const content = file.oversize ? '' : readFileSync(file.absPath, 'utf8');
+      let result: ParseResult;
+      if (file.oversize) {
+        skippedOversizeFiles.push(file.relPath);
+        result = EMPTY_PARSE;
+      } else {
+        result = await parseFile(file.absPath, content, file.ext);
+        if (result.failed) {
+          failedFiles.add(file.relPath);
+          continue;
+        }
+      }
+      parsedFiles.push({ ...file, content, result });
+    }
+
+    // The name set the reference filter sees after the rebuild: stored names for files this run
+    // does not re-parse (including failed ones), plus every name parsed above.
+    const reparsedIds = new Set(parsedFiles.map((file) => file.fileId));
+    for (const row of db.prepare('SELECT file_id, name FROM symbols').all() as Array<{
+      file_id: number;
+      name: string;
+    }>) {
+      if (!reparsedIds.has(row.file_id)) namesAfter.add(row.name);
+    }
+    for (const { result } of parsedFiles) {
+      for (const symbol of result.symbols) namesAfter.add(symbol.name);
+    }
+  }
+
+
+  if (!allFilesChanged) {
+    for (const file of parsedFiles) {
+      recordWritten(file, rebuildFile(file, true));
+    }
   }
 
   // Reference-only sweep, for partial builds only. The hash cache means unchanged files keep
@@ -539,7 +610,7 @@ async function buildGraphLocked(
   // every walked file already inserted complete, correctly filtered refs, so it never sweeps.
   // The persisted marker covers an upgraded/interrupted store that has file rows but no
   // reference rows.
-  const allParsed = parsedFiles.length === files.length;
+  const allParsed = parsedCount === files.length;
   const namesChanged =
     namesBefore.size !== namesAfter.size ||
     [...namesBefore].some((name) => !namesAfter.has(name));
@@ -621,10 +692,10 @@ async function buildGraphLocked(
             WHERE target_symbol_id IS NULL AND confidence <> 'unresolved' LIMIT 1`
         )
         .get();
-      if (dirtyNames.size > 0 || parsedFiles.length > 0 || hasOrphanedTarget !== undefined) {
+      if (dirtyNames.size > 0 || parsedFileIds.length > 0 || hasOrphanedTarget !== undefined) {
         resolveReferences(db, {
           dirtyNames,
-          dirtyFileIds: new Set(parsedFiles.map((file) => file.fileId)),
+          dirtyFileIds: new Set(parsedFileIds),
         });
       }
     }
@@ -648,6 +719,7 @@ async function buildGraphLocked(
     brokenImportCount,
     elapsedMs: Date.now() - start,
     changedFiles,
+    skippedOversizeFiles: skippedOversizeFiles.sort(),
   };
 }
 
@@ -781,6 +853,7 @@ async function sweepReferences(
   truncatedBindingFiles: Set<string>
 ): Promise<string[]> {
   const truncated: string[] = [];
+  const sizeCap = maxFileBytes(absRoot);
   const getFileByPath = db.prepare('SELECT id FROM files WHERE path = ?');
   const getSymbolsForFile = db.prepare(
     'SELECT id, name, start_line FROM symbols WHERE file_id = ? ORDER BY id'
@@ -794,6 +867,7 @@ async function sweepReferences(
 
     let content: string;
     try {
+      if (statSync(file.absPath).size > sizeCap) continue;
       content = readFileSync(file.absPath, 'utf8');
     } catch {
       // Vanished between the walk and the sweep; the next build's prune removes it.
@@ -894,6 +968,16 @@ function markGraphFormat(db: Database.Database): void {
   setGraphFormat(db, Math.max(Date.now(), maxParsed.max ?? 0));
 }
 
+
+/** Drop reference rows whose name no file declares (call/heritage kinds are kept). */
+function pruneUndeclaredReferences(db: Database.Database): void {
+  const placeholders = CALL_REFERENCE_KINDS.map(() => '?').join(', ');
+  db.prepare(
+    `DELETE FROM symbol_refs
+      WHERE kind NOT IN (${placeholders})
+        AND name NOT IN (SELECT name FROM symbols)`
+  ).run(...CALL_REFERENCE_KINDS);
+}
 
 function buildFileLevelEdges(db: Database.Database): void {
   db.exec('DELETE FROM edges');

@@ -48,12 +48,21 @@ const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
   'tmp',
 ]);
 
+/** Files larger than this are not parsed: minified bundles and generated blobs would
+ *  otherwise dominate an index run. Override with `[index] max_file_bytes`. */
+export const DEFAULT_MAX_FILE_BYTES = 2_097_152;
+
 interface IndexConfig {
   /** Extra directory names to skip, from `[index] ignore`. */
   ignore: string[];
+  /** Parse cap in bytes, from `[index] max_file_bytes`. */
+  maxFileBytes: number;
 }
 
-const DEFAULT_INDEX_CONFIG: IndexConfig = { ignore: [] };
+const DEFAULT_INDEX_CONFIG: IndexConfig = {
+  ignore: [],
+  maxFileBytes: DEFAULT_MAX_FILE_BYTES,
+};
 
 /**
  * Reads `[index] ignore = ["a", "b"]` from .deepindex.toml. Hand-rolled like the
@@ -71,16 +80,26 @@ function loadIndexConfig(repoPath: string): IndexConfig {
   }
   const section = text.match(/\[index\]([\s\S]*?)(?=\n\[|$)/);
   if (!section) return { ...DEFAULT_INDEX_CONFIG };
-  const list = (section[1] ?? '').match(/ignore\s*=\s*\[([^\]]*)\]/);
-  if (!list) return { ...DEFAULT_INDEX_CONFIG };
-  const ignore = (list[1] ?? '')
+  const body = section[1] ?? '';
+  const list = body.match(/ignore\s*=\s*\[([^\]]*)\]/);
+  const ignore = (list?.[1] ?? '')
     .split(',')
     .map((entry) => entry.trim().replace(/^["']|["']$/g, ''))
     .filter(Boolean);
-  return { ignore };
+  const capMatch = body.match(/max_file_bytes\s*=\s*(\d+)/);
+  const cap = capMatch ? Number(capMatch[1]) : DEFAULT_MAX_FILE_BYTES;
+  return {
+    ignore,
+    maxFileBytes: Number.isFinite(cap) && cap > 0 ? cap : DEFAULT_MAX_FILE_BYTES,
+  };
 }
 
 /** The defaults plus whatever this repository configures. */
 export function ignoredDirs(repoPath: string): Set<string> {
   return new Set([...DEFAULT_IGNORED_DIRS, ...loadIndexConfig(repoPath).ignore]);
+}
+
+/** The parse size cap this repository configures, in bytes. */
+export function maxFileBytes(repoPath: string): number {
+  return loadIndexConfig(repoPath).maxFileBytes;
 }

@@ -8,6 +8,31 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries reference the issue that drove the change. Every measured number in this file comes
 from a recorded run in the repository named in the entry; nothing is estimated.
 
+## [Unreleased]
+
+### Performance — large-repository indexing
+
+- The parser no longer leaks tree-sitter trees, marshals `node.text` for every node in the binding
+  collector, or walks `node.parent` once per identifier in binding predicates; receiver-type
+  lookups are cached per body/parameter list instead of rescanning them per occurrence.
+  `apps/web/src/components/FileViewer.tsx` (872 KB) drops from 50.4 s to 6.6 s and
+  `apps/daemon/src/server.ts` (825 KB) from 27.8 s to 2.2 s.
+- Fingerprint bodies are capped at 8 KB, so a minified single-line bundle cannot be tokenized once
+  per symbol.
+- A full build streams: parse one file, write it, release it, then prune undeclared references,
+  instead of holding every parse result and file body until the end. Peak RSS on a 2,429-file app
+  falls from 2.5 GB to 1.89 GB.
+- The git walker batches commit detail through two `git diff-tree --stdin` calls instead of three
+  subprocesses per commit: 3,860 commits drop from 325 s to 19.4 s with identical entity and
+  backlink counts.
+- `[index] max_file_bytes` defaults to 2 MiB; larger files keep a row but are not parsed, and the
+  skipped paths are printed. Raise it in `.deepindex.toml` for legacy repositories with large
+  hand-written files.
+
+The full open-design repository (13,557 walked files) now indexes end to end in 19.4 minutes at
+3.35 GB peak, where it previously did not finish. Recorded in
+`docs/release/0.4.0-real-project-validation.md`.
+
 ## [0.4.0] — 2026-12-21
 
 Reference graph & code intelligence. The schema reaches **v12**: raw symbol occurrences,

@@ -180,6 +180,13 @@ program
       } catch {
         // registry write failed — ignore
       }
+      if (stats.skippedOversizeFiles.length > 0) {
+        console.error(
+          `deepindex: skipped ${stats.skippedOversizeFiles.length} file(s) over [index] max_file_bytes ` +
+            `(kept as file rows, not parsed): ${stats.skippedOversizeFiles.slice(0, 5).join(', ')}` +
+            (stats.skippedOversizeFiles.length > 5 ? ', …' : '')
+        );
+      }
       const gitPart = gitStats
         ? `, ${gitStats.entitiesInserted} entities, ${gitStats.relationshipsWritten} backlinks`
         : '';

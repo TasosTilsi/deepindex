@@ -4,7 +4,7 @@
 
 import type Database from 'better-sqlite3';
 import {
-  fetchCommitDetail,
+  fetchCommitDetails,
   git,
   gitTopLevel,
   headSha,
@@ -242,7 +242,7 @@ export function gitSync(
   if (newHeaders.length === 0) {
     return ZERO_RESULT;
   }
-  const newCommits = newHeaders.map((header) => fetchCommitDetail(repoRoot, header, run));
+  const newCommits = fetchCommitDetails(repoRoot, newHeaders, run);
   // Only the commits that will be processed need their paths rebased.
   rebaseChangedPaths(newCommits, repoRoot);
   const tx = db.transaction(() => {

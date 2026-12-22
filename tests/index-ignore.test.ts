@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
+import { maxFileBytes } from '../src/graph/ignore.js';
 
 /**
  * Index hygiene (issue #10).
@@ -132,6 +133,48 @@ describe('index ignore set', () => {
       const paths = await indexedPaths(dir, '[index]\nignore = [unterminated\n');
       expect(paths).toContain('src/keep.ts');
       expect(paths.some((p) => p.startsWith('tmp/'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('honors [index] max_file_bytes and records the skipped files', async () => {
+    const dir = makeRepo();
+    try {
+      writeFileSync(
+        join(dir, 'src', 'huge.ts'),
+        `export const huge = "${'x'.repeat(200)}";\n`
+      );
+      writeFileSync(join(dir, '.deepindex.toml'), '[index]\nmax_file_bytes = 50\n');
+      const db = initDb(join(dir, 'cap.db'));
+      const stats = await buildGraph(db, dir);
+      expect(stats.skippedOversizeFiles).toContain('src/huge.ts');
+      const hugeSymbols = db
+        .prepare(
+          "SELECT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = 'src/huge.ts'"
+        )
+        .all();
+      expect(hugeSymbols).toEqual([]);
+      const keepSymbols = db
+        .prepare(
+          "SELECT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = 'src/keep.ts'"
+        )
+        .all();
+      expect(keepSymbols.length).toBeGreaterThan(0);
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults max_file_bytes to 2 MiB and ignores a malformed value', () => {
+    const dir = makeRepo();
+    try {
+      expect(maxFileBytes(dir)).toBe(2_097_152);
+      writeFileSync(join(dir, '.deepindex.toml'), '[index]\nmax_file_bytes = "big"\n');
+      expect(maxFileBytes(dir)).toBe(2_097_152);
+      writeFileSync(join(dir, '.deepindex.toml'), '[index]\nmax_file_bytes = 2048\n');
+      expect(maxFileBytes(dir)).toBe(2048);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

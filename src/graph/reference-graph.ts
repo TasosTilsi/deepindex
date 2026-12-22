@@ -302,12 +302,26 @@ export function writeFingerprints(
   );
 
   let written = 0;
+  // A minified file can put thousands of symbols on one enormous line; slicing and
+  // tokenizing that line once per symbol made a rebuild take minutes. The body is
+  // bounded, which is enough for a similarity hash.
+  const MAX_BODY_CHARS = 8_192;
+  const boundedBody = (start: number, end: number): string => {
+    let body = '';
+    for (let line = start; line <= end && body.length < MAX_BODY_CHARS; line++) {
+      const text = lines[line] ?? '';
+      const remaining = MAX_BODY_CHARS - body.length;
+      body += text.length > remaining ? text.slice(0, remaining) : text;
+      if (line < end) body += '\n';
+    }
+    return body;
+  };
   const writeAll = db.transaction(() => {
     for (const symbol of symbols) {
       const start = Math.max(0, symbol.startLine);
       const end = Math.min(lines.length - 1, symbol.endLine);
       if (end < start) continue;
-      const body = lines.slice(start, end + 1).join('\n');
+      const body = boundedBody(start, end);
       if (body.trim().length === 0) continue;
       const tokens = tokenize(body);
       if (tokens.length === 0) continue;
