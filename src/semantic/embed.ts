@@ -397,38 +397,45 @@ export async function embed(
     'SELECT vec_rowid FROM embeddings_meta WHERE kind = ? AND doc_id = ?'
   );
 
-  // One embedder call + one transaction per kind batch.
+  // Bounded embedder calls and one transaction per chunk. A whole kind in one
+  // call used to mean 5,848 symbol texts in a single ONNX inference for this
+  // repository, which the OS killed for memory; a chunk keeps peak usage flat
+  // and still lets the hash guard resume where a crashed run stopped.
+  const EMBED_BATCH_SIZE = 64;
   let embedded = 0;
   for (const kind of ['entity', 'symbol', 'module', 'doc'] as const) {
-    const batch = staleDocs.filter((d) => d.kind === kind);
-    if (batch.length === 0) continue;
+    const all = staleDocs.filter((d) => d.kind === kind);
+    if (all.length === 0) continue;
     const table = KIND_TO_TABLE[kind];
-    const vectors = await embedder.embed(batch.map((d) => d.text));
-    const insertVec = db.prepare(`INSERT INTO ${table}(embedding) VALUES (?)`);
-    db.transaction(() => {
-      for (const [i, doc] of batch.entries()) {
-        const existing = selectMeta.get(kind, doc.id) as
-          | { vec_rowid: number }
-          | undefined;
-        if (existing) deleteVecRow(db, table, existing.vec_rowid);
-        const buf = Buffer.from(new Float32Array(vectors[i]!).buffer);
-        const info = insertVec.run(buf);
-        const rowid = Number(info.lastInsertRowid);
-        upsertMeta.run(
-          kind,
-          doc.id,
-          rowid,
-          sha256(doc.text),
-          model,
-          EMBEDDING_DIM,
-          doc.sourcePath,
-          Date.now(),
-          doc.label,
-          firstLine(doc.text)
-        );
-        embedded++;
-      }
-    })();
+    for (let start = 0; start < all.length; start += EMBED_BATCH_SIZE) {
+      const batch = all.slice(start, start + EMBED_BATCH_SIZE);
+      const vectors = await embedder.embed(batch.map((d) => d.text));
+      const insertVec = db.prepare(`INSERT INTO ${table}(embedding) VALUES (?)`);
+      db.transaction(() => {
+        for (const [i, doc] of batch.entries()) {
+          const existing = selectMeta.get(kind, doc.id) as
+            | { vec_rowid: number }
+            | undefined;
+          if (existing) deleteVecRow(db, table, existing.vec_rowid);
+          const buf = Buffer.from(new Float32Array(vectors[i]!).buffer);
+          const info = insertVec.run(buf);
+          const rowid = Number(info.lastInsertRowid);
+          upsertMeta.run(
+            kind,
+            doc.id,
+            rowid,
+            sha256(doc.text),
+            model,
+            EMBEDDING_DIM,
+            doc.sourcePath,
+            Date.now(),
+            doc.label,
+            firstLine(doc.text)
+          );
+          embedded++;
+        }
+      })();
+    }
   }
 
   result.embedded = embedded;

@@ -109,4 +109,17 @@ describe('semantic knowledge corpus', () => {
       JSON.stringify(again.map((d) => d.id))
     );
   });
+
+  it('returns repo-relative markdown paths when the root is "."', () => {
+    const chunks = markdownChunks('.');
+    expect(chunks.length).toBeGreaterThan(0);
+    const paths = new Set(chunks.map((chunk) => chunk.sourcePath));
+    // path.join('.', 'README.md') is 'README.md', so slicing by root.length + 1
+    // used to chop the first two characters and yield 'EADME.md'.
+    expect(paths.has('README.md')).toBe(true);
+    for (const path of paths) {
+      expect(path).not.toMatch(/^[A-Z]?ENTS\.md$/);
+      expect(path!.startsWith('/')).toBe(false);
+    }
+  });
 });

@@ -318,4 +318,39 @@ describe('review-fix W2: orphan purge + mismatch convergence', () => {
     expect(row.snippet.length).toBeGreaterThan(0);
     expect(row.snippet).not.toContain('\n');
   });
+
+  it('embeds a large corpus in bounded batches instead of one call per kind', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-embed-batch-'));
+    const batchDb = initDb(join(dir, 'batch.db'));
+    try {
+      const fileId = Number(
+        batchDb
+          .prepare('INSERT INTO files (path, hash, mtime, size) VALUES (?, ?, ?, ?)')
+          .run('src/many.ts', 'h', 1, 1).lastInsertRowid
+      );
+      for (let index = 0; index < 150; index++) {
+        batchDb
+          .prepare(
+            'INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, ?, ?, 0, 5, 1)'
+          )
+          .run(fileId, `many${index}`, 'function');
+      }
+      const sizes: number[] = [];
+      const embedder: Embedder = {
+        model: 'batch-fake',
+        dim: 384,
+        embed: async (texts) => {
+          sizes.push(texts.length);
+          return texts.map(fakeVec);
+        },
+      };
+      const result = await embed(batchDb, { rootDir: dir, embedder });
+      expect(result.embedded).toBeGreaterThanOrEqual(150);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(64);
+      expect(sizes.filter((size) => size > 0).length).toBeGreaterThan(1);
+    } finally {
+      batchDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

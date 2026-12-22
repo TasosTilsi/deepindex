@@ -161,7 +161,9 @@ function walkMarkdown(root: string, ignore: ReadonlySet<string>): string[] {
       if (entry.isDirectory) {
         stack.push(full);
       } else if (entry.isFile && name.toLowerCase().endsWith('.md')) {
-        out.push(full.slice(root.length + 1));
+        // `join('.', name)` normalizes away the './', so slicing by root.length
+        // chopped real characters ('AGENTS.md' -> 'ENTS.md'). relative() is exact.
+        out.push(relative(root, full));
       }
     }
   }
