@@ -8,6 +8,7 @@ import { embedStatus } from '../semantic/embed.js';
 import { getHealth } from '../health.js';
 import { projectFullGraph } from '../graph/projection.js';
 import { isTestPath } from '../graph/analysis.js';
+import { isPlausibleTableName } from '../parser/sql-extractor.js';
 import {
   architecture,
   findCyclesPage,
@@ -109,9 +110,17 @@ export function apiDataflow(
   const kept = allQueries.filter(([, file]) => includeTests || !isTestPath(file));
   const queries = kept.slice(0, limit).map(([id, file]) => ({ id, file }));
   const queryIds = new Set(queries.map((q) => q.id));
-  const tables = [...g.tables.entries()]
+  const allTables = [...g.tables.entries()];
+  // Old stores carry tables extracted before the name filter existed (aliases,
+  // keywords, filenames); filter at read time as well so an existing index
+  // cleans up without a rebuild.
+  const plausibleTables = allTables.filter(([name]) => isPlausibleTableName(name));
+  const tables = plausibleTables
     .slice(0, limit)
-    .map(([name, ids]) => ({ name, queryIds: [...ids].filter((id) => queryIds.has(id)) }));
+    .map(([name, ids]) => ({ name, queryIds: [...ids].filter((id) => queryIds.has(id)) }))
+    // A table whose every query was withheld has nothing to show; listing it at
+    // count 0 is the noise this view is meant to remove.
+    .filter((table) => includeTests || table.queryIds.length > 0);
   const files = new Map(g.files);
   for (const q of queries) {
     if (!files.has(q.file)) files.set(q.file, '');
@@ -121,7 +130,13 @@ export function apiDataflow(
     tables,
     queries,
     services,
-    hidden: { queries: allQueries.length - kept.length, tables: 0 },
+    hidden: {
+      queries: allQueries.length - kept.length,
+      tables:
+        allTables.length -
+        plausibleTables.length +
+        (includeTests ? 0 : plausibleTables.length - tables.length),
+    },
   };
 }
 

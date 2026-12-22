@@ -164,6 +164,7 @@ describe('dashboard api', () => {
     const link = db.prepare('INSERT INTO query_tables (query_id, table_name) VALUES (?, ?)');
     link.run(srcQuery, 'flow_users');
     link.run(testQuery, 'flow_users');
+    link.run(srcQuery, 'HEAD');
     try {
       const all = apiDataflow(db, 200);
       expect(all.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(true);
@@ -172,6 +173,7 @@ describe('dashboard api', () => {
       expect(clean.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(false);
       expect(clean.queries.some((query) => query.file === 'src/flow-src.ts')).toBe(true);
       expect(clean.hidden?.queries).toBeGreaterThan(0);
+      expect(clean.tables.some((table) => table.name === 'HEAD')).toBe(false);
 
       const routed = await handleApi(db, '/api/dataflow?includeTests=false');
       expect(routed.status).toBe(200);
