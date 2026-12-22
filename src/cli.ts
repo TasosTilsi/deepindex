@@ -77,6 +77,7 @@ import { SemanticUnavailableError } from './semantic/embedder.js';
 import { semanticSetEnabled, semanticSetup, semanticStatus } from './semantic/setup.js';
 import { readVersion } from './version.js';
 import { basename, join, relative, resolve } from 'node:path';
+import { cpus } from 'node:os';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import type Database from 'better-sqlite3';
 
@@ -127,7 +128,8 @@ program
   .option('--rebuild', 'force re-parse, bypass hash cache', false)
   .option('--embed', 'force semantic embedding this run (needs a cached model)')
   .option('--no-embed', 'skip semantic embedding for this run')
-  .action(async (repo: string, opts: { db: string; rebuild: boolean; embed?: boolean }) => {
+  .option('--jobs <n>', 'parse worker threads for a full build (default: auto)')
+  .action(async (repo: string, opts: { db: string; rebuild: boolean; embed?: boolean; jobs?: string }) => {
     const repoPath = resolve(repo);
     if (!existsSync(repoPath)) {
       console.error(`deepindex index: repository not found: ${repoPath}`);
@@ -140,9 +142,18 @@ program
     console.log(`indexing ${repoPath} ...`);
     const db = initDb(dbPath);
     try {
+      let jobs = Math.min(8, Math.max(1, cpus().length - 1));
+      if (opts.jobs !== undefined) {
+        jobs = Number.parseInt(opts.jobs, 10);
+        if (!Number.isInteger(jobs) || jobs < 1 || jobs > 8) {
+          console.error(`deepindex index: --jobs must be an integer from 1 to 8 (got ${opts.jobs})`);
+          process.exit(2);
+        }
+      }
       const stats = await buildGraph(db, repoPath, {
         force: opts.rebuild,
         resetOnRootChange: opts.rebuild,
+        jobs,
       });
       // Also index git history into the knowledge graph (entities, backlinks).
       // Non-fatal: symbol indexing succeeds even if the repo isn't a git repo.

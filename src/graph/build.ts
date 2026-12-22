@@ -3,6 +3,7 @@ import { readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { parseFile, type ParseResult } from './parse.js';
+import { ParsePool } from './parse-pool.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
 import { ignoredDirs, maxFileBytes } from './ignore.js';
 import { readDirSafe } from './walk.js';
@@ -58,6 +59,8 @@ export interface BuildOptions {
   /** Allow resetting a store built for a different root. Deliberately separate from `force`:
    *  a library caller passing only `force` must not destroy another root's store. */
   resetOnRootChange?: boolean;
+  /** Parse worker threads for a full build. Default 1 (sequential, deterministic). */
+  jobs?: number;
 }
 
 /** The store already holds files from a different root. Indexing would either delete them
@@ -122,6 +125,7 @@ async function buildGraphLocked(
   opts: BuildOptions
 ): Promise<BuildStats> {
   const start = Date.now();
+  const jobs = Math.max(1, Math.min(8, Math.floor(opts.jobs ?? 1)));
   const storedRoot = getRepoRoot(db);
   const rootChanged = storedRoot !== null && !sameRoot(storedRoot, absRoot);
   // Walk BEFORE touching the store: a --rebuild pointed at an empty, wrong, or transiently
@@ -549,23 +553,76 @@ async function buildGraphLocked(
   );
 
   if (allFilesChanged) {
-    for (const file of needsParse) {
-      const content = file.oversize ? '' : readFileSync(file.absPath, 'utf8');
-      let result: ParseResult;
-      if (file.oversize) {
-        // An empty result clears any previously stored rows for this path.
-        skippedOversizeFiles.push(file.relPath);
-        result = EMPTY_PARSE;
+    const pool = jobs > 1 && needsParse.length > 1 ? new ParsePool(jobs) : null;
+    try {
+      if (pool === null) {
+        for (const file of needsParse) {
+          const content = file.oversize ? '' : readFileSync(file.absPath, 'utf8');
+          let result: ParseResult;
+          if (file.oversize) {
+            // An empty result clears any previously stored rows for this path.
+            skippedOversizeFiles.push(file.relPath);
+            result = EMPTY_PARSE;
+          } else {
+            result = await parseFile(file.absPath, content, file.ext);
+            if (result.failed) {
+              failedFiles.add(file.relPath);
+              continue;
+            }
+          }
+          recordWritten(file, rebuildFile({ ...file, content, result }, false));
+        }
       } else {
-        result = await parseFile(file.absPath, content, file.ext);
-        if (result.failed) {
-          failedFiles.add(file.relPath);
-          continue;
+        // Bounded lookahead: the next files parse in workers while the main thread
+        // writes this one. Only `jobs * 2` file bodies are ever held in memory, so
+        // the pool does not undo the streaming build's memory bound.
+        interface PoolItem {
+          file: (typeof needsParse)[number];
+          content: string;
+          result: Promise<ParseResult>;
+        }
+        const window: PoolItem[] = [];
+        let next = 0;
+        const issue = (): void => {
+          while (window.length < jobs * 2 && next < needsParse.length) {
+            const file = needsParse[next++]!;
+            if (file.oversize) {
+              window.push({ file, content: '', result: Promise.resolve(EMPTY_PARSE) });
+              continue;
+            }
+            const content = readFileSync(file.absPath, 'utf8');
+            window.push({ file, content, result: pool.parse(file.absPath, content, file.ext) });
+          }
+        };
+        issue();
+        while (window.length > 0) {
+          const item = window.shift()!;
+          if (item.file.oversize) {
+            skippedOversizeFiles.push(item.file.relPath);
+            recordWritten(item.file, rebuildFile({ ...item.file, content: '', result: EMPTY_PARSE }, false));
+            issue();
+            continue;
+          }
+          let result: ParseResult;
+          try {
+            result = await item.result;
+          } catch (err) {
+            const detail = err instanceof Error ? err.message : String(err);
+            throw new Error(`deepindex index: parse worker failed on ${item.file.relPath}: ${detail}`);
+          }
+          if (result.failed) {
+            failedFiles.add(item.file.relPath);
+            issue();
+            continue;
+          }
+          recordWritten(item.file, rebuildFile({ ...item.file, content: item.content, result }, false));
+          issue();
         }
       }
-      recordWritten(file, rebuildFile({ ...file, content, result }, false));
+      pruneUndeclaredReferences(db);
+    } finally {
+      await pool?.close();
     }
-    pruneUndeclaredReferences(db);
   } else {
     for (const file of needsParse) {
       const content = file.oversize ? '' : readFileSync(file.absPath, 'utf8');
