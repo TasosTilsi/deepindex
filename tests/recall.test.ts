@@ -19,6 +19,7 @@ import { recall } from '../src/recall.js';
 import { recallTool } from '../src/mcp/tools.js';
 import { createMcpServer } from '../src/mcp/server.js';
 import { createGitFixture } from './helpers/git-fixture.js';
+import { addFile, addSymbol, makeRefDb } from './helpers/ref-db.js';
 
 const SAMPLE = resolve(process.cwd(), 'fixtures/sample-repo');
 
@@ -82,6 +83,35 @@ describe('recall: golden output on fixtures/sample-repo', () => {
     for (const path of r.paths?.callPaths ?? []) {
       expect(path.nodes[0]).toBe(path.from);
       expect(path.nodes[path.nodes.length - 1]).toBe(path.to);
+    }
+  });
+
+  it('signs each symbol with its own declaration line, not the file first line', () => {
+    const r = recall(db, SAMPLE, 'baz', { budgetTokens: 8000 });
+    const baz = r.symbols?.find((symbol) => symbol.name === 'baz');
+    const answer = r.symbols?.find((symbol) => symbol.name === 'ANSWER');
+    expect(baz?.signature).toContain('export function baz');
+    // ANSWER is the second declaration in the same file: it used to inherit
+    // baz's line because the signature came from the file's first source line.
+    expect(answer?.signature).toContain('export const ANSWER');
+  });
+
+  it('spreads the symbol budget across matched files instead of filling it from the first', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-spread-'));
+    const scratch = makeRefDb();
+    try {
+      const first = addFile(scratch, 'src/a.ts');
+      for (let index = 0; index < 20; index++) addSymbol(scratch, first, `big${index}`);
+      const second = addFile(scratch, 'src/b.ts');
+      addSymbol(scratch, second, 'bigTarget');
+
+      const r = recall(scratch, dir, 'big', { budgetTokens: 8000 });
+      const names = r.symbols?.map((symbol) => symbol.name) ?? [];
+      expect(names).toContain('bigTarget');
+      expect(names).toContain('big0');
+    } finally {
+      scratch.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 

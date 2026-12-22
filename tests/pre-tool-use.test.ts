@@ -18,6 +18,7 @@ import { gitIndex } from '../src/git/indexer.js';
 import { preToolUse } from '../src/hooks/pre-tool-use.js';
 import { parseHookPayload, type HookPayload } from '../src/hooks/payload.js';
 import { createGitFixture } from './helpers/git-fixture.js';
+import { addFile, addSymbol, makeRefDb } from './helpers/ref-db.js';
 
 /**
  * The only keys this hook is allowed to emit, at any nesting depth. Returns the
@@ -178,6 +179,30 @@ describe('pre-tool-use advisory gate', () => {
     expect(context).toMatch(
       /^deepindex_recall has \d+ files, \d+ symbols, \d+ decisions? for "[^"]+"\.( Call paths available\.)?$/
     );
+  });
+
+  it('caps the nudge symbol count at what recall actually returns', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-gate-cap-'));
+    let store: Database.Database | undefined;
+    try {
+      writeFileSync(join(dir, '.deepindex.toml'), '[health]\nrepair_below = 0\n');
+      const dbPath = join(dir, 'cap.db');
+      store = initDb(dbPath);
+      const fileId = addFile(store, 'src/big.ts');
+      for (let index = 0; index < 20; index++) addSymbol(store, fileId, `big${index}`);
+      const r = preToolUse(grepPayload('big', 's-cap'), dir, { dbPath });
+      expect(r.message).not.toBe('');
+      const context = (JSON.parse(r.message) as {
+        hookSpecificOutput: { additionalContext: string };
+      }).hookSpecificOutput.additionalContext;
+      const claimed = Number(/has \d+ files, (\d+) symbols/.exec(context)?.[1]);
+      // recall returns at most MAX_SYMBOLS declarations; the nudge must not
+      // promise more than the call delivers.
+      expect(claimed).toBe(12);
+    } finally {
+      store?.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('parses tool_input from the hook payload', () => {

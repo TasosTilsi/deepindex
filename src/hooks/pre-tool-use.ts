@@ -14,6 +14,7 @@ import type Database from 'better-sqlite3';
 import { initDb } from '../graph/db.js';
 import { getHealth, loadConfig } from '../health.js';
 import { retrieve } from '../retrieve.js';
+import { MAX_SYMBOLS } from '../recall.js';
 import { searchEntities } from '../git/search.js';
 import { refuseSymlinkedTarget } from '../scaffold.js';
 import { safeSessionId, type HookPayload } from './payload.js';
@@ -119,7 +120,8 @@ function nudgeCounts(
       if (symbol.id !== undefined) symbolIds.add(symbol.id);
     }
   }
-  const symbols = symbolIds.size;
+  // Never promise more declarations than the recall answer will return.
+  const symbols = Math.min(symbolIds.size, MAX_SYMBOLS);
 
   let decisions = 0;
   try {

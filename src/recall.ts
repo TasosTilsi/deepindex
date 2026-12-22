@@ -41,7 +41,8 @@ export interface RecallOptions {
 const DEFAULT_BUDGET_TOKENS = 4_000;
 const MAX_BUDGET_TOKENS = 20_000;
 const MAX_TOP_FILES = 5;
-const MAX_SYMBOLS = 12;
+/** Declarations a recall answer carries; the hook nudge reports the same bound. */
+export const MAX_SYMBOLS = 12;
 const MAX_CALL_PATHS = 3;
 const MAX_IMPACT_SYMBOLS = 3;
 const MAX_TESTS_SYMBOLS = 3;
@@ -98,11 +99,18 @@ function matchedSymbols(
     byPath.set(row.path, bucket);
   }
 
+  // One symbol per matched file per round, so a large first-ranked file cannot
+  // consume the whole budget and hide the task-specific file further down the
+  // ranking.
+  const buckets = paths.map((path) => byPath.get(path) ?? []);
   const seen = new Set<number>();
   const symbols: SymbolDef[] = [];
-  for (const path of paths) {
-    for (const row of byPath.get(path) ?? []) {
-      if (seen.has(row.id)) continue;
+  for (let round = 0; symbols.length < MAX_SYMBOLS; round++) {
+    let placed = false;
+    for (const bucket of buckets) {
+      const row = bucket[round];
+      if (row === undefined || seen.has(row.id)) continue;
+      placed = true;
       seen.add(row.id);
       symbols.push({
         id: row.id,
@@ -113,8 +121,9 @@ function matchedSymbols(
         endLine: row.end_line,
         exported: true,
       });
-      if (symbols.length >= MAX_SYMBOLS) return { symbols, files: paths };
+      if (symbols.length >= MAX_SYMBOLS) break;
     }
+    if (!placed) break;
   }
   return { symbols, files: paths };
 }
@@ -160,10 +169,17 @@ function sourceFor(
   return { groups, missing };
 }
 
-/** The signature is the first non-blank source line of the declaration. */
+/**
+ * The signature is the first non-blank source line INSIDE this symbol's own
+ * span. Taking the group's first line would give every declaration in a file
+ * the signature of the first one.
+ */
 function signatureFor(source: readonly RecallSourceGroup[], symbol: SymbolDef): string {
   const group = source.find((entry) => entry.path === symbol.path);
   const line = group?.lines.find((entry) => {
+    const numbered = /^(\d+): /.exec(entry);
+    const row = numbered === null ? -1 : Number(numbered[1]) - 1;
+    if (row < symbol.startLine || row > symbol.endLine) return false;
     const text = entry.replace(/^\d+: /, '').trim();
     return text !== '' && !text.startsWith('//') && !text.startsWith('/*') && !text.startsWith('*');
   });
