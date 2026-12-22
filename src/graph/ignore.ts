@@ -46,6 +46,9 @@ const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
   '.gradle',
   '.idea',
   'tmp',
+  // Next.js/other toolchains keep dev-server output under `.tmp`; it is generated
+  // bundle code, not project source (open-design carried 299 such files).
+  '.tmp',
 ]);
 
 /** Files larger than this are not parsed: minified bundles and generated blobs would
