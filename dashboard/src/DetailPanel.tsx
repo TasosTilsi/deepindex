@@ -7,6 +7,7 @@ import {
   type SymbolContextResponse,
 } from './useApi';
 import type { CommitEntry, ImpactReport, SymbolHistory } from '../../src/types.js';
+import Neighborhood from './Neighborhood';
 import { withProject, timeAgo } from './util';
 
 /** What is shown in the right detail panel. Entity selections carry just an
@@ -39,7 +40,6 @@ interface Props {
   qs: string;
   onClose(): void;
   onSelectEntity(id: string): void;
-  onOpenInGraph(id: string): void;
   onSelectSymbol(id: number): void;
 }
 
@@ -79,7 +79,7 @@ function PanelFrame({ chip, title, meta, onClose, children, actions }: {
   );
 }
 
-function EntityPanel({ id, qs, onClose, onSelectEntity, onOpenInGraph }: Props & { id: string }) {
+function EntityPanel({ id, qs, onClose, onSelectEntity }: Props & { id: string }) {
   const { data, loading, error } = useApi<EntityDetail>(withProject(`/api/entity?id=${encodeURIComponent(id)}`, qs));
   if (loading) return <aside className="detail-panel"><div className="state"><h2>Loading…</h2></div></aside>;
   if (error || !data) return <aside className="detail-panel"><div className="state"><h2>Could not load entity</h2><p>{error}</p></div></aside>;
@@ -90,14 +90,7 @@ function EntityPanel({ id, qs, onClose, onSelectEntity, onOpenInGraph }: Props &
       title={e.name}
       meta={`${e.id} · ${timeAgo(e.created_at)}`}
       onClose={onClose}
-      actions={
-        <>
-          <button className="btn btn-accent" onClick={() => onOpenInGraph(e.id)}>
-            <span className="material-symbols-outlined">account_tree</span> Open Graph
-          </button>
-          <button className="btn" onClick={onClose}>Close</button>
-        </>
-      }
+      actions={<button className="btn" onClick={onClose}>Close</button>}
     >
       <section>
         <h3 className="detail-section-title">Content</h3>
@@ -121,6 +114,19 @@ function EntityPanel({ id, qs, onClose, onSelectEntity, onOpenInGraph }: Props &
           </div>
         </section>
       )}
+      <section>
+        <h3 className="detail-section-title">Neighborhood</h3>
+        <Neighborhood
+          center={{ id: e.id, label: e.name, type: e.type }}
+          nodes={data.related.map((r) => ({ id: r.id, label: r.name, type: r.type }))}
+          edges={data.related.map((r) => ({
+            from: r.id,
+            to: e.id,
+            label: r.relationship.replace('inverse:', ''),
+          }))}
+          onSelect={onSelectEntity}
+        />
+      </section>
       <section>
         <h3 className="detail-section-title">Inferred Relations</h3>
         {data.related.length === 0 ? (
@@ -412,6 +418,19 @@ function CommitPanel({ commit, onClose, onSelectEntity }: Props & { commit: Comm
           <span className="chip">−{c.deletions}</span>
           <span className="chip">{c.commit_type}</span>
         </div>
+      </section>
+      <section>
+        <h3 className="detail-section-title">Neighborhood</h3>
+        <Neighborhood
+          center={{ id: `commit:${c.sha}`, label: c.sha.slice(0, 8), type: 'commit' }}
+          nodes={c.entities.map((e) => ({ id: e.id, label: e.name, type: e.type }))}
+          edges={c.entities.map((e) => ({
+            from: `commit:${c.sha}`,
+            to: e.id,
+            label: 'touched',
+          }))}
+          onSelect={onSelectEntity}
+        />
       </section>
       <section>
         <h3 className="detail-section-title">Extracted Entities</h3>

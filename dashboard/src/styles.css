@@ -866,3 +866,32 @@ tr:last-child td { border-bottom: none; }
 ::-webkit-scrollbar { width: 4px; height: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #dcdcd8; border-radius: 2px; }
+
+/* Per-selection 1-hop neighborhood (static SVG; replaces the whole-graph tab). */
+.neighborhood {
+  margin: 0 0 16px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.neighborhood svg { width: 100%; height: auto; display: block; }
+.neighborhood-label {
+  font-family: var(--font-mono);
+  font-size: 8px;
+  fill: var(--text-dim);
+}
+.neighborhood-edge-label {
+  font-family: var(--font-mono);
+  font-size: 7px;
+  fill: var(--text-dim);
+}
+.neighborhood-node.selectable { cursor: pointer; }
+.neighborhood-node.selectable:hover .neighborhood-label { fill: var(--text); }
+.neighborhood-caption {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  text-align: center;
+  padding-top: 4px;
+}

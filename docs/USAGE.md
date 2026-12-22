@@ -491,8 +491,10 @@ curl "http://127.0.0.1:7331/api/hotspots?limit=20&project=myrepo"
 ```
 
 Open `http://127.0.0.1:7331/` in a browser for the read-only dashboard with a project
-selector in the nav: Dashboard, Knowledge Graph, Entities, Relations, Episodes, Search,
-Data Flow, Symbols, and Architecture (entry points, module rollups, import cycles, hotspots).
+selector in the nav: Dashboard, Entities, Relations, Episodes, Search, Data Flow, Symbols, and
+Architecture (entry points, module rollups, import cycles, hotspots). There is no whole-graph
+view: each entity and episode panel draws its own one-hop neighborhood as a small static SVG, and
+a relation row expands to its two endpoints, so the browser never renders the full graph at once.
 A symbol detail panel opened from Search shows usages, callers/callees, impact summary, and the
 history timeline; Symbols rows are a browse list, not detail links. `/api/symbol`, `/api/impact`, and
 `/api/history` take a symbol `id`; a malformed/missing id is `400`, an unknown id is `404`.

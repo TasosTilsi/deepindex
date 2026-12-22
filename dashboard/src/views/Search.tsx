@@ -59,12 +59,11 @@ interface Props {
   qs: string;
   initialQuery: string;
   onSelectEntity(id: string): void;
-  onOpenInGraph(id: string): void;
   onOpenSymbols(path: string): void;
   onSelectSymbol(id: number): void;
 }
 
-export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph, onOpenSymbols, onSelectSymbol }: Props) {
+export default function Search({ qs, initialQuery, onSelectEntity, onOpenSymbols, onSelectSymbol }: Props) {
   const [q, setQ] = useState(initialQuery);
   const [results, setResults] = useState<SearchRow[] | null>(null);
   const [symbolMatches, setSymbolMatches] = useState<SymbolDef[]>([]);
@@ -343,14 +342,6 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
                 {/* E-06: missing path → no path label. */}
                 {h.kind !== 'entity' && h.path && <div className="mono-label" style={{ marginBottom: 8 }}>{h.path}</div>}
                 <div className="result-actions">
-                  {h.kind === 'entity' && (
-                    <button
-                      className="btn btn-accent"
-                      onClick={(e) => { e.stopPropagation(); onOpenInGraph(h.id); }}
-                    >
-                      <span className="material-symbols-outlined">account_tree</span> View in Graph
-                    </button>
-                  )}
                   <ScoreBadge hit={h} mode={request.resultMode ?? mode} />
                 </div>
               </div>
@@ -382,12 +373,6 @@ export default function Search({ qs, initialQuery, onSelectEntity, onOpenInGraph
               </div>
             )}
             <div className="result-actions">
-              <button
-                className="btn btn-accent"
-                onClick={(e) => { e.stopPropagation(); onOpenInGraph(h.id); }}
-              >
-                <span className="material-symbols-outlined">account_tree</span> View in Graph
-              </button>
               <span className="mono-label">rank {h.rank.toFixed(2)}</span>
             </div>
           </div>

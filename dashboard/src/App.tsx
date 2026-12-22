@@ -4,7 +4,6 @@ import type { CommitEntry } from '../../src/types.js';
 import { withProject } from './util';
 // Lazy-loaded: keeps vis-network out of the initial bundle.
 const Dashboard = lazy(() => import('./views/Dashboard'));
-const KnowledgeGraph = lazy(() => import('./views/KnowledgeGraph'));
 const Entities = lazy(() => import('./views/Entities'));
 const Relations = lazy(() => import('./views/Relations'));
 const Episodes = lazy(() => import('./views/Episodes'));
@@ -13,11 +12,10 @@ const DataFlow = lazy(() => import('./views/DataFlow'));
 const Symbols = lazy(() => import('./views/Symbols'));
 const Architecture = lazy(() => import('./views/Architecture'));
 
-type View = 'dashboard' | 'knowledge' | 'entities' | 'relations' | 'episodes' | 'search' | 'dataflow' | 'symbols' | 'architecture';
+type View = 'dashboard' | 'entities' | 'relations' | 'episodes' | 'search' | 'dataflow' | 'symbols' | 'architecture';
 
 const NAV_MAIN: { id: View; label: string; icon: string }[] = [
   { id: 'dashboard', label: 'Dashboard', icon: 'space_dashboard' },
-  { id: 'knowledge', label: 'Knowledge Graph', icon: 'account_tree' },
   { id: 'entities', label: 'Entities', icon: 'category' },
   { id: 'relations', label: 'Relations', icon: 'hub' },
   { id: 'episodes', label: 'Episodes', icon: 'history_edu' },
@@ -89,10 +87,6 @@ export default function App() {
   const selectEntity = (id: string) => setSelection({ kind: 'entity', id });
   const selectSymbol = (id: number) => setSelection({ kind: 'symbol', id });
   const selectCommit = (commit: CommitEntry) => setSelection({ kind: 'commit', commit });
-  const openInGraph = (id: string) => {
-    setSelection({ kind: 'entity', id });
-    setView('knowledge');
-  };
   // R-B1: only a search hit sets symbolsPath; nav landing clears it.
   const openSymbols = (path: string) => {
     setSymbolsPath(path);
@@ -103,7 +97,6 @@ export default function App() {
     setSearchQuery(topQuery);
     setView('search');
   };
-
   return (
     <div>
       <header className="topbar">
@@ -184,11 +177,10 @@ export default function App() {
         <div className="content">
           <Suspense fallback={<div className="state"><h2>Loading…</h2></div>}>
             {view === 'dashboard' && <Dashboard qs={qs} onSelectCommit={selectCommit} />}
-            {view === 'knowledge' && <KnowledgeGraph qs={qs} onSelectEntity={selectEntity} />}
             {view === 'entities' && <Entities qs={qs} onSelectEntity={selectEntity} />}
             {view === 'relations' && <Relations qs={qs} onSelectEntity={selectEntity} />}
             {view === 'episodes' && <Episodes qs={qs} activeSha={selection?.kind === 'commit' ? selection.commit.sha : null} onSelectCommit={selectCommit} />}
-            {view === 'search' && <Search qs={qs} initialQuery={searchQuery} onSelectEntity={selectEntity} onOpenInGraph={openInGraph} onOpenSymbols={openSymbols} onSelectSymbol={selectSymbol} />}
+            {view === 'search' && <Search qs={qs} initialQuery={searchQuery} onSelectEntity={selectEntity} onOpenSymbols={openSymbols} onSelectSymbol={selectSymbol} />}
             {view === 'dataflow' && <DataFlow qs={qs} />}
             {view === 'symbols' && <Symbols qs={qs} initialPath={symbolsPath} onClearFilter={() => setSymbolsPath('')} />}
             {view === 'architecture' && <Architecture qs={qs} />}
@@ -202,7 +194,6 @@ export default function App() {
           qs={qs}
           onClose={() => setSelection(null)}
           onSelectEntity={selectEntity}
-          onOpenInGraph={openInGraph}
           onSelectSymbol={selectSymbol}
         />
       )}
