@@ -492,9 +492,11 @@ curl "http://127.0.0.1:7331/api/hotspots?limit=20&project=myrepo"
 
 Open `http://127.0.0.1:7331/` in a browser for the read-only dashboard with a project
 selector in the nav: Dashboard, Entities, Relations, Episodes, Search, Data Flow, Symbols, and
-Architecture (entry points, module rollups, import cycles, hotspots). Data Flow has two static
-SVG modes: a layered services → queries → tables map, and an ER map where tables are entities
-and the queries that touch two or more tables are the relationships. There is no whole-graph
+Architecture (entry points, module rollups, import cycles, hotspots). Data Flow opens on a table
+explorer: pick a table to see the queries that touch it, the files that run them, and a one-hop
+diagram; test/fixture SQL is hidden by default and can be shown. Two static overview maps
+(services → queries → tables, and an ER-style table/query map) remain behind explicit buttons
+for orientation. There is no whole-graph
 view: each entity and episode panel draws its own one-hop neighborhood as a small static SVG, and
 a relation row expands to its two endpoints, so the browser never renders the full graph at once.
 A symbol detail panel opened from Search shows usages, callers/callees, impact summary, and the
