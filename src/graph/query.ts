@@ -47,7 +47,7 @@ export interface FindSymbolsOptions {
 }
 
 /** Escape LIKE metacharacters so user input matches literally under `ESCAPE '\'`. */
-function escapeLike(value: string): string {
+export function escapeLike(value: string): string {
   return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
 

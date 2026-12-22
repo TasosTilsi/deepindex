@@ -117,7 +117,7 @@ confidence across all evidence it returned.
   available from the index with one deterministic call and explicit confidence.
 - **Cost:** one extra parse pass over changed files plus one resolution pass over stored refs;
   a reference-only sweep when the symbol-name set changes; capped per file. Pruning is guarded
-  — a >75% drop in a store of at least 20 files, or an empty walk, is refused with a warning
+  — a walk missing more than max(3, 50% of the stored files), or an empty walk, is refused with a warning (so a 4-file store tolerates 3 deletions but refuses all 4)
   rather than wiping the store.
 - **Meaning changes:** freshness now reads `checked_at` (empty store = 1.0); derived git
   relationships are capped at 200 per file; method symbols are captured. These are sanctioned

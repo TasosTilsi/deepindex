@@ -464,6 +464,9 @@ describe('recall: semantic candidates and code requests', () => {
       const r = recall(codeDb, SAMPLE, 'foo', { budgetTokens: 1, includeCode: true });
       expect(r.source?.length).toBeGreaterThan(0);
       expect(r.source?.[0]?.lines[0]).toMatch(/^\d+: /);
+      // The source is present, so it must not also be reported as dropped: the
+      // restore block used to run before `coverage.dropped` was assigned.
+      expect(r.coverage.dropped?.source).toBeUndefined();
     } finally {
       codeDb.close();
       rmSync(dir, { recursive: true, force: true });

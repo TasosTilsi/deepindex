@@ -9,6 +9,7 @@ import {
   commandOk,
   parsePageOptions,
   resolveSymbolOrError,
+  withPageFooter,
   type CommandResult,
 } from './result.js';
 
@@ -51,5 +52,5 @@ export function runCall(
       ? callers(db, target.symbol.id, pageOptions.value)
       : callees(db, target.symbol.id, pageOptions.value);
   if (opts.json) return commandOk(JSON.stringify(page, null, 2));
-  return commandOk(renderPage(page, direction));
+  return commandOk(withPageFooter(renderPage(page, direction), page));
 }

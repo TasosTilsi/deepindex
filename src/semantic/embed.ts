@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3';
-import { createHash } from 'node:crypto';
+import { sha256 } from '../fingerprint.js';
 import {
   buildCorpus,
   entityDocs,
@@ -58,10 +58,6 @@ export interface EmbedOptions {
   /** TEST SEAM (plan 01 F-3): forwarded to ensureVecTables so tests can force
    *  the extension-unavailable degradation without monkey-patching. */
   vecLoadablePath?: string;
-}
-
-function sha256(text: string): string {
-  return createHash('sha256').update(text).digest('hex');
 }
 
 const KIND_TO_TABLE: Record<SemanticDoc['kind'], VecTable> = {

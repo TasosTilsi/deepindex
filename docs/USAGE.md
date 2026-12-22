@@ -51,7 +51,8 @@ that fix is also covered by the forced re-parse above, so no separate `--rebuild
 # Index a repository (parse files, build the symbol/import graph)
 deepindex index <repo>
 
-# Force a full re-parse (bypass hash cache)
+# Force a full re-parse (bypass hash cache). Also resets a store that was built
+# for a different root: use --db to keep both indexes.
 deepindex index <repo> --rebuild
 ```
 
@@ -62,8 +63,10 @@ deepindex index <repo> --rebuild
 ## Code Intelligence
 
 `deepindex index` also extracts raw symbol occurrences and resolves them into a reference/call
-graph. The new verbs read that graph. Every verb is read-only, deterministic, uses the same
-symbol-target grammar, and accepts `--json` for machine output.
+graph. The new verbs read that graph. Every verb is read-only with respect to the repository
+and deterministic, uses the same symbol-target grammar, and accepts `--json` for machine output.
+`explain` and `history` first run an incremental git sync into the local store, so they may
+write to the index (never to the repository).
 
 **Target grammar** (`<symbol>` below): a numeric id (`123` or `#123`), a path-qualified name
 (`src/config.ts:parseConfig` or `src/config.ts#parseConfig`), a bare name, or `Class.method`.
@@ -286,11 +289,11 @@ deepindex signal lint_errors=0.05
 deepindex signal --reset
 ```
 
-A numerator is divided by its denominator when both are given; the partner key is then stored as the sentinel `1.0`, so older readers that still divide by it get the same answer. Exit codes follow the other verbs: `2` for a missing index, an unreadable or empty report, a malformed pair, `tests_total=0`, or `--reset` combined with signals; `1` for a report that parses but is malformed.
+A numerator is divided by its denominator when both are given; the partner key is then stored as the sentinel `1.0`, so older readers that still divide by it get the same answer. Exit codes follow the other verbs: `2` for a missing index or an unreadable report, a malformed pair, `tests_total=0`, or `--reset` combined with signals; `1` for a report file that parses but is malformed, including an empty one.
 
 Two consequences worth knowing before you wire this into CI:
 
-- **A missing factor is neutral, not ignored.** With no test signal, `tests_rate` is `0.5`; with no lint signal, `lint_factor` is `0.5` — so a tests-only CI caps `coverage` at `0.5`, and the score at `80` (the default `repair_below`). Feed both to clear the ceiling.
+- **A missing factor is neutral, not a penalty.** With no test signal, `tests_rate` is `1.0`; with no lint signal, `lint_factor` is `1.0`. A lone signal therefore carries its own value (`coverage = tests_rate x 1`), and only a repo with no signals at all scores the neutral `0.5`. Feed both to make the dimension meaningful.
 - **`coverage_lines` is not part of the score.** Recording a coverage summary (line percentage) has no effect on any dimension; the `coverage` dimension is the test/lint product above. The parser is available (`parseCoverageJson`) but wiring it in would change what `coverage` means — a separate decision.
 
 ### Retrieval tips
@@ -309,7 +312,7 @@ Plural/singular variants are probed automatically — `validations` also matches
 
 ## Measured token savings
 
-Measured on THIS repository (169 indexed files, 1,788 symbols; 140 tracked code+docs files, ~674 KB), against a fresh `deepindex index` of the repo, over five pre-declared representative queries:
+Measured on this repository at the 0.3.x line (169 indexed files, 1,788 symbols; 140 tracked code+docs files, ~674 KB), against a fresh `deepindex index` of that tree, over five pre-declared representative queries. The ratios, not the absolute counts, are the claim; a later checkout indexes more files:
 
 | Context strategy (per task) | Avg tokens | vs DeepIndex |
 |---|---|---|

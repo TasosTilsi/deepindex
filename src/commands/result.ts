@@ -8,7 +8,7 @@
 import type Database from 'better-sqlite3';
 import { DEFAULT_LIMIT } from '../graph/paging.js';
 import { resolveTarget } from '../graph/query.js';
-import type { SymbolDef } from '../types.js';
+import type { Page, SymbolDef } from '../types.js';
 
 export interface CommandResult {
   /** stdout text (already JSON when `--json`). Empty means print nothing. */
@@ -27,6 +27,16 @@ export function commandOk(output = ''): CommandResult {
 /** A failed command. Usage, unknown/ambiguous symbol and missing prerequisites use 2. */
 export function commandError(message: string, exitCode = 2): CommandResult {
   return { output: '', error: message, exitCode };
+}
+
+/**
+ * Text output for a paged list, plus one line when rows were cut. JSON already
+ * carries `total`/`omitted`; the text surfaces used to truncate silently, which
+ * reads as "that is all of them".
+ */
+export function withPageFooter(text: string, page: Page<unknown>): string {
+  if (page.omitted <= 0) return text;
+  return `${text}\n… ${page.omitted} more (showing ${page.items.length} of ${page.total}); use --offset or --json`;
 }
 
 export type ParsedOption =

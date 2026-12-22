@@ -86,5 +86,9 @@ describe('docker packaging', () => {
     for (const entry of ['node_modules', 'dist', '.git', '*.db', 'tmp']) {
       expect(ignore.split('\n')).toContain(entry);
     }
+    // A host .env or key file in the build directory must not reach the build cache.
+    for (const entry of ['.env', '.env.*', '*.pem', '*.key', '*.p12']) {
+      expect(ignore.split('\n')).toContain(entry);
+    }
   });
 });

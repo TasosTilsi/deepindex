@@ -608,43 +608,56 @@ function collectCycles(db: Database.Database): CycleReport[] {
   const onStack = new Set<number>();
   const components: number[][] = [];
 
-  function strongConnect(node: number): void {
-    indices.set(node, nextIndex);
-    lowLinks.set(node, nextIndex);
-    nextIndex++;
-    stack.push(node);
-    onStack.add(node);
-
-    for (const neighbor of adjacency.get(node) ?? []) {
-      if (!indices.has(neighbor)) {
-        strongConnect(neighbor);
-        lowLinks.set(
-          node,
-          Math.min(lowLinks.get(node)!, lowLinks.get(neighbor)!)
-        );
-      } else if (onStack.has(neighbor)) {
-        lowLinks.set(
-          node,
-          Math.min(lowLinks.get(node)!, indices.get(neighbor)!)
-        );
-      }
-    }
-
-    if (lowLinks.get(node) === indices.get(node)) {
-      const component: number[] = [];
-      for (;;) {
-        const member = stack.pop();
-        if (member === undefined) break;
-        onStack.delete(member);
-        component.push(member);
-        if (member === node) break;
-      }
-      components.push(component);
-    }
-  }
-
+  // Iterative Tarjan. The recursive form overflowed the JS stack between 4,000
+  // and 4,200 files in one import chain (measured), turning `analyze cycles` and
+  // `/api/architecture` into a RangeError on exactly the generated repos that need
+  // cycle detection most.
+  const work: Array<{ node: number; edge: number }> = [];
   for (const file of files) {
-    if (!indices.has(file.id)) strongConnect(file.id);
+    if (indices.has(file.id)) continue;
+    work.push({ node: file.id, edge: 0 });
+    while (work.length > 0) {
+      const frame = work[work.length - 1]!;
+      if (frame.edge === 0) {
+        indices.set(frame.node, nextIndex);
+        lowLinks.set(frame.node, nextIndex);
+        nextIndex++;
+        stack.push(frame.node);
+        onStack.add(frame.node);
+      }
+      const neighbors = adjacency.get(frame.node) ?? [];
+      if (frame.edge < neighbors.length) {
+        const neighbor = neighbors[frame.edge++]!;
+        if (!indices.has(neighbor)) {
+          work.push({ node: neighbor, edge: 0 });
+        } else if (onStack.has(neighbor)) {
+          lowLinks.set(
+            frame.node,
+            Math.min(lowLinks.get(frame.node)!, indices.get(neighbor)!)
+          );
+        }
+        continue;
+      }
+      work.pop();
+      if (lowLinks.get(frame.node) === indices.get(frame.node)) {
+        const component: number[] = [];
+        for (;;) {
+          const member = stack.pop();
+          if (member === undefined) break;
+          onStack.delete(member);
+          component.push(member);
+          if (member === frame.node) break;
+        }
+        components.push(component);
+      }
+      const parent = work[work.length - 1];
+      if (parent) {
+        lowLinks.set(
+          parent.node,
+          Math.min(lowLinks.get(parent.node)!, lowLinks.get(frame.node)!)
+        );
+      }
+    }
   }
 
   const cycles: CycleReport[] = [];

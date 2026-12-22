@@ -12,6 +12,7 @@ import { getRepoRoot, initDb } from './graph/db.js';
 import { handleApi } from './dashboard/api.js';
 import { ensureVecTables } from './semantic/vec.js';
 import { getProject, defaultRegistryPath } from './registry.js';
+import { clampInt } from './graph/paging.js';
 
 export interface ServeOptions {
   port?: number;
@@ -31,6 +32,8 @@ export interface ServeHandle {
 const DEFAULT_PORT = 7331;
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_DB = '.deepindex.db';
+/** The adapter's POST body carries a task and a repo path; 1 MiB is generous. */
+const MAX_CONTEXT_BODY_BYTES = 1024 * 1024;
 // Dashboard assets: ONLY the copy shipped inside this package. It used to prefer
 // `cwd/dashboard/dist` when present — a development convenience that turned into a trust boundary:
 // `deepindex serve` inside a hostile repository served that repository's own JavaScript from
@@ -83,7 +86,9 @@ export function guardLocalRequest(
     const host = hostOnly(String(req.headers.host ?? ''));
     if (host && !LOOPBACK_HOSTS.has(host)) return { ok: false, reason: 'host' };
     const origin = req.headers.origin;
-    if (typeof origin === 'string' && origin !== 'null') {
+    // `Origin: null` (sandboxed iframe, file:// page) is not "no origin": it is
+    // an origin we cannot vouch for, so it takes the same path as a foreign one.
+    if (typeof origin === 'string') {
       try {
         if (!LOOPBACK_HOSTS.has(hostOnly(new URL(origin).host))) return { ok: false, reason: 'origin' };
       } catch {
@@ -188,6 +193,9 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
     const dbPath = opts.dbPath ?? DEFAULT_DB;
     const dashboardDir = resolveDashboardDir(opts.dashboardDir);
     const registryPath = opts.registryPath ?? defaultRegistryPath();
+    // A non-loopback bind has no authentication. The registry endpoint discloses
+    // the absolute path of every registered project, so it stays local-only.
+    const remoteBind = !LOOPBACK_HOSTS.has(hostOnly(host));
     // One connection per db file, reused across requests. initDb re-executes
     // the full schema DDL + WAL pragmas on every call, so opening a fresh
     // connection per request adds fixed latency to every dashboard endpoint.
@@ -206,6 +214,10 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
 
       // Dashboard read-only API.
       if (req.method === 'GET' && url.startsWith('/api/')) {
+        if (remoteBind && url.startsWith('/api/projects')) {
+          sendJson(res, 403, { error: 'forbidden', reason: 'remote' });
+          return;
+        }
         // Resolve the project's db: ?project=<name> selects a registered
         // project; otherwise use the default dbPath.
         const u = new URL(url, 'http://localhost');
@@ -254,7 +266,10 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
           sendJson(res, r.status, r.body);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          sendJson(res, 500, { error: 'cannot open database', detail: message, path: dbForApi });
+          // The caller is unauthenticated; the path and SQLite message stay in the
+          // server log instead of describing the host's layout to anyone who asks.
+          console.error(`serve: cannot open ${dbForApi}: ${message}`);
+          sendJson(res, 500, { error: 'cannot open database' });
         }
         return;
       }
@@ -272,8 +287,28 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
       }
 
       const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
+      let total = 0;
+      let tooLarge = false;
+      const declared = Number(req.headers['content-length'] ?? Number.NaN);
+      if (Number.isFinite(declared) && declared > MAX_CONTEXT_BODY_BYTES) {
+        sendJson(res, 413, { error: 'payload too large' });
+        req.resume();
+        return;
+      }
+      req.on('data', (c: Buffer) => {
+        if (tooLarge) return;
+        total += c.length;
+        if (total > MAX_CONTEXT_BODY_BYTES) {
+          tooLarge = true;
+          chunks.length = 0;
+          sendJson(res, 413, { error: 'payload too large' });
+          req.resume();
+          return;
+        }
+        chunks.push(c);
+      });
       req.on('end', async () => {
+        if (tooLarge) return;
         let body: { task?: unknown; repoPath?: unknown; topK?: unknown };
         try {
           body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -293,7 +328,10 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
         }
 
         try {
-          const topK = typeof body.topK === 'number' ? body.topK : undefined;
+          const topK =
+            typeof body.topK === 'number' && Number.isFinite(body.topK)
+              ? clampInt(body.topK, 10, 100, 1)
+              : undefined;
           const result = await adaptClaudeCode(body.task, body.repoPath, { topK, dbPath });
           sendJson(res, 200, result);
         } catch (err) {

@@ -1153,5 +1153,26 @@ describe('schema support (task 3 review)', () => {
     expect(rows).toEqual([{ name: 'idx_imports_resolved' }]);
     db.close();
   });
+
 });
 
+describe('deep import chains', () => {
+  it('reports cycles on a chain deep enough to overflow a recursive Tarjan', () => {
+    // Recursive Tarjan threw `RangeError: Maximum call stack size exceeded` between
+    // 4,000 and 4,200 files in one import chain (measured).
+    const db = makeRefDb();
+    const files = 5_000;
+    let previous = addFile(db, 'f0.ts');
+    for (let index = 1; index < files; index++) {
+      const current = addFile(db, `f${index}.ts`);
+      addImport(db, previous, current);
+      previous = current;
+    }
+    let cycles: ReturnType<typeof findCycles> = [];
+    expect(() => {
+      cycles = findCycles(db);
+    }).not.toThrow();
+    expect(cycles).toEqual([]);
+    db.close();
+  });
+});

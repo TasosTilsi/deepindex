@@ -46,7 +46,7 @@ The system is built around a **single SQLite database** (schema v12) that holds 
 | **Adapter** | Pure-function `adaptClaudeCode` — returns merged context (symbols + data-flow + entities). |
 | **MCP server** | MCP server over the merged store (stdio, stderr-only logging, sync-on-read): `deepindex_recall` is the one tool listed by default, the other 13 come back with `DEEPINDEX_MCP_TOOLS=all`. |
 | **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session lifecycle integration. |
-| **Dashboard** | React + Vite read-only web dashboard (9 views, including an Architecture view and a symbol detail panel opened from Search). |
+| **Dashboard** | React + Vite read-only web dashboard (8 views, including an Architecture view, plus a symbol detail panel opened from Search). |
 
 ---
 
@@ -116,7 +116,7 @@ Built from `symbol_refs` + `edges`; every surface shares the same read-only quer
 Deterministic score (0–100) from four dimensions:
 - **Freshness** — share of indexed files checked within the last 24h (`files.checked_at`); an empty store scores `1.0`.
 - **Consistency** — import resolution, broken imports.
-- **Coverage** — how much of the repo is indexed.
+- **Coverage** — the test/lint signal product (`tests_rate x lint_factor`); a missing partner counts as 1.0, and no signals at all is the neutral 0.5.
 - **Confidence** — test/lint/coverage signals.
 
 The score gates LLM calls: below a threshold, repair runs.

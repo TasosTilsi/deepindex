@@ -5,7 +5,6 @@ import { BuildLockedError } from './graph/lock.js';
 import { initDb, StoreVersionError } from './graph/db.js';
 import { cacheStats, cacheDelete } from './cache.js';
 import {
-  DEFAULT_HEALTH_CONFIG,
   DEFAULT_ISSUE_LIMIT,
   getHealth,
   loadConfig,
@@ -125,7 +124,7 @@ program
   .description('Index a repository: parse files, build graph, populate SQLite')
   .argument('<repo>', 'path to repository root')
   .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
-  .option('--rebuild', 'force re-parse, bypass hash cache', false)
+  .option('--rebuild', 'force re-parse; also resets a store built for another root', false)
   .option('--embed', 'force semantic embedding this run (needs a cached model)')
   .option('--no-embed', 'skip semantic embedding for this run')
   .option('--jobs <n>', 'parse worker threads for a full build (default: auto)')
@@ -237,7 +236,7 @@ program
     const repoPath = resolve(repo);
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.log('no index — run `deepindex index <repo>` first');
+      console.error('no index — run `deepindex index <repo>` first');
       process.exit(2);
     }
     if (!existsSync(repoPath)) {
@@ -254,7 +253,7 @@ program
       console.error(`deepindex health: invalid --issues-offset: ${opts.issuesOffset}`);
       process.exit(2);
     }
-    const config = loadConfig(repoPath) ?? DEFAULT_HEALTH_CONFIG;
+    const config = loadConfig(repoPath);
     const db = initDb(dbPath);
     try {
       const report = getHealth(db, { config, issueLimit, issueOffset });
@@ -326,7 +325,7 @@ program
       console.error(`deepindex repair: repository not found: ${repoPath}`);
       process.exit(2);
     }
-    const config = loadConfig(repoPath) ?? DEFAULT_HEALTH_CONFIG;
+    const config = loadConfig(repoPath);
     const db = initDb(dbPath);
     const before = getHealth(db, { config });
     try {
@@ -918,7 +917,7 @@ program
       }
       const dbPath = resolve(opts.db);
       if (!existsSync(dbPath)) {
-        console.error(`deepindex search: no index — run \`deepindex git-index <repo>\` first`);
+        console.error(`deepindex search: no index — run \`deepindex index <repo>\` first`);
         process.exit(2);
       }
       const db = initDb(dbPath);
@@ -956,7 +955,7 @@ program
     .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
     .option('--limit <n>', 'number of usages', '20')
-    .option('--offset <n>', 'usages to skip', '0')
+    .option('--offset <n>', 'rows to skip in each section (usages, callers, callees)', '0')
     .option('--calls-only', 'only call/new/jsx occurrences', false)
     .option('--json', 'emit JSON to stdout', false)
     .action(
@@ -1071,7 +1070,10 @@ program
 
   program
     .command('analyze')
-    .description('Repository analysis: dead-code, cycles, hotspots, architecture, similar')
+    .description(
+      'Repository analysis: dead-code, cycles, hotspots, architecture, similar ' +
+        '(--offset applies to every kind except architecture, which is not paged)'
+    )
     .argument('<kind>', 'dead-code | cycles | hotspots | architecture | similar')
     .argument('[target]', 'symbol target (required for similar)')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
@@ -1248,7 +1250,7 @@ program
     .command('mcp')
     .description('MCP server commands')
     .argument('<subcommand>', 'serve | install')
-    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('-d, --db <path>', 'SQLite database path (mcp serve only)', '.deepindex.db')
     .action(async (subcommand: string, opts: { db: string }) => {
       if (subcommand === 'install') {
         const r = installClaudeSettings(process.cwd());
@@ -1287,7 +1289,11 @@ program
       '<name>',
       'session-start | user-prompt-submit | pre-tool-use | post-tool-use | session-end'
     )
-    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option(
+      '-d, --db <path>',
+      'SQLite database path (session-start, pre-tool-use)',
+      '.deepindex.db'
+    )
     .option('--repo <path>', 'repository path', '.')
     .option('--task <text>', 'task text (user-prompt-submit)')
     .option('--tool <name>', 'tool name (post-tool-use)')
@@ -1363,7 +1369,6 @@ Additional advanced commands (hidden from this list) are available:
   data-flow:   build-graph, list-tables, find-table-usage, summarize-graph,
                analyze-impact, check-parallel-storage
   requirements: sync-requirements, check-req-coverage
-  health:       signal (feed test/lint results into the score)
   internal:    git-index, git-sync, hook
 See docs/USAGE.md 'Advanced commands' for how to use them.`);
 

@@ -105,6 +105,14 @@ describe('local request guard', () => {
         loopback
       )
     ).toEqual({ ok: false, reason: 'content-type' });
+    // `Origin: null` is the origin of a sandboxed iframe and of a file:// page,
+    // so it is as foreign as any other non-loopback origin.
+    expect(
+      guardLocalRequest(
+        { method: 'GET', headers: { host: '127.0.0.1:7331', origin: 'null' } },
+        loopback
+      )
+    ).toEqual({ ok: false, reason: 'origin' });
   });
 
   it('drops the Host and Origin rules when the caller deliberately binds elsewhere', () => {
@@ -159,6 +167,45 @@ describe.skipIf(process.env.CTX_TEST_SKIP_SERVE === '1')('the running server', (
       const ok = await raw(`${base}/api/overview`);
       expect(ok.status).toBe(200);
       expect(JSON.parse(ok.body)).toHaveProperty('files');
+    } finally {
+      await handle.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses an oversized POST body before parsing it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-serve-body-'));
+    const handle = await serve({ port: 0, dbPath: join(dir, 'test.db'), dashboardDir: join(dir, 'none') });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      const oversized = await raw(`${base}/context`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ task: 'auth', repoPath: dir, padding: 'x'.repeat(2 * 1024 * 1024) }),
+      });
+      expect(oversized.status).toBe(413);
+    } finally {
+      await handle.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not expose the project registry on a non-loopback bind', async () => {
+    // A caller who deliberately binds a LAN address has no authentication. The
+    // registry endpoint discloses absolute paths of every registered project, so
+    // it is refused off-loopback; the dashboard's own read endpoints still work.
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-serve-remote-api-'));
+    const handle = await serve({
+      port: 0,
+      host: '0.0.0.0',
+      allowRemote: true,
+      dbPath: join(dir, 'test.db'),
+      dashboardDir: join(dir, 'none'),
+    });
+    const base = `http://127.0.0.1:${handle.port}`;
+    try {
+      expect((await raw(`${base}/api/projects`)).status).toBe(403);
+      expect((await raw(`${base}/api/overview`)).status).toBe(200);
     } finally {
       await handle.close();
       rmSync(dir, { recursive: true, force: true });

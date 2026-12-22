@@ -137,5 +137,10 @@ describe('Claude Code plugin packaging', () => {
     expect(body).toMatch(/^---\nname: deepindex\n/m);
     expect(body).toContain('deepindex_recall');
     expect(body).toMatch(/before (your )?first (search|grep)/i);
+    // The skill hardcodes the npx version, so it must be the version being released:
+    // a bump that skips this file shipped a command pinning an older package.
+    const pins = [...body.matchAll(/deepindex@(\d+\.\d+\.\d+)/g)].map((match) => match[1]);
+    expect(pins.length).toBeGreaterThan(0);
+    for (const pin of pins) expect(pin).toBe(VERSION);
   });
 });

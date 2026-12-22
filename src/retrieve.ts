@@ -1,9 +1,10 @@
 // Phase 2: Retrieval — tokenize, tfidf, retrieve. Hybrid ranking = 0.6*tfidf + 0.4*graphProximity.
 
 import type Database from 'better-sqlite3';
-import { readFileSync, existsSync } from 'node:fs';
 import { getSymbolByName, getDependents } from './graph/symbol-graph.js';
 import { pathNoiseFactor } from './graph/path-noise.js';
+import { escapeLike } from './graph/query.js';
+import { readTextWithin } from './fs-safe.js';
 import type { RetrieveHit, RetrieveSymbol } from './types.js';
 
 export const DEFAULT_TOP_K = 10;
@@ -109,7 +110,7 @@ export function retrieve(
   const seedSymbolIds = new Set<number>();
   const allSeedRows: SymbolLite[] = [];
   const fileDepth = new Map<number, number>();
-  const pathLike = db.prepare('SELECT id FROM files WHERE LOWER(path) LIKE ?');
+  const pathLike = db.prepare(`SELECT id FROM files WHERE LOWER(path) LIKE ? ESCAPE '\\'`);
   for (const t of seedTerms) {
     const exact = getSymbolByName(db, t);
     for (const r of exact) {
@@ -128,9 +129,9 @@ export function retrieve(
     const like = db
       .prepare(
         `SELECT id, file_id, name, kind, start_line, end_line, exported
-         FROM symbols WHERE LOWER(name) LIKE ?`
+         FROM symbols WHERE LOWER(name) LIKE ? ESCAPE '\\'`
       )
-      .all(`%${t}%`) as {
+      .all(`%${escapeLike(t)}%`) as {
         id: number;
         file_id: number;
         name: string;
@@ -152,7 +153,7 @@ export function retrieve(
         exported: r.exported === 1,
       });
     }
-    for (const r of pathLike.all(`%${t}%`) as { id: number }[]) {
+    for (const r of pathLike.all(`%${escapeLike(t)}%`) as { id: number }[]) {
       if (!fileDepth.has(r.id)) fileDepth.set(r.id, 0);
     }
   }
@@ -289,11 +290,11 @@ function buildSummary(
   symbols: RetrieveSymbol[]
 ): string {
   if (!repoPath || !relPath) return '';
-  const absPath = `${repoPath.replace(/\/+$/, '')}/${relPath}`;
-  if (!existsSync(absPath)) return '';
   let text: string;
   try {
-    text = readFileSync(absPath, 'utf8');
+    // `relPath` is a stored row, so a shipped database can point it outside the
+    // repository. The summary must answer with nothing rather than leak a file.
+    text = readTextWithin(repoPath, relPath);
   } catch {
     return '';
   }

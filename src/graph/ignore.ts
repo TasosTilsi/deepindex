@@ -66,6 +66,8 @@ const DEFAULT_IGNORED_DIRS: ReadonlySet<string> = new Set([
 /** Files larger than this are not parsed: minified bundles and generated blobs would
  *  otherwise dominate an index run. Override with `[index] max_file_bytes`. */
 export const DEFAULT_MAX_FILE_BYTES = 2_097_152;
+/** Hard ceiling for `[index] max_file_bytes`: the repository cannot raise it past this. */
+const MAX_FILE_BYTES_CEILING = 64 * 1024 * 1024;
 
 interface IndexConfig {
   /** Extra directory names to skip, from `[index] ignore`. */
@@ -109,7 +111,10 @@ function loadIndexConfig(repoPath: string): IndexConfig {
   const gitignoreMatch = body.match(/respect_gitignore\s*=\s*(true|false)/i);
   return {
     ignore,
-    maxFileBytes: Number.isFinite(cap) && cap > 0 ? cap : DEFAULT_MAX_FILE_BYTES,
+    // The cap comes from the repository's own config, so a hostile or careless
+    // value must not make the indexer read a multi-gigabyte file whole.
+    maxFileBytes:
+      Number.isFinite(cap) && cap > 0 ? Math.min(cap, MAX_FILE_BYTES_CEILING) : DEFAULT_MAX_FILE_BYTES,
     respectGitignore:
       gitignoreMatch === null
         ? true

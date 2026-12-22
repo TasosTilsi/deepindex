@@ -433,7 +433,7 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
     expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(16);
   });
 
-  it('refuses to prune over 75% of a large store on a partial walk', async () => {
+  it('refuses to prune 19 of 20 files on a partial walk (over 50%, floor 3)', async () => {
     const initial: Record<string, string> = {};
     for (let i = 0; i < 20; i++) {
       initial[`f${i}.ts`] = `export function fn${i}() { return ${i}; }\n`;
@@ -506,5 +506,36 @@ describe('incremental integrity and deleted-file pruning (task 1.5)', () => {
     expect(count(repo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(filesBefore);
     expect(count(repo.db, 'SELECT COUNT(*) AS c FROM symbols')).toBe(symbolsBefore);
     expect(warned).toBe(true);
+  });
+
+});
+
+describe('prune threshold boundary', () => {
+  it('allows 3 deletions from a 4-file store but refuses 11 of 20', async () => {
+    // The implemented rule is `missing > max(3, 50% of stored)`. The floor of 3 lets a
+    // deliberate handful through; the percentage catches a partial walk of a larger store.
+    const small: Record<string, string> = {};
+    for (let i = 0; i < 4; i++) small[`f${i}.ts`] = `export function fn${i}() { return ${i}; }\n`;
+    const smallRepo = makeRepo(small);
+    await buildGraph(smallRepo.db, smallRepo.dir);
+    for (let i = 1; i < 4; i++) smallRepo.remove(`f${i}.ts`);
+    await buildGraph(smallRepo.db, smallRepo.dir);
+    expect(count(smallRepo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(1);
+
+    const large: Record<string, string> = {};
+    for (let i = 0; i < 20; i++) large[`g${i}.ts`] = `export function gn${i}() { return ${i}; }\n`;
+    const largeRepo = makeRepo(large);
+    await buildGraph(largeRepo.db, largeRepo.dir);
+    for (let i = 9; i < 20; i++) largeRepo.remove(`g${i}.ts`);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    let warned = false;
+    try {
+      await buildGraph(largeRepo.db, largeRepo.dir);
+      warned = errSpy.mock.calls.some((call) => String(call[0]).includes('refusing to prune'));
+    } finally {
+      errSpy.mockRestore();
+    }
+    expect(warned).toBe(true);
+    expect(count(largeRepo.db, 'SELECT COUNT(*) AS c FROM files')).toBe(20);
   });
 });

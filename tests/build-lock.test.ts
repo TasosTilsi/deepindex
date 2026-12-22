@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
@@ -54,12 +54,30 @@ describe('build lock', () => {
     }
   });
 
-  it('takes over a lock older than 30 minutes even when the pid is alive', () => {
+  it('keeps a 30-minute-old lock while its pid is alive', () => {
+    // A measured index takes 12-19 minutes, so age alone must not steal a live
+    // build's lock: that would let two processes prune the same store.
     const { dir, dbPath } = makeRepo();
     try {
       const db = dbAt(dbPath);
       const lockPath = `${dbPath}.build.lock`;
       writeLock(lockPath, process.pid, Date.now() - STALE_MS - 1000);
+
+      expect(() => acquireBuildLock(db, dir)).toThrow(BuildLockedError);
+      expect(existsSync(lockPath)).toBe(true);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('takes over an unreadable lock older than 30 minutes', () => {
+    // Nothing can prove the holder is alive, so file age is the only signal left.
+    const { dir, dbPath } = makeRepo();
+    try {
+      const db = dbAt(dbPath);
+      const lockPath = `${dbPath}.build.lock`;
+      writeFileSync(lockPath, 'not json');
+      utimesSync(lockPath, new Date(Date.now() - STALE_MS - 1000), new Date(Date.now() - STALE_MS - 1000));
 
       const lock = acquireBuildLock(db, dir);
       lock.release();

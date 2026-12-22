@@ -8,7 +8,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries reference the issue that drove the change. Every measured number in this file comes
 from a recorded run in the repository named in the entry; nothing is estimated.
 
-## [Unreleased]
+## [0.4.0] — 2026-12-23
+
+Reference graph & code intelligence. The schema reaches **v12**: raw symbol occurrences,
+resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
+columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
+them. Semantic search is now the default: install enables it and fetches the pinned model on a
+terminal, while pipes stay network-free and every command degrades to lexical. The
+`embed --fetch-model` and `search --mode` flags are removed in favor of `deepindex semantic
+setup` and hybrid-by-default search. No-change git sync and incremental builds are
+substantially faster. Also ships the post-0.3.4 fixes (#3–#17), the pre-release backlog items
+(#23), and the Claude Code hook corrections (#25) recorded below.
 
 ### Recall uses semantic candidates
 
@@ -40,18 +50,6 @@ from a recorded run in the repository named in the entry; nothing is estimated.
 The full open-design repository (13,557 walked files) now indexes end to end in 19.4 minutes at
 3.35 GB peak, where it previously did not finish. Recorded in
 `docs/release/0.4.0-real-project-validation.md`.
-
-## [0.4.0] — 2026-12-21
-
-Reference graph & code intelligence. The schema reaches **v12**: raw symbol occurrences,
-resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
-columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
-them. Semantic search is now the default: install enables it and fetches the pinned model on a
-terminal, while pipes stay network-free and every command degrades to lexical. The
-`embed --fetch-model` and `search --mode` flags are removed in favor of `deepindex semantic
-setup` and hybrid-by-default search. No-change git sync and incremental builds are
-substantially faster. Also ships the post-0.3.4 fixes (#3–#17), the pre-release backlog items
-(#23), and the Claude Code hook corrections (#25) recorded below.
 
 ### Added — reference graph and code intelligence
 
@@ -114,8 +112,9 @@ substantially faster. Also ships the post-0.3.4 fixes (#3–#17), the pre-releas
 matched symbols with verbatim line-numbered source, the call paths between them, blast radius
 and affected tests, and the decisions, bug fixes, patterns and requirements tied to them. The
 previous tool set remains available with `DEEPINDEX_MCP_TOOLS=all`; a comma-separated list
-restores the named tools from that menu (the `deepindex_recall` entry point stays listed). The 14-tool `tools/list` payload costs about 2,109 tokens; the
-default one-tool payload about 226 (measured, `scripts/measure-recall.ts`).
+restores the named tools from that menu (the `deepindex_recall` entry point stays listed). The 14-tool `tools/list` payload costs about 2,163 tokens; the
+default one-tool payload about 259 (measured with `scripts/measure-recall.ts`'s
+`tokenCost` over the SDK's `listTools()` at this tree: 1,904 tokens, -88.0%, per request).
 
 **Claude Code gate.** A `PreToolUse` hook now adds a one-line note when a Grep, Glob or
 grep-like Bash call (`grep`, `rg`, `find`, `fd`) could have been answered by
@@ -377,6 +376,38 @@ model (#7), a `--from-playwright` parser (#4), full `.gitignore` semantics for t
 (#10), Kotlin/Scala import resolution and workspace path aliases (#5, #16), a manual publish
 fallback if trusted publishing fails again (#11), Linear/Azure DevOps adapters (#7), and the
 intermittent `repair.test.ts` rebuild flake (#18).
+
+### Review fixes before release
+
+- **Security.** Every git invocation pins `-c core.fsmonitor=`: a repository-configured
+  `core.fsmonitor` ran arbitrary commands when it was merely indexed (`git ls-files` refreshes
+  the index). The git-based default walk now skips a committed symlink with `lstatSync`, so
+  `ln -s ../../outside.ts src/leak.ts` is no longer read, hashed or parsed. `retrieve` reads
+  summaries through `readTextWithin`, closing the same escape for a shipped `.deepindex.db`.
+  `serve` caps a POST body at 1 MiB (413), refuses an `Origin: null` request, refuses
+  `/api/projects` on a non-loopback bind, no longer returns the store path in a 500, and clamps
+  `topK`; every dashboard list endpoint is capped by `MAX_LIMIT`. Commit messages are sanitized
+  like diffs before they are stored, `[index] max_file_bytes` is ceilinged at 64 MiB, and the
+  import-edge pass caps exports per target.
+- **Confidence.** Same-file resolution keeps a nested declaration as a candidate only inside its
+  own lexical scope, so a call outside a block no longer claims the local `const` `exact`; a
+  named-import proof requires a module-level symbol (Java static imports keep their member
+  exception); Python unpacking and walrus targets are bindings, not references to the module
+  function of the same name; Java lambda parameters bind. Declarations nested in an exported
+  function body are indexed, and `const`-declared functions carry a real complexity so they can
+  reach hotspots.
+- **Incremental builds.** A newly added file re-parses the unchanged importers whose unresolved
+  import it now satisfies; the reference sweep writes each file in one transaction and withdraws
+  its completion marker first; a vanished file is skipped instead of aborting the index; the
+  build lock is stolen only when its pid is gone; cycle detection is iterative, so a 4,200-file
+  import chain reports instead of throwing.
+- **Performance.** Direct-member and function-local membership are computed once per file with a
+  span-ordered pass instead of a `list.some` per pair. Measured with the review's own probe: one
+  8k-symbol file `resolveReferences` 15.39 s -> 18 ms; 200 classes x 40 methods 19.38 s -> 172 ms.
+- **Docs.** The health `coverage` claim (a tests-only CI does not cap the score at 80), the
+  `--rebuild` root-reset effect, the dashboard view count, the read-only wording for
+  `explain`/`history`, the prune threshold in ADR 0011 and the `tools/list` measurement
+  (259 / 2,163 tokens, -88.0%) now match the code.
 
 ## [0.3.5] — 2026-10-15
 

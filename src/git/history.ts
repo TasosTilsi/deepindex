@@ -22,6 +22,7 @@ import type {
 import {
   fetchSymbolLog,
   git,
+  GIT_HARDENING_ARGS,
   gitTopLevel,
   SYMBOL_LOG_DEFAULT_LIMIT,
   toTopLevelPath,
@@ -55,7 +56,7 @@ function headBlobHash(topLevel: string, repoPath: string): string | null {
   try {
     const blob = execFileSync(
       'git',
-      ['-c', 'core.quotePath=false', 'show', `HEAD:${repoPath}`],
+      [...GIT_HARDENING_ARGS, 'show', `HEAD:${repoPath}`],
       // A path absent from HEAD is the expected case here; without piping, git's
       // `fatal: path ... does not exist in 'HEAD'` leaks into the caller's stderr.
       { cwd: topLevel, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] }
@@ -74,7 +75,7 @@ function headBlobHash(topLevel: string, repoPath: string): string | null {
  */
 function isCleanAtHead(topLevel: string, repoPath: string): boolean {
   try {
-    execFileSync('git', ['-c', 'core.quotePath=false', 'diff', '--quiet', 'HEAD', '--', repoPath], {
+    execFileSync('git', [...GIT_HARDENING_ARGS, 'diff', '--quiet', 'HEAD', '--', repoPath], {
       cwd: topLevel,
       stdio: 'ignore',
     });

@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
 import { getDependents } from '../src/graph/symbol-graph.js';
 import { tokenize, tfidf, retrieve, DEFAULT_TOP_K } from '../src/retrieve.js';
@@ -50,6 +50,42 @@ describe('retrieve', () => {
         db.close();
         closeDb();
         rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('never reads a stored path that escapes the repository root', () => {
+      // `files.path` comes from the database, and a cloned repository can ship a
+      // `.deepindex.db` with `path = '../outside/secret.ts'`. The summary must go
+      // through the same containment check explain/recall/history already use.
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-summary-escape-'));
+      const outside = mkdtempSync(join(tmpdir(), 'deepindex-summary-outside-'));
+      try {
+        writeFileSync(join(outside, 'secret.ts'), 'export const leaked = 1;\n');
+        const escaping = relative(dir, join(outside, 'secret.ts'));
+        const db = initDb(join(dir, 'escape.db'));
+        try {
+          const fileId = Number(
+            db.prepare('INSERT INTO files (path, hash, mtime, size) VALUES (?, ?, ?, ?)').run(
+              escaping,
+              'h',
+              1,
+              1
+            ).lastInsertRowid
+          );
+          db.prepare(
+            'INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, ?, ?, 0, 0, 1)'
+          ).run(fileId, 'secret', 'const');
+          const hits = retrieve(db, 'secret', { repoPath: dir });
+          expect(hits.length).toBeGreaterThan(0);
+          expect(hits[0]!.summary).toBe('');
+        } finally {
+          db.close();
+          closeDb();
+        }
+        expect(escaping.startsWith('..')).toBe(true);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+        rmSync(outside, { recursive: true, force: true });
       }
     });
   });

@@ -6,10 +6,11 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { readDirSafe } from './graph/walk.js';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { GIT_HARDENING_ARGS } from './git/walker.js';
 import type Database from 'better-sqlite3';
 import { buildGraph } from './graph/build.js';
 import { cacheDelete, cacheGet, cacheSet } from './cache.js';
-import { getHealth, loadConfig, DEFAULT_HEALTH_CONFIG } from './health.js';
+import { getHealth, loadConfig } from './health.js';
 import { sha256 } from './fingerprint.js';
 import type { HealthConfig, HealthReport, RepairCost, RepairStageResult } from './types.js';
 
@@ -102,7 +103,7 @@ export function stage3GitHistory(
     if (claims.length === 0) continue;
     let log = '';
     try {
-      log = execFileSync('git', ['log', '-p', '--', file], {
+      log = execFileSync('git', [...GIT_HARDENING_ARGS, 'log', '-p', '--', file], {
         cwd: repoPath,
         encoding: 'utf8',
         maxBuffer: maxBytes,
@@ -269,7 +270,7 @@ export async function repair(
   repoPath: string,
   opts: RepairOptions = {}
 ): Promise<{ stages: RepairStageResult[]; llmCost?: RepairCost }> {
-  const config = opts.config ?? loadConfig(repoPath) ?? DEFAULT_HEALTH_CONFIG;
+  const config = opts.config ?? loadConfig(repoPath);
   const stages: RepairStageResult[] = [];
 
   stages.push(await stage1Rebuild(db, repoPath));

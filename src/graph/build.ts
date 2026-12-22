@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
-import { createHash } from 'node:crypto';
+import { sha256 } from '../fingerprint.js';
 import { parseFile, type ParseResult } from './parse.js';
 import { ParsePool } from './parse-pool.js';
 import { isExternalSpecifier, resolveImport } from './resolve.js';
@@ -232,6 +232,33 @@ async function buildGraphLocked(
   } catch {
     // A database without the metadata table predates it: nothing to consume.
   }
+  // A file that appeared can satisfy an import that was unresolved because its target was
+  // missing. Only the parse writes `imports`/`import_bindings`, and the hash cache skips the
+  // unchanged importer, so without this it stayed a false broken import (and its call stayed
+  // `heuristic`) until `--rebuild`.
+  const importRepairPaths = new Set<string>();
+  if (!opts.force && !reparseRequired) {
+    const storedPaths = new Set(
+      (db.prepare('SELECT path FROM files').all() as { path: string }[]).map((row) => row.path)
+    );
+    const added = relPaths.filter((relPath) => !storedPaths.has(relPath));
+    if (added.length > 0) {
+      const unresolved = db
+        .prepare(
+          `SELECT i.source AS source, f.path AS path
+             FROM imports i JOIN files f ON f.id = i.file_id
+            WHERE i.resolved = 0 AND i.external = 0`
+        )
+        .all() as { source: string; path: string }[];
+      const knownFiles = files.map((file) => ({ absPath: file.absPath }));
+      for (const row of unresolved) {
+        if (resolveImport(absRoot, join(absRoot, row.path), row.source, knownFiles) !== null) {
+          importRepairPaths.add(row.path);
+        }
+      }
+    }
+  }
+
   if (reparseRequired) {
     console.error(
       'deepindex: the index schema changed — re-parsing every file once so stored classifications match the current code'
@@ -265,12 +292,13 @@ async function buildGraphLocked(
   for (const file of files) {
     const relPath = relative(absRoot, file.absPath);
     const oversize = file.size > sizeCap;
-    const content = oversize ? '' : readFileSync(file.absPath, 'utf8');
+    const content = oversize ? '' : readWalkedFile(file.absPath);
+    if (content === null) continue;
     // Oversize files hash by size and mtime: they are never parsed, and a real edit
     // (or a size change) still invalidates the row.
     const hash = oversize
       ? `oversize:${file.size}:${file.mtime}`
-      : createHash('sha256').update(content).digest('hex');
+      : sha256(content);
 
     if (!oversize && isPackageLanguage(langForExt(file.ext))) {
       // Issue #5: the class map must cover EVERY Java file, including the unchanged
@@ -284,7 +312,13 @@ async function buildGraphLocked(
 
     const existing = getFileHash.get(relPath) as { hash: string } | undefined;
 
-    if (existing && existing.hash === hash && !opts.force && !reparseRequired) {
+    if (
+      existing &&
+      existing.hash === hash &&
+      !opts.force &&
+      !reparseRequired &&
+      !importRepairPaths.has(relPath)
+    ) {
       continue;
     }
 
@@ -558,7 +592,8 @@ async function buildGraphLocked(
     try {
       if (pool === null) {
         for (const file of needsParse) {
-          const content = file.oversize ? '' : readFileSync(file.absPath, 'utf8');
+          const content = file.oversize ? '' : readWalkedFile(file.absPath);
+          if (content === null) continue;
           let result: ParseResult;
           if (file.oversize) {
             // An empty result clears any previously stored rows for this path.
@@ -591,7 +626,8 @@ async function buildGraphLocked(
               window.push({ file, content: '', result: Promise.resolve(EMPTY_PARSE) });
               continue;
             }
-            const content = readFileSync(file.absPath, 'utf8');
+            const content = readWalkedFile(file.absPath);
+            if (content === null) continue;
             window.push({ file, content, result: pool.parse(file.absPath, content, file.ext) });
           }
         };
@@ -626,7 +662,8 @@ async function buildGraphLocked(
     }
   } else {
     for (const file of needsParse) {
-      const content = file.oversize ? '' : readFileSync(file.absPath, 'utf8');
+      const content = file.oversize ? '' : readWalkedFile(file.absPath);
+      if (content === null) continue;
       let result: ParseResult;
       if (file.oversize) {
         skippedOversizeFiles.push(file.relPath);
@@ -676,6 +713,9 @@ async function buildGraphLocked(
 
   let sweptReferences = false;
   if (!allParsed && (namesChanged || !referencesExtracted)) {
+    // An interrupted sweep must be retried, so completion cannot stay claimed
+    // while it runs. It is re-marked below once every file was rewritten.
+    unmarkReferencesExtracted(db);
     const sweepTruncated = await sweepReferences(
       db,
       files,
@@ -961,17 +1001,33 @@ async function sweepReferences(
       });
     }
 
-    deleteRefsForFile(db, fileRow.id);
     // Symbols are untouched by the sweep, so refresh the bindings explicitly: the
     // parse-order index maps back to the stored symbol ids exactly like `spans`.
     const ownerIds: Array<number | undefined> = symbols.map((symbol) =>
       byDeclaration.get(symbolKey(symbol.name, symbol.startLine))
     );
-    deleteLocalBindingsForFile(db, fileRow.id);
-    insertLocalBindings(db, fileRow.id, bindings, ownerIds);
-    insertReferences(db, fileRow.id, references, spans);
+    // One transaction per file: a crash between the delete and the insert used to
+    // leave the file with zero references permanently, because the completion
+    // marker still claimed the sweep had run.
+    const writeFileReferences = db.transaction(() => {
+      deleteRefsForFile(db, fileRow.id);
+      deleteLocalBindingsForFile(db, fileRow.id);
+      insertLocalBindings(db, fileRow.id, bindings, ownerIds);
+      insertReferences(db, fileRow.id, references, spans);
+    });
+    writeFileReferences();
   }
   return truncated;
+}
+
+/** Read a walked file, returning null when it vanished between the walk and the read:
+ *  a deleted or rotated file must skip, not abort the whole index. */
+function readWalkedFile(absPath: string): string | null {
+  try {
+    return readFileSync(absPath, 'utf8');
+  } catch {
+    return null;
+  }
 }
 
 function symbolKey(name: string, startLine: number): string {
@@ -1000,6 +1056,15 @@ function markReferencesExtracted(db: Database.Database): void {
     );
   } catch {
     // nothing to mark
+  }
+}
+
+/** Withdraw the completion marker, so an interrupted sweep is retried next build. */
+function unmarkReferencesExtracted(db: Database.Database): void {
+  try {
+    db.prepare('DELETE FROM metadata WHERE key = ?').run(REFERENCES_EXTRACTED_KEY);
+  } catch {
+    // no metadata table: nothing was claimed
   }
 }
 
@@ -1055,15 +1120,21 @@ function buildFileLevelEdges(db: Database.Database): void {
   const getFirstExported = db.prepare(
     `SELECT id FROM symbols WHERE file_id = ? AND exported = 1 ORDER BY id LIMIT 1`
   );
+  // One edge per exported symbol of the target, bounded: a generated file with
+  // tens of thousands of exports times its importers is M*N rows from a handful
+  // of small files.
   const getExported = db.prepare(
-    `SELECT id FROM symbols WHERE file_id = ? AND exported = 1`
+    `SELECT id FROM symbols WHERE file_id = ? AND exported = 1 ORDER BY id LIMIT ?`
   );
+  const MAX_EDGES_PER_IMPORT = 1000;
 
   const tx = db.transaction((rows: typeof importRows) => {
     for (const r of rows) {
       const from = getFirstExported.get(r.file_id) as { id: number } | undefined;
       if (!from) continue;
-      const targets = getExported.all(r.resolved_file_id) as { id: number }[];
+      const targets = getExported.all(r.resolved_file_id, MAX_EDGES_PER_IMPORT) as {
+        id: number;
+      }[];
       for (const t of targets) {
         if (t.id !== from.id) {
           insertEdge.run(from.id, t.id);
@@ -1096,6 +1167,11 @@ function walk(
         const full = join(root, relPath);
         let st;
         try {
+          // `lstatSync`, not `statSync`: git lists a committed symlink by path,
+          // and stat follows it. A tracked `ln -s ../../outside.ts src/leak.ts`
+          // must not be read, hashed and parsed — the filesystem walk already
+          // drops symlinks for the same reason.
+          if (lstatSync(full).isSymbolicLink()) continue;
           st = statSync(full);
         } catch {
           continue;

@@ -41,17 +41,22 @@ interface GateState {
   [session: string]: string[];
 }
 
-/** The gate query: the Grep/Glob pattern, or a Bash command's text. */
+/** Commands the gate has an answer for. Anything else must not pay a lookup. */
+const SEARCH_COMMAND = /^(?:grep|rg|find|fd)\b/;
+
+/** The gate query: the Grep/Glob pattern, or a search-style Bash command. */
 function queryFrom(payload: HookPayload): string {
   const input = payload.toolInput;
   if (!input) return '';
-  const candidate =
-    typeof input.pattern === 'string' && input.pattern.trim() !== ''
-      ? input.pattern
-      : typeof input.command === 'string'
-        ? input.command
-        : '';
-  return candidate.trim();
+  if (typeof input.pattern === 'string' && input.pattern.trim() !== '') {
+    return input.pattern.trim();
+  }
+  if (typeof input.command !== 'string') return '';
+  const command = input.command.trim();
+  // The Bash matcher is broad (a hook `if` filter is not guaranteed to be honoured
+  // on every harness), so the command text is the real filter: a non-search command
+  // returns here, before a database is opened or an index is searched.
+  return SEARCH_COMMAND.test(command) ? command : '';
 }
 
 /** Case- and whitespace-insensitive form used as the per-session key. */

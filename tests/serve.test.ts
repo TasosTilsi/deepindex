@@ -53,7 +53,10 @@ describe('serve', () => {
         expect(bad.status).toBe(500);
         const badBody = (await bad.json()) as Record<string, unknown>;
         expect(badBody).toHaveProperty('error');
-        expect(badBody).toHaveProperty('path');
+        // The caller is unauthenticated, so the host path and the SQLite message
+        // stay in the server log instead of describing the host's layout.
+        expect(badBody).not.toHaveProperty('path');
+        expect(JSON.stringify(badBody)).not.toContain(tmpDir);
         // Server survived: the default project still answers.
         const ok = await fetch(`${base}/api/overview`);
         expect(ok.status).toBe(200);

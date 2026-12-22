@@ -16,8 +16,10 @@ describe('watcher', () => {
     let invalidated: string | null = null;
     let resolveEvent!: (v: string) => void;
     const event = new Promise<string>((res) => (resolveEvent = res));
+    // Coverage instrumentation plus a loaded CI machine can push a chokidar
+    // debounce past two seconds; the assertion is about the event, not the clock.
     const timeout = new Promise<string>((_, rej) =>
-      setTimeout(() => rej(new Error('onInvalidate timeout (2s)')), 2000)
+      setTimeout(() => rej(new Error('onInvalidate timeout (10s)')), 10_000)
     );
 
     const handle = createWatcher({
@@ -89,7 +91,7 @@ describe('watcher', () => {
       appendFileSync(target, '\nexport const y = 2;\n');
 
       const timeout = new Promise<string>((_, rej) =>
-        setTimeout(() => rej(new Error('onInvalidate timeout (2s)')), 2000)
+        setTimeout(() => rej(new Error('onInvalidate timeout (10s)')), 10_000)
       );
       await Promise.race([invalidated, timeout]);
 

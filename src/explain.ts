@@ -25,8 +25,9 @@ import type {
 
 export type { ExplainOptions } from './types.js';
 
-const DEFAULT_BUDGET_TOKENS = 4_000;
-const MAX_BUDGET_TOKENS = 20_000;
+/** Shared with recall: one budget contract, not two numbers that can drift. */
+export const DEFAULT_BUDGET_TOKENS = 4_000;
+export const MAX_BUDGET_TOKENS = 20_000;
 const DEFAULT_PAGE_SIZE = DEFAULT_LIMIT;
 const HISTORY_COMMIT_LIMIT = 10;
 const SNIPPET_LINE_LIMIT = 3;

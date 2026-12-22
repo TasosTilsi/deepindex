@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { sha256 } from '../fingerprint.js';
 import type { SemanticConfig } from './config.js';
 
 // Embedder CONTRACT + runtime (D-22/D-23/D-24/D-24b). @huggingface/transformers
@@ -210,7 +210,7 @@ function verifyCachedFiles(
     expected += 1;
     const local = join(root, f.path);
     if (!existsSync(local)) continue;
-    const actual = createHash('sha256').update(readFileSync(local)).digest('hex');
+    const actual = sha256(readFileSync(local));
     if (actual !== f.sha256) {
       throw new SemanticUnavailableError(
         `model fetch checksum mismatch for ${model}/${f.path} (expected ${f.sha256}, got ${actual}) — cache may be corrupt; delete ${root} and re-run ${FETCH_MODEL_COMMAND}`

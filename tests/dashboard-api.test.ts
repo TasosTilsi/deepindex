@@ -491,4 +491,24 @@ describe('dashboard api', () => {
     ]);
     expect([sym.status, imp.status, hist.status]).toEqual([200, 200, 200]);
   });
+
+  it('caps an oversized limit at MAX_LIMIT on every list endpoint', async () => {
+    // `?limit=1000000000` used to return whole tables: the limit helper took an
+    // infinite maximum by default, unlike the symbol and history endpoints.
+    const limitDir = mkdtempSync(join(tmpdir(), 'deepindex-dash-limit-'));
+    const limitDb = initDb(join(limitDir, 'limit.db'));
+    try {
+      const insert = limitDb.prepare('INSERT INTO entities (id, type, name, content) VALUES (?, ?, ?, ?)');
+      for (let index = 0; index < 260; index++) {
+        insert.run(`e-${index}`, 'decision', `entity ${index}`, 'body');
+      }
+      const r = await handleApi(limitDb, '/api/entities?limit=1000000000');
+      expect(r.status).toBe(200);
+      expect((r.body as { entities: unknown[] }).entities.length).toBe(200);
+    } finally {
+      limitDb.close();
+      closeDb();
+      rmSync(limitDir, { recursive: true, force: true });
+    }
+  });
 });

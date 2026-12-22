@@ -351,7 +351,9 @@ function collectLexicalSymbols(
         nameStartCol: nameNode.startPosition.column,
         nameEndCol: nameNode.endPosition.column,
         exported,
-        complexity: 0,
+        // Not 0: `const fn = () => {...}` is how most TS/JS functions are declared,
+        // and hotspot score is fanIn * complexity * (1 + churn).
+        complexity: calculateComplexity(declarator),
         docstring: extractDocstring(docNode),
       });
     }
@@ -382,15 +384,15 @@ function collectSymbols(node: SyntaxNode, out: ParsedSymbol[], langKey: string):
       } else if (child.type === 'lexical_declaration') {
         collectLexicalSymbols(child, out, langKey, true, node);
       }
-      // The declaration itself was handled above; descend into a class body so
-      // its methods are captured too (they are exported with the class). This
-      // also covers anonymous `export default class {}` bodies, which have no
-      // symbol of their own.
-      if (
-        child.type === 'class_declaration' ||
-        child.type === 'abstract_class_declaration' ||
-        child.type === 'class'
-      ) {
+      // The declaration itself was handled above, so descend into its children —
+      // never into it again, or it would be added twice. A class body gives its
+      // methods (exported with the class); a function body, a `namespace` body and
+      // a `module` body give their nested declarations. Without this, `export
+      // function f(){ function inner(){} }` indexed no `inner` at all while the
+      // same code without `export` did. Lexical declarations are skipped: their
+      // declarators (and any function in an initializer) were already descended by
+      // `collectLexicalSymbols`.
+      if (child.type !== 'lexical_declaration') {
         for (let i = 0; i < child.childCount; i++) {
           const c = child.child(i);
           if (c) collectSymbols(c, out, langKey);
@@ -1781,6 +1783,16 @@ function scopedBindingTarget(
       return undefined;
     }
     if (cur.type === 'as_pattern_target') return pythonTargetBinds(cur, node);
+    // Python `helper, other = obj`, `[helper] = obj`, `(helper) = obj` and the walrus
+    // `(helper := x)` all declare. Without this the target was emitted as a reference to
+    // the module function of the same name and the next `helper()` resolved EXACT to it.
+    if (cur.type === 'assignment' || cur.type === 'named_expression') {
+      const left = cur.childForFieldName('left') ?? cur.childForFieldName('name');
+      if (!left) return undefined;
+      if (sameNode(left, node)) return true;
+      if (PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node)) return true;
+      return undefined;
+    }
     return undefined;
   };
 
@@ -1814,7 +1826,9 @@ function isBindingName(node: SyntaxNode, ancestors?: readonly SyntaxNode[]): boo
   // Parameter bindings (JS/JSX bare identifiers, Python plain `parameter`, annotated/default
   // forms; Java/Go forms).
   if (
-    (parent.type === 'parameters' || parent.type === 'formal_parameters') &&
+    (parent.type === 'parameters' ||
+      parent.type === 'formal_parameters' ||
+      parent.type === 'inferred_parameters') &&
     node.type === 'identifier'
   ) {
     return true;
@@ -1909,6 +1923,7 @@ const DIRECT_PARAMETER_LISTS: ReadonlySet<string> = new Set([
   'block_parameters', // Ruby `|x|`
   'lambda_parameters',
   'closure_parameters', // Rust untyped `|x|` parameters; typed ones use `parameter`
+  'inferred_parameters', // Java lambda `(x) -> x` (no declared types)
 ]);
 
 /** Parameter-like nodes whose `name`/`pattern`/`declarator` field holds the binding. */
@@ -2071,9 +2086,25 @@ function isLocalBindingName(node: SyntaxNode, ancestors?: readonly SyntaxNode[])
     const target = parent.childForFieldName('pattern');
     return target ? isWithinBindingTarget(target, node) : false;
   }
-  // Python `helper = ...` (annotated or plain) declares a local.
+  // Python `helper = ...` (annotated or plain) declares a local, and so does an
+  // unpacking target: `helper, other = obj`, `[helper] = obj`, `(helper) = obj`.
   if (parent.type === 'assignment') {
-    return node.type === 'identifier' && sameNode(parent.childForFieldName('left'), node);
+    const left = parent.childForFieldName('left');
+    if (!left) return false;
+    if (sameNode(left, node)) return node.type === 'identifier';
+    return PYTHON_TARGET_PATTERNS.has(left.type) && pythonTargetBinds(left, node);
+  }
+  if (PYTHON_TARGET_PATTERNS.has(parent.type)) {
+    // `parentOf(parent, ancestors)` would return `parent` itself: the carried chain ends at
+    // the node's parent. The assignment is the entry before it.
+    const grammarParent =
+      ancestors !== undefined ? (ancestors[ancestors.length - 2] ?? null) : parent.parent;
+    const left = grammarParent?.childForFieldName('left') ?? null;
+    return left !== null && sameNode(left, parent) && pythonTargetBinds(parent, node);
+  }
+  // Python walrus `(helper := ...)`: the `name` field is a binding, not a use.
+  if (parent.type === 'named_expression') {
+    return sameNode(parent.childForFieldName('name'), node);
   }
   return scopedBindingTarget(node, ancestors) ?? false;
 }

@@ -27,6 +27,7 @@ import {
   commandOk,
   parsePageOptions,
   resolveSymbolOrError,
+  withPageFooter,
   type CommandResult,
 } from './result.js';
 
@@ -109,7 +110,9 @@ export function runAnalyze(
   switch (opts.kind) {
     case 'dead-code': {
       const page = deadCode(db, { limit, offset });
-      return commandOk(opts.json ? JSON.stringify(page, null, 2) : renderDeadCode(page));
+      return commandOk(
+        opts.json ? JSON.stringify(page, null, 2) : withPageFooter(renderDeadCode(page), page)
+      );
     }
     case 'cycles': {
       const cycles = findCycles(db, { limit, offset });
@@ -117,9 +120,16 @@ export function runAnalyze(
     }
     case 'hotspots': {
       const page = hotspots(db, { limit, offset });
-      return commandOk(opts.json ? JSON.stringify(page, null, 2) : renderHotspots(page));
+      return commandOk(
+        opts.json ? JSON.stringify(page, null, 2) : withPageFooter(renderHotspots(page), page)
+      );
     }
     case 'architecture': {
+      // The report is a whole-repository view; advertising `--offset` and
+      // ignoring it was the bug. Refuse instead of silently repeating page 1.
+      if (offset > 0) {
+        return commandError('deepindex analyze: architecture is not paged; drop --offset');
+      }
       const report = architecture(db, { limit });
       return commandOk(opts.json ? JSON.stringify(report, null, 2) : renderArchitecture(report));
     }
@@ -130,7 +140,9 @@ export function runAnalyze(
       const target = resolveSymbolOrError(db, 'analyze', opts.target);
       if (!target.ok) return target.result;
       const page = similarSymbols(db, target.symbol.id, { limit, offset });
-      return commandOk(opts.json ? JSON.stringify(page, null, 2) : renderSimilar(page));
+      return commandOk(
+        opts.json ? JSON.stringify(page, null, 2) : withPageFooter(renderSimilar(page), page)
+      );
     }
     default:
       return commandError(

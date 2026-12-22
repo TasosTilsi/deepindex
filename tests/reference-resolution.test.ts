@@ -798,7 +798,7 @@ describe('deterministic reference resolution', () => {
     expect(receiverRef.confidence).toBe('unresolved');
   });
 
-  it('documents one-line local bare calls: out-of-scope calls bind the local by module-level name', async () => {
+  it('never claims exact for a local reached from outside its scope', async () => {
     const repo = await makeRepo({
       'a.ts':
         'export class A { m() { const localRun = () => 1; return localRun(); } other() { return localRun(); } test(a: A) { return a.localRun(); } }\n',
@@ -812,12 +812,14 @@ describe('deterministic reference resolution', () => {
       )
       .all(repo.fileId('a.ts')) as Array<{ target: number | null; confidence: string }>;
     // The in-scope call is shadowed by the local binding (v12: the binding's scope is the
-    // method body, so it no longer leaks to the sibling method). The out-of-scope call still
-    // binds the local through module-level name matching — the documented one-line limitation:
-    // locals nested in a method are not direct members, so they stay in the name index.
+    // method body, so it no longer leaks to the sibling method). The out-of-scope call must
+    // not be claimed exact: the local's binding scope does not contain it. It stays a
+    // same-name heuristic, which is the documented limitation (a caller can see it is a
+    // guess), where it used to be reported as certainty.
     expect(bareCalls).toHaveLength(2);
     expect(bareCalls[0]).toMatchObject({ target: null, confidence: 'unresolved' });
-    expect(bareCalls[1]).toMatchObject({ target: local, confidence: 'exact' });
+    expect(bareCalls[1]).toMatchObject({ target: local, confidence: 'heuristic' });
+    expect(bareCalls[1]!.confidence).not.toBe('exact');
 
     // A receiver access is not a bare call: `localRun` is not a member of `A`.
     const receiverRef = repo.db
@@ -2400,5 +2402,131 @@ describe('destructuring defaults and binding positions', () => {
       .prepare("SELECT COUNT(*) AS c FROM symbol_refs WHERE name IN ('A', 'B')")
       .get() as { c: number };
     expect(refs.c).toBe(0);
+  });
+});
+
+// Review fixes for #26: each case was measured against the pre-fix tree and was wrong there.
+describe('review regressions', () => {
+  it('indexes declarations nested in an exported function body', async () => {
+    // The export branch returned before descending, so this file indexed no `inner`
+    // while the same code without `export` did.
+    const repo = await makeRepo({
+      'a.ts': [
+        'export function outer() {',
+        '  function inner() { return 1; }',
+        '  return inner();',
+        '}',
+        'export default function top() {',
+        '  function nested() { return 2; }',
+        '  return nested();',
+        '}',
+      ].join('\n'),
+    });
+    for (const name of ['inner', 'nested']) {
+      const row = repo.db
+        .prepare('SELECT id FROM symbols WHERE name = ?')
+        .get(name) as { id: number } | undefined;
+      expect(row, name).toBeDefined();
+    }
+    expect(repo.ref('a.ts', 'inner')).toMatchObject({ target: repo.symbolId('a.ts', 'inner'), confidence: 'exact' });
+  });
+
+  it('stores a non-zero complexity for a const-declared function', async () => {
+    // Hotspot score is fanIn * complexity * (1 + churn), so complexity 0 made every
+    // `const fn = () => ...` ineligible for ever being a hotspot.
+    const repo = await makeRepo({
+      'a.ts': 'export const decide = (a: number, b: number) => { if (a) return 1; if (b) return 2; return 0; };\n',
+    });
+    const row = repo.db
+      .prepare("SELECT complexity FROM symbols WHERE name = 'decide'")
+      .get() as { complexity: number };
+    expect(row.complexity).toBeGreaterThan(1);
+  });
+
+  it('treats Python unpacking and walrus targets as bindings, not exact refs', async () => {
+    // `helper, other = obj` used to emit an `exact` reference to the module function
+    // and the next call resolved `exact` to it.
+    const repo = await makeRepo({
+      'lib.py': 'def helper():\n    return 1\n',
+      'use.py': [
+        'from lib import helper',
+        '',
+        'def a(obj):',
+        '    helper, other = obj',
+        '    return helper()',
+        '',
+        'def b(obj):',
+        '    (helper := obj)',
+        '    return helper()',
+        '',
+      ].join('\n'),
+    });
+    const rows = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' ORDER BY id`
+      )
+      .all(repo.fileId('use.py')) as Array<{ target: number | null; confidence: string }>;
+    // The bindings must not be reported as references to the imported function at all.
+    for (const row of rows) {
+      expect(row.confidence).not.toBe('exact');
+    }
+  });
+
+  it('re-resolves an import whose missing target appears later', async () => {
+    // Only the parse writes imports, and the hash cache skips the unchanged importer,
+    // so the import stayed `resolved = 0` (a false broken import) until --rebuild.
+    const repo = await makeRepo({
+      'b.ts': "import { later } from './later';\nexport function b() { return later(); }\n",
+    });
+    const before = repo.db
+      .prepare('SELECT resolved FROM imports WHERE file_id = ?')
+      .get(repo.fileId('b.ts')) as { resolved: number };
+    expect(before.resolved).toBe(0);
+
+    repo.write('later.ts', 'export function later() { return 1; }\n');
+    await buildGraph(repo.db, repo.dir);
+    const after = repo.db
+      .prepare('SELECT resolved FROM imports WHERE file_id = ?')
+      .get(repo.fileId('b.ts')) as { resolved: number };
+    expect(after.resolved).toBe(1);
+  });
+
+  it('does not claim a named import exact to a non-exported class member', async () => {
+    // `import { run } from './a'` proves `run` is a name `a.ts` exports. A method of a
+    // class in that file is not that name; the same rule exists for Java static imports.
+    const repo = await makeRepo({
+      'a.ts': 'export class Service { run() { return 1; } }\n',
+      'b.ts': "import { run } from './a';\nexport function caller() { return run(); }\n",
+    });
+    expect(repo.ref('b.ts', 'run').confidence).not.toBe('exact');
+  });
+
+  it('binds a Java lambda parameter instead of a same-named static method', async () => {
+    const repo = await makeRepo({
+      'C.java': [
+        'public class C {',
+        '  static int helper() { return 1; }',
+        '  int run(java.util.List<Integer> xs) {',
+        '    int total = 0;',
+        '    xs.forEach((helper) -> System.out.print(helper));',
+        '    return total;',
+        '  }',
+        '}',
+      ].join('\n'),
+    });
+    const rows = repo.db
+      .prepare(
+        `SELECT target_symbol_id AS target, confidence FROM symbol_refs
+          WHERE file_id = ? AND name = 'helper' ORDER BY id`
+      )
+      .all(repo.fileId('C.java')) as Array<{ target: number | null; confidence: string }>;
+    for (const row of rows) {
+      expect(row.confidence).not.toBe('exact');
+    }
+    const bindings = repo.db
+      .prepare("SELECT COUNT(*) AS c FROM local_bindings WHERE file_id = ? AND name = 'helper'")
+      .get(repo.fileId('C.java')) as { c: number };
+    expect(bindings.c).toBeGreaterThan(0);
   });
 });

@@ -1,4 +1,5 @@
-// Phase 6: MCP stdio server (D-07). 13 read-only tools over the merged store.
+// Phase 6: MCP stdio server (D-07). 13 optional read-only tools plus the default
+// `deepindex_recall` over the merged store.
 // stderr-only logging — never write to stdout (corrupts MCP protocol).
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -11,10 +12,10 @@ import {
   searchKnowledge,
   semanticSearch,
   getEntity,
-  getBacklinks,
   getDecisions,
   getBugs,
   getPatterns,
+  getBacklinks,
   findSymbol,
   findUsages,
   callGraph,

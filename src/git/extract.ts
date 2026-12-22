@@ -204,7 +204,10 @@ const DIFF_PER_COMMIT = 800;
 export function buildBatchPrompt(batch: CommitRecord[]): string {
   const blocks = batch.map((r) => {
     const diff = sanitizeDiff(r.diff).slice(0, DIFF_PER_COMMIT);
-    return `--- Commit ${r.shortSha} by ${r.author} ---\nMessage: ${r.message}\nDiff (sanitized):\n${diff}`;
+    // The message is as attacker-controlled as the diff: a secret pasted into a
+    // commit message was stored unsanitized and served back through FTS/MCP.
+    const message = sanitizeDiff(r.message).slice(0, DIFF_PER_COMMIT);
+    return `--- Commit ${r.shortSha} by ${r.author} ---\nMessage: ${message}\nDiff (sanitized):\n${diff}`;
   });
   return `You are a code knowledge extractor. Return ONLY valid JSON:
 {"entities": [{"type": "<decision|bug_fix|pattern|tech_debt|concept|breaking_change|security_fix|workflow>", "name": "<lowercase kebab-case>", "content": "<why and how>", "commit_sha": "<7-char sha>"}]}

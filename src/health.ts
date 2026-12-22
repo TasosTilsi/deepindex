@@ -5,6 +5,7 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type Database from 'better-sqlite3';
+import { clamp01 } from './fingerprint.js';
 import type { HealthConfig, HealthDims, HealthReport, HealthIssue, IssueGroup } from './types.js';
 
 export const DEFAULT_HEALTH_CONFIG: HealthConfig = { repairBelow: 80 };
@@ -280,8 +281,4 @@ function summariseIssues(issues: HealthIssue[]): IssueGroup[] {
     .slice(0, ISSUE_SUMMARY_GROUPS);
 }
 
-function clamp01(n: number): number {
-  if (n < 0) return 0;
-  if (n > 1) return 1;
-  return n;
-}
+

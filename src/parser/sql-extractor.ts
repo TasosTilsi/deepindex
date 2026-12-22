@@ -226,12 +226,6 @@ export function extractSql(text: string): { queries: SqlQuery[] } {
       for (const t of formal) regexTables.add(t);
     }
   }
-  if (process.env.DEBUG_DEEPINIT) {
-    // eslint-disable-next-line no-console
-    console.debug(
-      `[sql-extractor] regex=${extractTables(text).length} formal-used=${usedFormal} merged=${regexTables.size}`,
-    );
-  }
   return {
     queries: [{ text, tables: Array.from(regexTables).filter(isPlausibleTableName) }],
   };

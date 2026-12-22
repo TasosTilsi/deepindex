@@ -377,6 +377,29 @@ interface ResolvedSymbolRow {
   path: string;
 }
 
+/** A zero-width span for a reference's own position, in the symbols' 0-based space. */
+function positionSpan(ref: { start_line: number; start_col: number }): Span {
+  const line = ref.start_line - 1;
+  return { start_line: line, end_line: line, start_col: ref.start_col, end_col: ref.start_col };
+}
+
+/** The narrowest binding scope that contains a declaration point. */
+function innermostScopeAt(scopes: readonly Span[], line: number, col: number): Span | undefined {
+  let best: Span | undefined;
+  for (const scope of scopes) {
+    if (line < scope.start_line || line > scope.end_line) continue;
+    if (line === scope.start_line && col < scope.start_col) continue;
+    if (line === scope.end_line && col > scope.end_col) continue;
+    if (
+      best === undefined ||
+      scope.end_line - scope.start_line < best.end_line - best.start_line
+    ) {
+      best = scope;
+    }
+  }
+  return best;
+}
+
 /** Symbol kinds that declare a type whose methods can be receiver-resolved. */
 const TYPE_KINDS: ReadonlySet<string> = new Set(['class', 'interface', 'type', 'enum']);
 
@@ -432,10 +455,57 @@ function strictlyWithinSpan(inner: Span, outer: Span): boolean {
 }
 
 /**
+ * The nearest non-type symbol that strictly encloses each symbol of one file.
+ *
+ * Cached per file list: `isDirectMember` used to answer this with a `list.some`
+ * scan for every (symbol, container) pair, which is O(containers x n^2) and
+ * measured 15.4 s of a 16.3 s build for one 8k-symbol file. One span-ordered pass
+ * gives the same answer in O(n log n).
+ */
+const nearestNonTypeCache = new WeakMap<
+  readonly ResolvedSymbolRow[],
+  Map<number, ResolvedSymbolRow>
+>();
+
+function nearestNonTypeByFile(
+  list: readonly ResolvedSymbolRow[]
+): Map<number, ResolvedSymbolRow> {
+  const cached = nearestNonTypeCache.get(list);
+  if (cached !== undefined) return cached;
+  const nearest = new Map<number, ResolvedSymbolRow>();
+  // Outer before inner: ascending start, and at an equal start the wider span first.
+  const sorted = [...list].sort(
+    (a, b) =>
+      a.start_line - b.start_line ||
+      a.start_col - b.start_col ||
+      b.end_line - a.end_line ||
+      b.end_col - a.end_col ||
+      a.id - b.id
+  );
+  const stack: ResolvedSymbolRow[] = [];
+  for (const symbol of sorted) {
+    while (stack.length > 0 && !isWithinSpan(symbol, stack[stack.length - 1]!)) {
+      stack.pop();
+    }
+    for (let index = stack.length - 1; index >= 0; index--) {
+      const ancestor = stack[index]!;
+      if (NESTED_TYPE_KINDS.has(ancestor.kind)) continue;
+      if (strictlyWithinSpan(symbol, ancestor)) {
+        nearest.set(symbol.id, ancestor);
+        break;
+      }
+    }
+    stack.push(symbol);
+  }
+  nearestNonTypeCache.set(list, nearest);
+  return nearest;
+}
+
+/**
  * Whether `symbol` is a DIRECT member of `container`: inside its span, not itself a
- * type (inner classes stay resolvable), and not inside another non-container symbol
- * declared inside the container (a local helper or nested function stays module-level
- * for name matching, so calls to it resolve).
+ * type (inner classes stay resolvable), and not owned by a non-type symbol declared
+ * inside the container (a local helper or nested function stays module-level for name
+ * matching, so calls to it resolve).
  */
 function isDirectMember(
   symbol: ResolvedSymbolRow,
@@ -445,14 +515,8 @@ function isDirectMember(
   if (symbol.id === container.id) return false;
   if (NESTED_TYPE_KINDS.has(symbol.kind)) return false;
   if (!isWithinSpan(symbol, container)) return false;
-  return !list.some(
-    (other) =>
-      other.id !== symbol.id &&
-      other.id !== container.id &&
-      !NESTED_TYPE_KINDS.has(other.kind) &&
-      isWithinSpan(other, container) &&
-      strictlyWithinSpan(symbol, other)
-  );
+  const nearest = nearestNonTypeByFile(list).get(symbol.id);
+  return nearest === undefined || !isWithinSpan(nearest, container);
 }
 
 /** Direct members of every type-like container. `byFile` is built once by the caller. */
@@ -872,17 +936,8 @@ export function resolveReferences(
   // local, including a member of a class declared inside a function: the method is reachable
   // through the type, but the type itself is not import-reachable.
   const functionLocals = new Set<number>();
-  for (const symbol of symbols) {
-    const list = byFile.get(symbol.file_id);
-    if (!list) continue;
-    for (const container of list) {
-      if (container.id === symbol.id) continue;
-      if (NESTED_TYPE_KINDS.has(container.kind)) continue;
-      if (strictlyWithinSpan(symbol, container)) {
-        functionLocals.add(symbol.id);
-        break;
-      }
-    }
+  for (const list of byFile.values()) {
+    for (const id of nearestNonTypeByFile(list).keys()) functionLocals.add(id);
   }
   const proofCandidates = new Map<string, Map<number, ResolvedSymbolRow[]>>();
   for (const symbol of symbols) {
@@ -1056,7 +1111,41 @@ export function resolveReferences(
         continue;
       } else {
         // 2. Same-file definition.
-        const sameFile = byNameAndFile.get(ref.name)?.get(ref.file_id) ?? [];
+        const sameFileCandidates = byNameAndFile.get(ref.name)?.get(ref.file_id) ?? [];
+        // A declaration nested inside another function is in scope only within that
+        // function. From outside it is out of scope, so it must not capture the name:
+        // `if (flag) { const helper = ... } helper()` still names the module function.
+        const fileList = byFile.get(ref.file_id);
+        const ownerOf = fileList ? nearestNonTypeByFile(fileList) : undefined;
+        // A declaration nested inside another non-type symbol (a local `const`, a nested
+        // function) owns the name only inside its own lexical scope. Step 0 already sent
+        // the ref to `unresolved` when a binding shadowed it, but reaching here does not
+        // prove the ref is in scope: `if (flag) { const helper = ... } helper()` outside the
+        // block must still name the module function. Prefer the candidate's own binding
+        // scope (the innermost one containing its declaration), then its owner span.
+        const refPoint = positionSpan(ref);
+        const sameFile = ownerOf
+          ? sameFileCandidates.filter((symbol) => {
+              const owner = ownerOf.get(symbol.id);
+              if (owner === undefined) return true;
+              const scopes = bindingsByFile.get(ref.file_id)?.get(symbol.name);
+              const declarationScope =
+                scopes === undefined
+                  ? undefined
+                  : innermostScopeAt(scopes, symbol.start_line, symbol.start_col);
+              if (declarationScope !== undefined) {
+                return (
+                  refPoint.start_line >= declarationScope.start_line &&
+                  refPoint.start_line <= declarationScope.end_line &&
+                  (refPoint.start_line !== declarationScope.start_line ||
+                    refPoint.start_col >= declarationScope.start_col) &&
+                  (refPoint.start_line !== declarationScope.end_line ||
+                    refPoint.start_col <= declarationScope.end_col)
+                );
+              }
+              return isWithinSpan(refPoint, owner);
+            })
+          : sameFileCandidates;
         if (sameFile.length === 1) {
           if (kindCompatibleForExact(ref.kind, sameFile[0]!.kind)) {
             resolve(ref.id, sameFile[0]!.id, 'exact');
@@ -1078,8 +1167,16 @@ export function resolveReferences(
       if (proof) {
         if (proof.length === 1 && proof[0]!.importedName !== 'default') {
           const target = proof[0]!;
+          // A named import proves a name the module exports. A direct type member is
+          // import-reachable only for a Java static import (`import static pkg.C.member`),
+          // so another language must not claim `Service.run` as `import { run }`.
+          const javaStaticImport = languageByFile.get(ref.file_id) === 'java';
           const candidates = (proofCandidates.get(target.importedName)?.get(target.targetFileId) ?? [])
-            .filter((symbol) => kindCompatibleForExact(ref.kind, symbol.kind));
+            .filter(
+              (symbol) =>
+                kindCompatibleForExact(ref.kind, symbol.kind) &&
+                (javaStaticImport || !typeMembers.has(symbol.id))
+            );
           if (candidates.length === 1) {
             resolve(ref.id, candidates[0]!.id, 'exact');
             continue;

@@ -474,8 +474,9 @@ describe('mcp symbol intelligence tools', () => {
     expect(history.commits.length).toBeGreaterThan(0);
 
     expect(symbolHistoryTool(db, {})).toEqual({ error: 'missing argument' });
+    // Both supplied is a different mistake from neither: say which one it is.
     expect(symbolHistoryTool(db, { symbol: 'add', path: 'src/math.ts' })).toEqual({
-      error: 'missing argument',
+      error: 'pass exactly one of symbol or path',
     });
     expect(symbolHistoryTool(db, { symbol: 'missing' })).toEqual({
       error: 'not found',

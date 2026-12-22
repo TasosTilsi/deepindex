@@ -1,4 +1,5 @@
-// Phase 6: MCP tools — 13 read-only tools over the merged store (D-07/D-11).
+// Phase 6: MCP tools — 13 optional read-only tools plus the default `deepindex_recall`
+// over the merged store (D-07/D-11).
 // All logging to stderr only (never stdout — corrupts MCP protocol).
 
 import type Database from 'better-sqlite3';
@@ -104,6 +105,7 @@ export const callGraphSchema = {
   symbol: symbolTargetSchema,
   direction: z.enum(['callers', 'callees', 'both']).default('both').optional(),
   limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+  offset: z.number().int().min(0).default(0).optional(),
 };
 
 export const impactSchema = {
@@ -323,6 +325,8 @@ export function listByType(db: Database.Database, type: string, limit: number) {
   return { results: rows };
 }
 
+
+/** Kept as the published helpers their MCP tool names map to; `listByType` does the work. */
 export function getDecisions(db: Database.Database, args: { limit?: number }) {
   return listByType(db, 'decision', args.limit ?? DEFAULT_LIMIT);
 }
@@ -365,8 +369,7 @@ export function findUsages(
   }
 ):
   | { symbol: SymbolDef; usages: Page<UsageHit> }
-  | { error: 'ambiguous'; candidates: SymbolDef[] }
-  | { error: 'not found'; symbol: string | number } {
+  | McpTargetError {
   syncSafe(db, repoRootFor(db));
   const context = symbolContext(db, args.symbol, {
     usageLimit: args.limit ?? DEFAULT_LIMIT,
@@ -389,23 +392,24 @@ export function callGraph(
     symbol: string | number;
     direction?: 'callers' | 'callees' | 'both';
     limit?: number;
+    offset?: number;
   }
 ):
   | { callers?: Page<CallHit>; callees?: Page<CallHit> }
-  | { error: 'ambiguous'; candidates: SymbolDef[] }
-  | { error: 'not found'; symbol: string | number } {
+  | McpTargetError {
   syncSafe(db, repoRootFor(db));
   const target = resolveMcpTarget(db, args.symbol);
   if ('error' in target) return target;
 
   const direction = args.direction ?? 'both';
   const limit = args.limit ?? DEFAULT_LIMIT;
+  const offset = args.offset ?? 0;
   const result: { callers?: Page<CallHit>; callees?: Page<CallHit> } = {};
   if (direction === 'callers' || direction === 'both') {
-    result.callers = callers(db, target.symbol.id, { limit });
+    result.callers = callers(db, target.symbol.id, { limit, offset });
   }
   if (direction === 'callees' || direction === 'both') {
-    result.callees = callees(db, target.symbol.id, { limit });
+    result.callees = callees(db, target.symbol.id, { limit, offset });
   }
   return result;
 }
@@ -416,8 +420,7 @@ export function impactTool(
   args: { symbol: string | number; depth?: number; include_tests?: boolean }
 ):
   | ImpactReport
-  | { error: 'ambiguous'; candidates: SymbolDef[] }
-  | { error: 'not found'; symbol: string | number } {
+  | McpTargetError {
   syncSafe(db, repoRootFor(db));
   const target = resolveMcpTarget(db, args.symbol);
   if ('error' in target) return target;
@@ -440,8 +443,7 @@ export function explainSymbol(
   }
 ):
   | ExplainResult
-  | { error: 'ambiguous'; candidates: SymbolDef[] }
-  | { error: 'not found'; symbol: string | number } {
+  | McpTargetError {
   syncSafe(db, repoRootFor(db));
   const result = explain(db, repoRootFor(db), args.symbol, {
     budgetTokens: args.budget ?? 4_000,
@@ -481,13 +483,14 @@ export function symbolHistoryTool(
 ):
   | { history: SymbolHistory }
   | { history: Page<SymbolCommit> }
-  | { error: 'missing argument' }
-  | { error: 'ambiguous'; candidates: SymbolDef[] }
-  | { error: 'not found'; symbol: string | number } {
+  | { error: 'missing argument' | 'pass exactly one of symbol or path' }
+  | McpTargetError {
   syncSafe(db, repoRootFor(db));
   const hasSymbol = args.symbol !== undefined;
   const hasPath = args.path !== undefined && args.path !== '';
-  if (hasSymbol === hasPath) return { error: 'missing argument' };
+  if (hasSymbol === hasPath) {
+    return { error: hasSymbol ? 'pass exactly one of symbol or path' : 'missing argument' };
+  }
 
   const limit = args.limit ?? HISTORY_DEFAULT_LIMIT;
   if (hasPath) {

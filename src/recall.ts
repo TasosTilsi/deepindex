@@ -11,6 +11,7 @@ import type Database from 'better-sqlite3';
 import { basename } from 'node:path';
 import { readTextWithin } from './fs-safe.js';
 import { clampInt, DEFAULT_LIMIT } from './graph/paging.js';
+import { belowConfidence } from './graph/taxonomy.js';
 import { callPath } from './graph/query.js';
 import { impact, isTestPath, testsFor } from './graph/analysis.js';
 import { pathKind } from './graph/path-noise.js';
@@ -18,7 +19,7 @@ import { searchEntities, getRelatedRecursive } from './git/search.js';
 import { retrieve, tokenize } from './retrieve.js';
 import { hybridSearch, type HybridHit } from './semantic/search-hybrid.js';
 import type { Embedder } from './semantic/embedder.js';
-import { tokenCost } from './explain.js';
+import { DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS, tokenCost } from './explain.js';
 import type {
   RecallCallPath,
   RecallKnowledgeItem,
@@ -50,8 +51,6 @@ export interface RecallOptions {
   loader?: (model: string) => Promise<Embedder>;
 }
 
-const DEFAULT_BUDGET_TOKENS = 4_000;
-const MAX_BUDGET_TOKENS = 20_000;
 const MAX_TOP_FILES = 5;
 /** Retrieval candidates, wider than the matched set so source files can be found. */
 const RETRIEVAL_TOP_K = 10;
@@ -66,12 +65,6 @@ const SIGNATURE_LIMIT = 120;
 const KNOWLEDGE_TYPES = ['decision', 'bug_fix', 'pattern'] as const;
 
 /** From weakest to strongest, for the confidence-floor comparison. */
-const CONFIDENCE_ORDER: readonly ResolutionConfidence[] = ['unresolved', 'heuristic', 'exact'];
-
-function belowFloor(confidence: ResolutionConfidence, floor: ResolutionConfidence): boolean {
-  return CONFIDENCE_ORDER.indexOf(confidence) < CONFIDENCE_ORDER.indexOf(floor);
-}
-
 /** A symbol row with the file path its declaration lives in. */
 interface SymbolRow {
   id: number;
@@ -474,7 +467,7 @@ function buildRecall(
       ? { paths: { callPaths, impact: impactItems, tests: testItems } }
       : {}),
     ...(knowledge.length > 0 ? { knowledge } : {}),
-    ...(belowFloor(confidence, opts.confidenceFloor ?? 'heuristic')
+    ...(belowConfidence(confidence, opts.confidenceFloor ?? 'heuristic')
       ? {
           fallback:
             confidence === 'unresolved'
@@ -518,17 +511,16 @@ function buildRecall(
       delete result[section];
     }
   }
+  if (Object.keys(dropped).length > 0) result.coverage.dropped = dropped;
   // A code request overrides the budget for the source section: the caller asked
   // for the code, so the truthful cost is reported instead of silently dropping it.
+  // The drop bookkeeping is already assigned, so the restore has to delete from it:
+  // reporting a section as present and dropped at once is a contradiction.
   if (opts.includeCode && result.source === undefined && source.groups.length > 0) {
     result.source = source.groups;
-    const remainingDropped = result.coverage.dropped;
-    if (remainingDropped !== undefined) {
-      delete remainingDropped.source;
-      if (Object.keys(remainingDropped).length === 0) delete result.coverage.dropped;
-    }
+    delete dropped.source;
+    if (Object.keys(dropped).length === 0) delete result.coverage.dropped;
   }
-  if (Object.keys(dropped).length > 0) result.coverage.dropped = dropped;
   result.coverage.usedTokens = responseTokens();
   return result;
 }

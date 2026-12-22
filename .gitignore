@@ -36,3 +36,7 @@ bench-tmp/
 .tree-sitter/.omc/
 doublecheck-report.md
 doublecheck-spec.md
+# Local scratch: probe scripts, gate logs, measurement output (never source)
+tmp/
+# Hook/gate state written into the repo at runtime
+.deepindex/

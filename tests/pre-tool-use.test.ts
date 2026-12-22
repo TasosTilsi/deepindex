@@ -107,6 +107,14 @@ describe('pre-tool-use advisory gate', () => {
       expected: 'nudge',
     },
     {
+      // The Bash matcher is intentionally broad; the hook itself must ignore a
+      // command that is not a search, or every `cat`/`npm test` pays a lookup.
+      name: 'non-search Bash command',
+      run: () =>
+        gate({ event: 'PreToolUse', sessionId: 's-bash-cat', toolName: 'Bash', toolInput: { command: 'cat counter.ts' } }),
+      expected: 'silent',
+    },
+    {
       name: 'health below repair_below',
       run: () => {
         const toml = join(fixture, '.deepindex.toml');

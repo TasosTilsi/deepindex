@@ -30,12 +30,20 @@ export type CommitHeader = Omit<CommitRecord, 'diff' | 'filesChanged' | 'inserti
 /** Runs one git command; injectable so tests can observe or replace invocations. */
 export type GitRunner = (repoRoot: string, args: string[]) => string;
 
+/**
+ * Config every git invocation here pins, because the repository config is
+ * attacker-controlled input. `core.fsmonitor` is the sharp one: `git ls-files`
+ * refreshes the index and runs the configured hook, so indexing an untrusted
+ * clone executed arbitrary commands (measured: `git config core.fsmonitor
+ * ./payload.sh` then `deepindex index .`). `core.quotePath=false` keeps
+ * non-ASCII paths unquoted so they match their `files` rows.
+ */
+export const GIT_HARDENING_ARGS = ['-c', 'core.quotePath=false', '-c', 'core.fsmonitor='];
+
 /** Run a git command against repoRoot, returning trimmed stdout or '' on error. */
 export function git(repoRoot: string, args: string[]): string {
   try {
-    // `-c core.quotePath=false`: without it git returns non-ASCII paths C-quoted
-    // ("caf\303\251.ts"), which match no row in `files`, so those commits lost their file links.
-    return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
+    return execFileSync('git', [...GIT_HARDENING_ARGS, ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
       maxBuffer: 64 * 1024 * 1024,
@@ -53,7 +61,7 @@ export function git(repoRoot: string, args: string[]): string {
 /** Run one git command with stdin, returning stdout or '' on error. */
 function gitStdin(repoRoot: string, args: string[], input: string): string {
   try {
-    return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
+    return execFileSync('git', [...GIT_HARDENING_ARGS, ...args], {
       cwd: repoRoot,
       input,
       encoding: 'utf8',
@@ -68,7 +76,7 @@ function gitStdin(repoRoot: string, args: string[], input: string): string {
 /** Run git and return raw (NUL-preserving) stdout, '' on error. */
 export function gitRaw(repoRoot: string, args: string[]): string {
   try {
-    return execFileSync('git', ['-c', 'core.quotePath=false', ...args], {
+    return execFileSync('git', [...GIT_HARDENING_ARGS, ...args], {
       cwd: repoRoot,
       encoding: 'utf8',
       maxBuffer: 256 * 1024 * 1024,

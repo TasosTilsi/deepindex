@@ -421,7 +421,9 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   const limitParam = (
     raw: string | null,
     dflt: number,
-    max = Number.POSITIVE_INFINITY
+    // Every list endpoint is capped. An unbounded default let `?limit=1e9`
+    // return whole tables from an unauthenticated HTTP surface.
+    max = MAX_LIMIT
   ): number => {
     const n = raw === null ? Number.NaN : Number(raw);
     return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), max) : dflt;

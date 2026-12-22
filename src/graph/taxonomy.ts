@@ -55,6 +55,11 @@ export function weakerConfidence(left: string, right: string): string {
   return rank(left) <= rank(right) ? left : right;
 }
 
+/** Whether `value` is weaker than `floor` (exact > heuristic > unresolved). */
+export function belowConfidence(value: string, floor: ResolutionConfidence): boolean {
+  return (CONFIDENCE_RANK[value as ResolutionConfidence] ?? 0) < CONFIDENCE_RANK[floor];
+}
+
 /** Weakest link across a list of evidence confidences. */
 export function weakestConfidence(
   confidences: readonly ResolutionConfidence[]

@@ -443,14 +443,22 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     expect(r.stderr).toMatch(/no index/);
   });
 
-  it('repair and retrieve no-index messages point at the index verb', async () => {
+  it('repair, retrieve and search no-index messages point at the index verb', async () => {
     const missingDb = join(dir, 'missing.db');
-    for (const args of [['repair', FIXTURE], ['retrieve', 'auth']]) {
+    for (const args of [['repair', FIXTURE], ['retrieve', 'auth'], ['search', 'auth']]) {
       const r = await run([...args, '--db', missingDb]);
       expect(r.code).toBe(2);
       expect(r.stderr).toContain('deepindex index <repo>');
       expect(r.stderr).not.toContain('deepindex build');
+      expect(r.stderr).not.toContain('git-index');
     }
+  });
+
+  it('health prints its no-index message on stderr, not stdout', async () => {
+    const r = await run(['health', FIXTURE, '--db', join(dir, 'missing-health.db')]);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/no index/);
+    expect(r.stdout).not.toMatch(/no index/);
   });
 
   it('find with an unknown query succeeds with empty output', async () => {

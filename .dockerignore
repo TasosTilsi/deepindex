@@ -22,3 +22,10 @@ tmp
 .windsurf
 .scratch
 *.log
+# Secrets must never enter the build context, even though the runtime stage only copies
+# dist/node_modules/docs: a stray .env in the context lands in the build cache and any COPY . .
+.env
+.env.*
+*.pem
+*.key
+*.p12

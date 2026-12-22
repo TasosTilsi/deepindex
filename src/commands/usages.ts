@@ -9,6 +9,7 @@ import {
   commandOk,
   formatCandidates,
   parsePageOptions,
+  withPageFooter,
   type CommandResult,
 } from './result.js';
 
@@ -47,8 +48,11 @@ export function runUsages(
 
   if (opts.json) return commandOk(JSON.stringify(context, null, 2));
   return commandOk(
-    context.usages.items
-      .map((usage) => `${usage.path}:${usage.line}:${usage.col}  ${usage.kind}  ${usage.confidence}`)
-      .join('\n')
+    withPageFooter(
+      context.usages.items
+        .map((usage) => `${usage.path}:${usage.line}:${usage.col}  ${usage.kind}  ${usage.confidence}`)
+        .join('\n'),
+      context.usages
+    )
   );
 }
