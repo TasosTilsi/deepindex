@@ -698,28 +698,18 @@ export function resolveReferences(
         ORDER BY s.id`
     )
     .all() as ResolvedSymbolRow[];
-  const allRefs = db
-    .prepare(
-      `SELECT id, file_id, name, kind, start_line, start_col, receiver, receiver_type,
-              from_symbol_id, target_symbol_id, confidence
-         FROM symbol_refs
-        ORDER BY id`
-    )
-    .all() as RefRow[];
-  // A narrowed pass skips a ref only when nothing it reads can have changed: its file
-  // was not rewritten, neither its name nor its receiver type saw a candidate change,
-  // and it is not a previously-resolved ref whose target a re-parse deleted (the FK
-  // nulls the target but leaves the confidence, so it must be resolved again).
-  const refs =
-    opts.dirtyNames === undefined
-      ? allRefs
-      : allRefs.filter(
-          (ref) =>
-            opts.dirtyFileIds?.has(ref.file_id) === true ||
-            opts.dirtyNames!.has(ref.name) ||
-            (ref.receiver_type !== null && opts.dirtyNames!.has(ref.receiver_type)) ||
-            (ref.target_symbol_id === null && ref.confidence !== 'unresolved')
-        );
+  // References are paged, not loaded: a 13k-file repository holds ~2.5M refs, and
+  // materializing them as JS objects was the peak-memory cause of the build
+  // (3.35 GB before this change). Keyset pagination keeps the pass flat.
+  const REF_PAGE_SIZE = 50_000;
+  const selectRefsPage = db.prepare(
+    `SELECT id, file_id, name, kind, start_line, start_col, receiver, receiver_type,
+            from_symbol_id, target_symbol_id, confidence
+       FROM symbol_refs
+      WHERE id > ?
+      ORDER BY id
+      LIMIT ?`
+  );
   const importRows = db
     .prepare(
       `SELECT file_id, resolved_file_id
@@ -951,7 +941,24 @@ export function resolveReferences(
   };
 
   const writeAll = db.transaction(() => {
-    for (const ref of refs) {
+    let lastId = 0;
+    for (;;) {
+      const page = selectRefsPage.all(lastId, REF_PAGE_SIZE) as RefRow[];
+      if (page.length === 0) break;
+      lastId = page[page.length - 1]!.id;
+      for (const ref of page) {
+        // A narrowed pass skips a ref only when nothing it reads can have changed: its
+        // file was not rewritten, neither its name nor its receiver type saw a candidate
+        // change, and it is not a previously-resolved ref whose target a re-parse deleted.
+        if (
+          opts.dirtyNames !== undefined &&
+          opts.dirtyFileIds?.has(ref.file_id) !== true &&
+          !opts.dirtyNames.has(ref.name) &&
+          !(ref.receiver_type !== null && opts.dirtyNames.has(ref.receiver_type)) &&
+          !(ref.target_symbol_id === null && ref.confidence !== 'unresolved')
+        ) {
+          continue;
+        }
       const imported = importsByFile.get(ref.file_id);
 
       // 0. Shadowing. A bare occurrence whose position is inside a same-file binding's
@@ -1116,6 +1123,7 @@ export function resolveReferences(
 
       // 5. Never guess between equally plausible targets.
       resolve(ref.id, null, 'unresolved');
+      }
     }
   });
   writeAll();
