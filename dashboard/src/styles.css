@@ -646,18 +646,6 @@ body {
 .search-meta { display: flex; gap: 12px; font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 16px; }
 
 /* ============ Graph views ============ */
-.graph {
-  height: calc(100vh - 220px);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--panel);
-  background-image: radial-gradient(circle at 2px 2px, rgba(17, 17, 17, 0.06) 1px, transparent 0);
-  background-size: 40px 40px;
-  position: relative;
-}
-/* vis-network clears the children of the container it is given, so it lives
-   in its own absolutely-filled layer beneath the React-rendered overlays. */
-.graph-canvas { position: absolute; inset: 0; }
 .graph-toolbar {
   position: absolute;
   top: 14px;
@@ -670,19 +658,6 @@ body {
   padding: 6px 10px;
   border-radius: 6px;
   border: 1px solid var(--line);
-}
-.graph-legend {
-  position: absolute;
-  bottom: 14px;
-  left: 14px;
-  z-index: 5;
-  background: var(--panel);
-  padding: 12px 14px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 .filter-btn {
   font-family: var(--font-mono);
@@ -895,3 +870,25 @@ tr:last-child td { border-bottom: none; }
   text-align: center;
   padding-top: 4px;
 }
+
+/* Data-flow diagrams: static SVG layers / ER map, scrollable, no simulation. */
+.detail-graph { margin-top: 14px; }
+.detail-graph .neighborhood { margin: 0; padding: 0; border: none; background: transparent; }
+.datamap {
+  max-height: 70vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 10px;
+}
+.datamap svg { display: block; height: auto; }
+.datamap-edge { stroke: rgba(17, 17, 17, 0.16); stroke-width: 1; }
+.datamap-box { stroke: #ffffff; stroke-width: 1.5; }
+.datamap-box.service { fill: #956400; }
+.datamap-box.query { fill: #346538; }
+.datamap-box.table { fill: #1f6c9f; }
+.datamap-text { font-family: var(--font-mono); font-size: 9px; fill: #ffffff; }
+.datamap-text.dim { fill: var(--text-dim); }
+.datamap-col-label { font-family: var(--font-mono); font-size: 9px; fill: var(--text-dim); }
+.datamap-caption { font-family: var(--font-mono); font-size: 10px; color: var(--text-dim); margin: 8px 0 0; }

@@ -33,21 +33,27 @@ export default function Relations({ qs, onSelectEntity }: { qs: string; onSelect
             const isOpen = expanded === key;
             return (
               <div key={key} className="rel-item">
-                <div className="rel-row">
+                <div className="rel-row" onClick={() => onSelectEntity(r.from_id)}>
                   <span className="rel-name" role="button" tabIndex={0} style={{ flexShrink: 0, cursor: 'pointer' }} onClick={() => onSelectEntity(r.from_id)}>
                     {r.from_name}
                   </span>
                   <span className="rel-arrow material-symbols-outlined">arrow_forward</span>
                   <span className="rel-rel">{r.relationship.replace('inverse:', '')}</span>
                   <span className="rel-arrow material-symbols-outlined">arrow_forward</span>
-                  <span className="rel-name" role="button" tabIndex={0} style={{ flexShrink: 0, cursor: 'pointer' }} onClick={() => onSelectEntity(r.to_id)}>
+                  <span
+                    className="rel-name"
+                    role="button"
+                    tabIndex={0}
+                    style={{ flexShrink: 0, cursor: 'pointer' }}
+                    onClick={(event) => { event.stopPropagation(); onSelectEntity(r.to_id); }}
+                  >
                     {r.to_name}
                   </span>
                   <span className="rel-context">{r.context}</span>
                   <button
                     className="icon-btn"
                     title={isOpen ? 'Hide neighborhood' : 'Show neighborhood'}
-                    onClick={() => setExpanded(isOpen ? null : key)}
+                    onClick={(event) => { event.stopPropagation(); setExpanded(isOpen ? null : key); }}
                   >
                     <span className="material-symbols-outlined">account_tree</span>
                   </button>

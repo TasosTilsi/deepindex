@@ -51,13 +51,15 @@ export default function DetailPanel(props: Props) {
   return <CommitPanel {...props} commit={selection.commit} />;
 }
 
-function PanelFrame({ chip, title, meta, onClose, children, actions }: {
+function PanelFrame({ chip, title, meta, onClose, children, actions, graph }: {
   chip: string;
   title: string;
   meta: string;
   onClose(): void;
   children: React.ReactNode;
   actions: React.ReactNode;
+  /** The selection's 1-hop neighborhood, rendered inside the panel head. */
+  graph?: React.ReactNode;
 }) {
   return (
     <aside className="detail-panel">
@@ -70,6 +72,7 @@ function PanelFrame({ chip, title, meta, onClose, children, actions }: {
         </div>
         <h1 className="detail-title">{title}</h1>
         <div className="detail-meta">{meta}</div>
+        {graph && <div className="detail-graph">{graph}</div>}
       </div>
       <div className="detail-body">
         {children}
@@ -91,6 +94,18 @@ function EntityPanel({ id, qs, onClose, onSelectEntity }: Props & { id: string }
       meta={`${e.id} · ${timeAgo(e.created_at)}`}
       onClose={onClose}
       actions={<button className="btn" onClick={onClose}>Close</button>}
+      graph={
+        <Neighborhood
+          center={{ id: e.id, label: e.name, type: e.type }}
+          nodes={data.related.map((r) => ({ id: r.id, label: r.name, type: r.type }))}
+          edges={data.related.map((r) => ({
+            from: r.id,
+            to: e.id,
+            label: r.relationship.replace('inverse:', ''),
+          }))}
+          onSelect={onSelectEntity}
+        />
+      }
     >
       <section>
         <h3 className="detail-section-title">Content</h3>
@@ -114,19 +129,6 @@ function EntityPanel({ id, qs, onClose, onSelectEntity }: Props & { id: string }
           </div>
         </section>
       )}
-      <section>
-        <h3 className="detail-section-title">Neighborhood</h3>
-        <Neighborhood
-          center={{ id: e.id, label: e.name, type: e.type }}
-          nodes={data.related.map((r) => ({ id: r.id, label: r.name, type: r.type }))}
-          edges={data.related.map((r) => ({
-            from: r.id,
-            to: e.id,
-            label: r.relationship.replace('inverse:', ''),
-          }))}
-          onSelect={onSelectEntity}
-        />
-      </section>
       <section>
         <h3 className="detail-section-title">Inferred Relations</h3>
         {data.related.length === 0 ? (
@@ -410,6 +412,14 @@ function CommitPanel({ commit, onClose, onSelectEntity }: Props & { commit: Comm
       meta={`${c.sha.slice(0, 8)} · ${c.author} · ${timeAgo(c.author_date)}`}
       onClose={onClose}
       actions={<button className="btn" onClick={onClose}>Close</button>}
+      graph={
+        <Neighborhood
+          center={{ id: `commit:${c.sha}`, label: c.sha.slice(0, 8), type: 'commit' }}
+          nodes={c.entities.map((e) => ({ id: e.id, label: e.name, type: e.type }))}
+          edges={c.entities.map((e) => ({ from: `commit:${c.sha}`, to: e.id, label: 'touched' }))}
+          onSelect={onSelectEntity}
+        />
+      }
     >
       <section>
         <h3 className="detail-section-title">Changes</h3>
@@ -418,19 +428,6 @@ function CommitPanel({ commit, onClose, onSelectEntity }: Props & { commit: Comm
           <span className="chip">−{c.deletions}</span>
           <span className="chip">{c.commit_type}</span>
         </div>
-      </section>
-      <section>
-        <h3 className="detail-section-title">Neighborhood</h3>
-        <Neighborhood
-          center={{ id: `commit:${c.sha}`, label: c.sha.slice(0, 8), type: 'commit' }}
-          nodes={c.entities.map((e) => ({ id: e.id, label: e.name, type: e.type }))}
-          edges={c.entities.map((e) => ({
-            from: `commit:${c.sha}`,
-            to: e.id,
-            label: 'touched',
-          }))}
-          onSelect={onSelectEntity}
-        />
       </section>
       <section>
         <h3 className="detail-section-title">Extracted Entities</h3>
