@@ -205,49 +205,58 @@ export async function parseFile(
       if (opts.strict) throw new Error(`No parse tree for ${filePath} (${langKey})`);
       return emptyParseResult(true);
     }
-    if (opts.strict && tree.rootNode.hasError) {
-      throw new Error(`Parse error for ${filePath} (${langKey})`);
-    }
+    // The tree lives in the tree-sitter WASM heap. Without an explicit delete it
+    // outlives the call, and a large repository exhausts that heap mid-build
+    // (`RuntimeError: memory access out of bounds`), after which every later
+    // parse in the process fails. Everything below copies into plain objects, so
+    // the tree is safe to free as soon as this function returns.
+    try {
+      if (opts.strict && tree.rootNode.hasError) {
+        throw new Error(`Parse error for ${filePath} (${langKey})`);
+      }
 
-    const symbols: ParsedSymbol[] = [];
-    const imports: ParsedImport[] = [];
+      const symbols: ParsedSymbol[] = [];
+      const imports: ParsedImport[] = [];
 
-    collectSymbols(tree.rootNode, symbols, langKey);
-    collectImports(tree.rootNode, imports, langKey);
+      collectSymbols(tree.rootNode, symbols, langKey);
+      collectImports(tree.rootNode, imports, langKey);
 
-    const config = LANGUAGE_CONFIGS[langKey];
-    const references: ParsedReference[] = [];
-    let referencesTruncated = false;
-    if (config) {
-      referencesTruncated = collectReferences(
+      const config = LANGUAGE_CONFIGS[langKey];
+      const references: ParsedReference[] = [];
+      let referencesTruncated = false;
+      if (config) {
+        referencesTruncated = collectReferences(
+          tree.rootNode,
+          references,
+          symbols,
+          config,
+          langKey,
+          opts
+        );
+      }
+
+      const bindings: ParsedBinding[] = [];
+      const bindingsTruncated = collectBindings(
         tree.rootNode,
-        references,
         symbols,
+        bindings,
+        opts.maxBindings ?? 20_000,
         config,
-        langKey,
-        opts
+        langKey
       );
+
+      return {
+        symbols,
+        imports,
+        references,
+        referencesTruncated,
+        bindings,
+        bindingsTruncated,
+        failed: false,
+      };
+    } finally {
+      tree.delete();
     }
-
-    const bindings: ParsedBinding[] = [];
-    const bindingsTruncated = collectBindings(
-      tree.rootNode,
-      symbols,
-      bindings,
-      opts.maxBindings ?? 20_000,
-      config,
-      langKey
-    );
-
-    return {
-      symbols,
-      imports,
-      references,
-      referencesTruncated,
-      bindings,
-      bindingsTruncated,
-      failed: false,
-    };
   } catch (e) {
     // Missing grammar (e.g. a language whose .wasm isn't vendored) is not an
     // error — skip the file silently. Real parse errors are logged. `strict`
