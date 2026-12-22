@@ -10,6 +10,14 @@ from a recorded run in the repository named in the entry; nothing is estimated.
 
 ## [Unreleased]
 
+### Recall uses semantic candidates
+
+- `deepindex_recall` now ranks symbols and files from the hybrid (vector + FTS + file) search when
+  vectors are ready, then fills in lexically. With no model, a disabled semantic layer or an
+  embedder failure it returns the previous lexical answer unchanged.
+- New `includeCode` option keeps verbatim line-numbered source under a tight budget (sections drop
+  symbols before source), for "show me the code" requests.
+
 ### Performance — large-repository indexing
 
 - The parser no longer leaks tree-sitter trees, marshals `node.text` for every node in the binding

@@ -7,7 +7,7 @@
 // approximate-token formula the existing composite tool reports.
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
-import { cpSync, mkdtempSync, readFileSync, rmSync, unlinkSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type Database from 'better-sqlite3';
@@ -15,7 +15,9 @@ import { initDb, closeDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { gitIndex } from '../src/git/indexer.js';
 import { explain } from '../src/explain.js';
-import { recall } from '../src/recall.js';
+import { embed } from '../src/semantic/embed.js';
+import type { Embedder } from '../src/semantic/embedder.js';
+import { recall, recallHybrid } from '../src/recall.js';
 import { recallTool } from '../src/mcp/tools.js';
 import { createMcpServer } from '../src/mcp/server.js';
 import { createGitFixture } from './helpers/git-fixture.js';
@@ -346,10 +348,10 @@ describe('recall: knowledge fusion and budget accounting', () => {
     ]);
   });
 
-  it('passes minConfidence through the MCP handler to the confidence floor', () => {
-    const relaxed = recallTool(db, { task: 'counter zzz' });
+  it('passes minConfidence through the MCP handler to the confidence floor', async () => {
+    const relaxed = await recallTool(db, { task: 'counter zzz' });
     expect(relaxed.fallback).toBeUndefined();
-    const strict = recallTool(db, { task: 'counter zzz', minConfidence: 'exact' });
+    const strict = await recallTool(db, { task: 'counter zzz', minConfidence: 'exact' });
     expect(strict.coverage.confidence).toBe('heuristic');
     expect(strict.fallback).toBeTruthy();
   });
@@ -378,6 +380,93 @@ describe('recall: MCP surface', () => {
       if (saved === undefined) delete process.env.DEEPINDEX_MCP_TOOLS;
       else process.env.DEEPINDEX_MCP_TOOLS = saved;
       db.close();
+    }
+  });
+});
+
+/** Deterministic bag-of-words embedder: cosine similarity follows token overlap,
+ *  so a semantic hit is provable without a native model. */
+function bowEmbedder(): Embedder {
+  const encode = (text: string): number[] => {
+    const vec = new Array<number>(384).fill(0);
+    for (const word of text.toLowerCase().split(/[^a-z0-9]+/)) {
+      if (word.length <= 1) continue;
+      let hash = 0;
+      for (const ch of word) hash = (hash * 31 + ch.charCodeAt(0)) >>> 0;
+      vec[hash % 384]! += 1;
+    }
+    const norm = Math.sqrt(vec.reduce((sum, value) => sum + value * value, 0)) || 1;
+    return vec.map((value) => value / norm);
+  };
+  return { model: 'bow-fake', dim: 384, embed: async (texts) => texts.map(encode) };
+}
+
+describe('recall: semantic candidates and code requests', () => {
+  it('falls back to the exact lexical answer when the semantic layer is disabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-fallback-'));
+    try {
+      cpSync(SAMPLE, dir, { recursive: true });
+      writeFileSync(join(dir, '.deepindex.toml'), '[semantic]\nenabled = false\n');
+      const db = initDb(join(dir, 'fallback.db'));
+      try {
+        await buildGraph(db, dir);
+        const lexical = recall(db, dir, 'foo bar', { budgetTokens: 8000 });
+        const hybrid = await recallHybrid(db, dir, 'foo bar', { budgetTokens: 8000 });
+        expect(hybrid).toEqual(lexical);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('uses vector hits to find a symbol lexical search cannot reach', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-hybrid-'));
+    mkdirSync(join(dir, 'src'), { recursive: true });
+    writeFileSync(
+      join(dir, 'src', 'vault.ts'),
+      [
+        '/** rotate cipher material safely for the vault */',
+        'export function rekey(secret: string): string {',
+        '  return secret;',
+        '}',
+        '',
+      ].join('\n')
+    );
+    const db = initDb(join(dir, 'hybrid.db'));
+    const embedder = bowEmbedder();
+    try {
+      await buildGraph(db, dir);
+      const lexical = recall(db, dir, 'rotate cipher material', { budgetTokens: 8000 });
+      expect(lexical.symbols?.some((symbol) => symbol.name === 'rekey') ?? false).toBe(false);
+
+      await embed(db, { rootDir: dir, embedder, full: true });
+      const hybrid = await recallHybrid(db, dir, 'rotate cipher material', {
+        budgetTokens: 8000,
+        embedder,
+      });
+      const rekey = hybrid.symbols?.find((symbol) => symbol.name === 'rekey');
+      expect(rekey).toBeDefined();
+      expect(rekey?.path).toBe('src/vault.ts');
+      expect(hybrid.source?.some((group) => group.path === 'src/vault.ts')).toBe(true);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps verbatim source under a code request even when the budget is tiny', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-code-'));
+    const codeDb = initDb(join(dir, 'code.db'));
+    try {
+      await buildGraph(codeDb, SAMPLE);
+      const r = recall(codeDb, SAMPLE, 'foo', { budgetTokens: 1, includeCode: true });
+      expect(r.source?.length).toBeGreaterThan(0);
+      expect(r.source?.[0]?.lines[0]).toMatch(/^\d+: /);
+    } finally {
+      codeDb.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });

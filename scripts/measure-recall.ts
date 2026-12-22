@@ -99,7 +99,7 @@ try {
       aTokens.push(tokens({ found, explained }));
 
       started = performance.now();
-      const recalled = recallTool(db, { task, maxTokens: 4_000 });
+      const recalled = await recallTool(db, { task, maxTokens: 4_000 });
       bWall.push(Math.round(performance.now() - started));
       bTokens.push(tokens(recalled));
     }

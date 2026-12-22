@@ -38,7 +38,7 @@ export {
   type ExplainAmbiguity,
   type ExplainOutcome,
 } from './explain.js';
-export { recall, type RecallOptions } from './recall.js';
+export { recall, recallHybrid, type RecallOptions } from './recall.js';
 export { fingerprint } from './fingerprint.js';
 export { cacheSet, cacheGet, cacheDelete, cacheStats } from './cache.js';
 export {

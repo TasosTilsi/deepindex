@@ -13,7 +13,7 @@ import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
 import { findSymbols, resolveTarget, symbolContext, callers, callees } from '../graph/query.js';
 import { impact } from '../graph/analysis.js';
 import { explain } from '../explain.js';
-import { recall } from '../recall.js';
+import { recallHybrid } from '../recall.js';
 import { symbolHistory, fileHistory } from '../git/history.js';
 import type {
   CallHit,
@@ -132,6 +132,11 @@ export const recallSchema = {
     .default('heuristic')
     .optional()
     .describe('Attach a fallback notice when the match is weaker than this'),
+  includeCode: z
+    .boolean()
+    .default(false)
+    .optional()
+    .describe('Keep verbatim source slices when the budget is tight (code requests)'),
 };
 
 /** `history` and the standalone verb default to 50 commits; the other tools page at 20. */
@@ -448,20 +453,24 @@ export function explainSymbol(
 }
 
 /** deepindex_recall — task-scoped composite: symbols, source, paths, knowledge. */
-export function recallTool(
+export async function recallTool(
   db: Database.Database,
   args: {
     task: string;
     maxTokens?: number;
     path?: string;
     minConfidence?: 'exact' | 'heuristic' | 'unresolved';
+    includeCode?: boolean;
   }
-): RecallResult {
+): Promise<RecallResult> {
   syncSafe(db, repoRootFor(db));
-  return recall(db, repoRootFor(db), args.task, {
+  // Hybrid when vectors are ready; the lexical answer otherwise, byte-identical
+  // to the sync `recall` library call.
+  return recallHybrid(db, repoRootFor(db), args.task, {
     budgetTokens: args.maxTokens ?? 4_000,
     path: args.path,
     confidenceFloor: args.minConfidence ?? 'heuristic',
+    includeCode: args.includeCode ?? false,
   });
 }
 

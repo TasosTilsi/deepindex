@@ -16,6 +16,8 @@ import { impact, isTestPath, testsFor } from './graph/analysis.js';
 import { pathKind } from './graph/path-noise.js';
 import { searchEntities, getRelatedRecursive } from './git/search.js';
 import { retrieve, tokenize } from './retrieve.js';
+import { hybridSearch, type HybridHit } from './semantic/search-hybrid.js';
+import type { Embedder } from './semantic/embedder.js';
 import { tokenCost } from './explain.js';
 import type {
   RecallCallPath,
@@ -37,6 +39,15 @@ export interface RecallOptions {
    * Defaults to `heuristic`, which means only a zero-match (`unresolved`) answer falls back.
    */
   confidenceFloor?: ResolutionConfidence;
+  /**
+   * Keep the verbatim source slices when the budget is tight: sections drop
+   * symbols before source, so "show me the code" answers keep the code.
+   */
+  includeCode?: boolean;
+  /** Test seam: injected embedder for the hybrid candidate pass. */
+  embedder?: Embedder;
+  /** Test seam: loader used to resolve the cached model. */
+  loader?: (model: string) => Promise<Embedder>;
 }
 
 const DEFAULT_BUDGET_TOKENS = 4_000;
@@ -76,13 +87,19 @@ function matchedSymbols(
   db: Database.Database,
   repoPath: string,
   task: string,
-  pathPrefix?: string
+  pathPrefix?: string,
+  boost: { symbols: SymbolDef[]; paths: string[] } = { symbols: [], paths: [] }
 ): { symbols: SymbolDef[]; files: string[] } {
   const hits = retrieve(db, task, { topK: RETRIEVAL_TOP_K, repoPath });
-  const ranked = hits
-    .map((hit) => hit.path)
-    .filter((path) => pathPrefix === undefined || path.startsWith(pathPrefix));
-  if (ranked.length === 0) return { symbols: [], files: [] };
+  const allowed = (path: string): boolean =>
+    pathPrefix === undefined || path.startsWith(pathPrefix);
+  const ranked = [
+    ...new Set([
+      ...boost.paths.filter(allowed),
+      ...hits.map((hit) => hit.path).filter(allowed),
+    ]),
+  ];
+  if (ranked.length === 0 && boost.symbols.length === 0) return { symbols: [], files: [] };
   // Vendored/generated matches are only meaningful when the caller asked for
   // that path explicitly; otherwise they are the pdf.js-bundle problem: 4,753
   // generic symbols that answer nothing.
@@ -144,16 +161,30 @@ function matchedSymbols(
     if (!placed) break;
   }
   // A minified file repeats the same identifier; one entry per (name, path)
-  // keeps the answer readable without hiding distinct declarations.
+  // keeps the answer readable without hiding distinct declarations. Symbols
+  // surfaced by the semantic pass lead, then the file-ranked ones fill up.
   const deduped: SymbolDef[] = [];
+  const seenIds = new Set<number>();
   const seenNamePath = new Set<string>();
-  for (const symbol of symbols) {
+  const boostSymbols = boost.symbols.filter(
+    (symbol) =>
+      allowed(symbol.path) &&
+      (pathPrefix !== undefined ||
+        (pathKind(symbol.path) !== 'generated' && pathKind(symbol.path) !== 'vendored'))
+  );
+  for (const symbol of [...boostSymbols, ...symbols]) {
+    if (seenIds.has(symbol.id)) continue;
     const key = `${symbol.name}\u0000${symbol.path}`;
     if (seenNamePath.has(key)) continue;
+    seenIds.add(symbol.id);
     seenNamePath.add(key);
     deduped.push(symbol);
+    if (deduped.length >= MAX_SYMBOLS) break;
   }
-  return { symbols: deduped, files: paths };
+  return {
+    symbols: deduped,
+    files: paths.length > 0 ? paths : [...new Set(ranked)].slice(0, MAX_TOP_FILES),
+  };
 }
 
 /** Merge overlapping 0-based row spans per file, then render numbered lines. */
@@ -265,14 +296,15 @@ function oneLine(text: string, limit = 200): string {
  * paths, source, symbols), and `coverage.dropped` names what went. `usedTokens`
  * is measured with the same formula the composite symbol tool reports.
  */
-export function recall(
+function buildRecall(
   db: Database.Database,
   repoPath: string,
   task: string,
-  opts: RecallOptions = {}
+  opts: RecallOptions,
+  boost: { symbols: SymbolDef[]; paths: string[] }
 ): RecallResult {
   const budgetTokens = clampInt(opts.budgetTokens, DEFAULT_BUDGET_TOKENS, MAX_BUDGET_TOKENS);
-  const match = matchedSymbols(db, repoPath, task, opts.path);
+  const match = matchedSymbols(db, repoPath, task, opts.path, boost);
   const matchedIds = match.symbols.map((symbol) => symbol.id);
   const taskWords = new Set(tokenize(task));
 
@@ -464,7 +496,11 @@ export function recall(
   // what was searched even when everything else was cut.
   const dropped: Record<string, number> = {};
   if (source.missing > 0) dropped.source = source.missing;
-  for (const section of ['knowledge', 'paths', 'source', 'symbols'] as const) {
+  // A code request keeps source longer: symbols drop before the verbatim code.
+  const dropOrder = opts.includeCode
+    ? (['knowledge', 'paths', 'symbols', 'source'] as const)
+    : (['knowledge', 'paths', 'source', 'symbols'] as const);
+  for (const section of dropOrder) {
     if (responseTokens() <= budgetTokens) break;
     const value = result[section];
     if (value === undefined) continue;
@@ -482,7 +518,112 @@ export function recall(
       delete result[section];
     }
   }
+  // A code request overrides the budget for the source section: the caller asked
+  // for the code, so the truthful cost is reported instead of silently dropping it.
+  if (opts.includeCode && result.source === undefined && source.groups.length > 0) {
+    result.source = source.groups;
+    const remainingDropped = result.coverage.dropped;
+    if (remainingDropped !== undefined) {
+      delete remainingDropped.source;
+      if (Object.keys(remainingDropped).length === 0) delete result.coverage.dropped;
+    }
+  }
   if (Object.keys(dropped).length > 0) result.coverage.dropped = dropped;
   result.coverage.usedTokens = responseTokens();
   return result;
+}
+
+/**
+ * Synchronous lexical recall. Same answer as `recallHybrid` when the semantic
+ * layer is unavailable, and the one library callers without an embedder can use.
+ */
+export function recall(
+  db: Database.Database,
+  repoPath: string,
+  task: string,
+  opts: RecallOptions = {}
+): RecallResult {
+  return buildRecall(db, repoPath, task, opts, { symbols: [], paths: [] });
+}
+
+/** Symbols/paths surfaced by the hybrid (vector + FTS + file) pass, or none. */
+async function semanticBoost(
+  db: Database.Database,
+  repoPath: string,
+  task: string,
+  opts: RecallOptions
+): Promise<{ symbols: SymbolDef[]; paths: string[] }> {
+  let degraded = false;
+  try {
+    const hits = (await hybridSearch(db, task, {
+      mode: 'hybrid',
+      limit: 30,
+      repoPath,
+      embedder: opts.embedder,
+      loader: opts.loader,
+      onDegrade: () => {
+        degraded = true;
+      },
+    })) as HybridHit[];
+    if (degraded) return { symbols: [], paths: [] };
+    const symbolIds: number[] = [];
+    const paths: string[] = [];
+    for (const hit of hits) {
+      if (hit.kind === 'symbol' && hit.id.startsWith('sym:')) {
+        const id = Number(hit.id.slice('sym:'.length));
+        if (Number.isInteger(id)) symbolIds.push(id);
+        if (hit.path) paths.push(hit.path);
+      } else if ((hit.kind === 'file' || hit.kind === 'module') && hit.path) {
+        paths.push(hit.path);
+      }
+    }
+    if (symbolIds.length === 0) return { symbols: [], paths: [...new Set(paths)] };
+    const rows = db
+      .prepare(
+        `SELECT s.id, s.name, s.kind, s.start_line, s.end_line, f.path
+           FROM symbols s JOIN files f ON f.id = s.file_id
+          WHERE s.id IN (${symbolIds.map(() => '?').join(',')})`
+      )
+      .all(...symbolIds) as Array<{
+      id: number;
+      name: string;
+      kind: string;
+      start_line: number;
+      end_line: number;
+      path: string;
+    }>;
+    const byId = new Map(rows.map((row) => [row.id, row]));
+    const symbols: SymbolDef[] = [];
+    for (const id of symbolIds) {
+      const row = byId.get(id);
+      if (!row) continue;
+      symbols.push({
+        id: row.id,
+        name: row.name,
+        kind: row.kind,
+        path: row.path,
+        startLine: row.start_line,
+        endLine: row.end_line,
+        exported: true,
+      });
+    }
+    return { symbols, paths: [...new Set(paths)] };
+  } catch {
+    return { symbols: [], paths: [] };
+  }
+}
+
+/**
+ * Recall with semantic candidates: hybrid vector+FTS+file hits lead the symbol
+ * and file ranking, then the lexical pass fills in. With no vectors, a disabled
+ * semantic layer or an embedder failure it returns exactly the lexical answer.
+ */
+export async function recallHybrid(
+  db: Database.Database,
+  repoPath: string,
+  task: string,
+  opts: RecallOptions = {}
+): Promise<RecallResult> {
+  const boost = await semanticBoost(db, repoPath, task, opts);
+  return buildRecall(db, repoPath, task, opts, boost);
 }

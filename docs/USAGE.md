@@ -516,7 +516,12 @@ deepindex mcp install
 The MCP server lists **one read-only tool by default**: `deepindex_recall`. One call returns
 matched symbols with line-numbered source, the call paths between them, blast radius and
 affected tests, and the decisions, bug fixes, patterns and requirements tied to them, fitted to
-a token budget (`{ task, maxTokens?, path?, minConfidence? }`). `coverage` reports what was
+a token budget (`{ task, maxTokens?, path?, minConfidence?, includeCode? }`). Symbol and file
+selection is **hybrid when vectors are ready** (vector + FTS + file hits lead the ranking, then
+the lexical pass fills in) and **lexically identical to before when they are not** — a disabled
+semantic layer, a missing model or an embedder failure degrades silently. `includeCode: true`
+keeps the verbatim source even under a tiny budget, so "show me the code" answers return code.
+`coverage` reports what was
 searched, the confidence, the approximate `usedTokens` (measured with the same
 `chars / 4` rule `explain_symbol` reports), and what the budget cut (`dropped`). `fallback`
 appears when confidence is weaker than `minConfidence` — weaker than `heuristic` by default, so
