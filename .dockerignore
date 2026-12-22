@@ -1,0 +1,24 @@
+# Container build inputs only. Everything regenerable or machine-local stays out so the
+# build context is small and a host build cannot leak into the image.
+node_modules
+dashboard/node_modules
+dist
+dashboard/dist
+.git
+.deepindex
+.deepindex.db
+*.db
+*.db-wal
+*.db-shm
+.deepindex.db-*
+.deepindex-backup
+coverage
+tmp
+.omc
+.planning
+.serena
+.claude
+.opencode
+.windsurf
+.scratch
+*.log

@@ -37,6 +37,7 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 | **MCP server** | `deepindex_recall` listed by default (13 more with `DEEPINDEX_MCP_TOOLS`), over the merged store; stdio, stderr-only logging. |
 | **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session start sync, one-line prompt health, advisory pre-search nudge (Claude Code), session summary. |
 | **Web dashboard** | Read-only React dashboard visualizing the whole index + knowledge graphs. |
+| **Docker (optional)** | One image + `compose.yaml` for the dashboard/HTTP API and per-session stdio MCP; the native CLI stays the default. See `docs/USAGE.md`. |
 
 ---
 

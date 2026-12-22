@@ -26,6 +26,39 @@ describe('retrieve', () => {
     });
   });
 
+  describe('summary', () => {
+    it('caps a summary built from one enormous minified line', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'deepindex-summary-'));
+      const db = initDb(join(dir, 'summary.db'));
+      try {
+        // One 200 KB line: the whole file is a single source line, as a minified
+        // bundle is. Joining every symbol's excerpt would exceed the JS string limit.
+        const line = `export function huge() { return "${'x'.repeat(200_000)}"; }`;
+        writeFileSync(join(dir, 'bundle.min.js'), `${line}\n`);
+        const fileId = Number(
+          db.prepare('INSERT INTO files (path, hash, mtime, size) VALUES (?, ?, ?, ?)').run(
+            'bundle.min.js',
+            'h',
+            1,
+            1
+          ).lastInsertRowid
+        );
+        for (let index = 0; index < 5000; index++) {
+          db.prepare(
+            'INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, ?, ?, 0, 0, 1)'
+          ).run(fileId, `huge${index}`, 'function');
+        }
+        const hits = retrieve(db, 'huge', { repoPath: dir });
+        expect(hits.length).toBeGreaterThan(0);
+        expect((hits[0]!.summary ?? '').length).toBeLessThanOrEqual(260);
+      } finally {
+        db.close();
+        closeDb();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+  });
+
   describe('tfidf', () => {
     it('computes smoothed tfidf with no NaN on df=0', () => {
       const docs = [['auth', 'login'], ['unrelated']];

@@ -414,6 +414,13 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     }
   });
 
+  it('serve advertises the container binding flags', async () => {
+    const help = await run(['serve', '--help']);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain('--host');
+    expect(help.stdout).toContain('--allow-remote');
+  });
+
   it('mcp serve with no index exits 2', async () => {
     const r = await run(['mcp', 'serve', '--db', join(dir, 'missing.db')]);
     expect(r.code).toBe(2);

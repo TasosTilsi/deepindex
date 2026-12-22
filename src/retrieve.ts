@@ -288,22 +288,25 @@ function buildSummary(
     return '';
   }
   const lines = text.split('\n');
-  const excerpts: string[] = [];
+  // Build incrementally and cap each excerpt: a minified file is one enormous line,
+  // and joining thousands of full-line excerpts exceeds the JS string limit.
+  let summary = '';
   for (const s of symbols) {
-    if (s.startLine < 0 || s.endLine < s.startLine) {
-      excerpts.push(s.name);
-      continue;
+    if (summary.length > 200) break;
+    let excerpt = s.name;
+    if (s.startLine >= 0 && s.endLine >= s.startLine) {
+      // Symbol rows are 0-based tree-sitter rows; slice end is exclusive.
+      const start = s.startLine;
+      const end = Math.min(s.endLine + 1, lines.length);
+      const slice = lines.slice(start, end);
+      const found = slice.find(
+        (l) => /^\s*([^/\s#*].*)$/.test(l) && !/^\s*(\/\/|\/\*|\*|#)/.test(l)
+      );
+      if (found) excerpt = found.trim().slice(0, 120);
     }
-    // Symbol rows are 0-based tree-sitter rows; slice end is exclusive.
-    const start = s.startLine;
-    const end = Math.min(s.endLine + 1, lines.length);
-    const slice = lines.slice(start, end);
-    const found = slice.find(
-      (l) => /^\s*([^/\s#*].*)$/.test(l) && !/^\s*(\/\/|\/\*|\*|#)/.test(l)
-    );
-    excerpts.push(found ? found.trim() : s.name);
+    if (summary !== '') summary += ' | ';
+    summary += excerpt;
   }
-  let summary = excerpts.join(' | ');
   if (summary.length > 200) summary = summary.slice(0, 197) + '...';
   return summary;
 }

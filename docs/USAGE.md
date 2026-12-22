@@ -652,6 +652,61 @@ The plugin lives under `plugin/`; its hook commands and pinned version are teste
 `deepindex install` writes. Codex, OpenCode and DeepSeek Harness stay on `deepindex install`
 and are documented as skill-only, with no tool interception claimed.
 
+## Docker (optional)
+
+The native CLI remains the default and the recommended install. The image exists for machines
+without a Node toolchain, and for serving the dashboard/HTTP API as a long-running service.
+
+```bash
+# Build the image (multi-stage: CLI, dashboard bundle, semantic dependencies)
+docker compose build
+
+# Index the repository mounted at /repo into the named volume at /data
+DEEPINDEX_REPO="$PWD" docker compose run --rm index
+
+# Serve the dashboard and POST /context on http://localhost:7352
+DEEPINDEX_REPO="$PWD" docker compose up -d deepindex
+```
+
+- `DEEPINDEX_REPO` is bind-mounted read-only at `/repo`; the index never writes into the
+  repository. `DEEPINDEX_PORT` changes the host port.
+- `deepindex-data` holds the SQLite store, `deepindex-models` the semantic model cache
+  (`DEEPINDEX_MODEL_CACHE_DIR=/models`). Both are named volumes, so a second `index` run is
+  incremental and `docker compose down` does not delete the index.
+- The model is never downloaded during an index run. Fetch it once when you want semantic
+  search: `docker compose run --rm deepindex semantic setup`.
+- The container runs as the `node` user (uid 1000). If your host uid differs and a bind mount
+  causes permission errors, add `user: "${UID}:${GID}"` under the service.
+- Bind mounts on macOS/Windows are slow for large repositories; on Linux the performance is
+  close to native.
+- The image includes `git` and marks bind-mounted repositories as safe directories, so history
+  indexing works on a read-only mount. Under rootless Podman, a *bind-mounted* data directory
+  maps to a different uid; use the named volumes as the compose file does, or add
+  `--userns=keep-id` to the `podman run` command.
+
+MCP stays stdio, one process per client, so compose does not host it. Point the client at a
+short-lived container instead:
+
+```json
+{
+  "mcpServers": {
+    "deepindex": {
+      "command": "docker",
+      "args": [
+        "run", "-i", "--rm",
+        "-v", "/absolute/path/to/repo:/repo:ro",
+        "-v", "deepindex_deepindex-data:/data",
+        "deepindex:local",
+        "mcp", "serve", "-d", "/data/index.db"
+      ]
+    }
+  }
+}
+```
+
+The container starts with the session, answers over stdin/stdout, and exits when the client
+closes it: no idle daemon, no port. `index` must have run first against the same data volume.
+
 ## Watcher
 
 ```bash
