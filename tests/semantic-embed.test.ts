@@ -324,7 +324,7 @@ describe('review-fix W2: orphan purge + mismatch convergence', () => {
     try {
       await embed(db, { rootDir: fixtureCopy, embedder: fakeEmbedder() });
       expect(
-        log.mock.calls.some((call) => /embedding \d+ docs in \d+ batches/.test(String(call[0])))
+        log.mock.calls.some((call) => /embedding \d+ (entity|symbol|module|doc) docs/.test(String(call[0])))
       ).toBe(true);
     } finally {
       log.mockRestore();

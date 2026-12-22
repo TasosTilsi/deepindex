@@ -142,7 +142,7 @@ program
     console.log(`indexing ${repoPath} ...`);
     const db = initDb(dbPath);
     try {
-      let jobs = Math.min(8, Math.max(1, cpus().length - 1));
+      let jobs = Math.min(4, Math.max(1, cpus().length - 1));
       if (opts.jobs !== undefined) {
         jobs = Number.parseInt(opts.jobs, 10);
         if (!Number.isInteger(jobs) || jobs < 1 || jobs > 8) {

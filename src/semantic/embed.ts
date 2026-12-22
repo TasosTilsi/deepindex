@@ -1,6 +1,14 @@
 import type Database from 'better-sqlite3';
 import { createHash } from 'node:crypto';
-import { buildCorpus, firstLine, type SemanticDoc } from './knowledge.js';
+import {
+  buildCorpus,
+  entityDocs,
+  firstLine,
+  markdownChunks,
+  moduleCards,
+  symbolDocs,
+  type SemanticDoc,
+} from './knowledge.js';
 import {
   ensureVecTables,
   deleteVecRow,
@@ -296,13 +304,12 @@ export async function autoEmbedStep(
  *  embeddings_meta forces a full re-embed with a warning (D-21b) — never
  *  silent reuse. Returns early with vec tables untouched when the sqlite-vec
  *  extension is unavailable (SRSR-03 degradation). */
-const EMBED_BATCH_SIZE = 64;
+const EMBED_BATCH_SIZE = 8;
 
 export async function embed(
   db: Database.Database,
   opts: EmbedOptions
 ): Promise<EmbedResult> {
-  const corpus = buildCorpus(db, opts.rootDir);
   // CONFIG-AWARE model default (D-24): a `[semantic] model = bge` user gets
   // bge end-to-end without ANY call site threading model — the embed verb,
   // autoEmbedStep and the sessionStart chain all call embed() with no model
@@ -312,20 +319,21 @@ export async function embed(
   // Same config-aware default as `model`: a repo that configures `model_path` gets it
   // end-to-end without any caller passing it (issue #6).
   const modelPath = opts.modelPath ?? cfg.modelPath;
-  const counts = corpusCounts(corpus);
 
   // REVIEW-FIX W2: capability check moved BEFORE the empty-stale early return —
   // orphan purge below must run even when nothing is stale (deleted/renamed
   // docs otherwise orphan their meta+vec rows forever).
   const cap = ensureVecTables(db, opts.vecLoadablePath);
   if (!cap.ok) {
+    // Degraded path only: nothing is embedded, so one corpus array is fine here.
+    const corpus = buildCorpus(db, opts.rootDir);
     console.warn(`embed: ${cap.error} — embedding disabled this run`);
     return {
       embedded: 0,
       skipped: corpus.length,
       model,
       dim: EMBEDDING_DIM,
-      corpusCounts: counts,
+      corpusCounts: corpusCounts(corpus),
     };
   }
 
@@ -333,7 +341,6 @@ export async function embed(
     .prepare('SELECT kind, doc_id, vec_rowid, hash, model, dim FROM embeddings_meta')
     .all() as MetaRow[];
   const byKey = new Map(metaRows.map((m) => [`${m.kind}:${m.doc_id}`, m]));
-  const corpusKeys = new Set(corpus.map((d) => `${d.kind}:${d.id}`));
 
   // REVIEW-FIX W2: mismatch wipes ALL rows first — rows recorded under the old
   // model/dim are invalid even when their doc still exists, so a purge-by-
@@ -347,48 +354,6 @@ export async function embed(
       db.prepare('DELETE FROM embeddings_meta').run();
     })();
   }
-
-  // REVIEW-FIX W2: orphan purge — meta rows whose doc no longer exists in the
-  // corpus (deleted/renamed source, dropped entity) are removed together with
-  // their vec rows, so deleted docs stop consuming KNN k-slots and staleCount
-  // /coverage converge. Runs on every embed, cheap (one indexed scan).
-  db.transaction(() => {
-    const del = db.prepare('DELETE FROM embeddings_meta WHERE kind = ? AND doc_id = ?');
-    for (const m of metaRows) {
-      if (corpusKeys.has(`${m.kind}:${m.doc_id}`)) continue;
-      const table = KIND_TO_TABLE[m.kind as SemanticDoc['kind']];
-      if (table) deleteVecRow(db, table, m.vec_rowid);
-      del.run(m.kind, m.doc_id);
-    }
-  })();
-
-  const staleDocs = opts.full
-    ? corpus
-    : corpus.filter((doc) => {
-        const existing = byKey.get(`${doc.kind}:${doc.id}`);
-        const nowMismatched =
-          existing && (existing.model !== model || existing.dim !== EMBEDDING_DIM);
-        return !existing || existing.hash !== sha256(doc.text) || nowMismatched;
-      });
-
-  const result: EmbedResult = {
-    embedded: 0,
-    skipped: corpus.length - staleDocs.length,
-    model,
-    dim: EMBEDDING_DIM,
-    corpusCounts: counts,
-  };
-  if (staleDocs.length === 0) return result;
-
-  // Lazy embedder resolution via the shared resolver (D-24b/D-26c): only
-  // reached when stale docs exist and the vec layer is usable. opts.embedder
-  // (fake injection) wins, then the loader-spy seam, then the cache gate —
-  // an empty cache refuses with FETCH_MODEL_COMMAND (D-23).
-  const embedder = await getEmbedder(model, {
-    modelPath,
-    embedder: opts.embedder,
-    loader: opts.loader,
-  });
 
   const upsertMeta = db.prepare(
     `INSERT INTO embeddings_meta (kind, doc_id, vec_rowid, hash, model, dim, source_path, embedded_at, label, snippet)
@@ -407,21 +372,45 @@ export async function embed(
     'SELECT vec_rowid FROM embeddings_meta WHERE kind = ? AND doc_id = ?'
   );
 
-  // Bounded embedder calls and one transaction per chunk. A whole kind in one
-  // call used to mean 5,848 symbol texts in a single ONNX inference for this
-  // repository, which the OS killed for memory; a chunk keeps peak usage flat
-  // and still lets the hash guard resume where a crashed run stopped.
-  console.log(
-    `embedding ${staleDocs.length} docs in ${Math.ceil(staleDocs.length / EMBED_BATCH_SIZE)} batches`
-  );
+  // Bounded embedder calls, one transaction per chunk. Streaming happens at three
+  // levels: kinds are built lazily, symbols arrive in pages, and every page is
+  // embedded in 64-doc chunks. The corpus array the old version built up front no
+  // longer exists, so peak memory is one page plus one chunk.
+  const counts = { entity: 0, symbol: 0, module: 0, doc: 0 };
+  const corpusKeys = new Set<string>();
+  let total = 0;
+  let skipped = 0;
   let embedded = 0;
   let chunksDone = 0;
-  for (const kind of ['entity', 'symbol', 'module', 'doc'] as const) {
-    const all = staleDocs.filter((d) => d.kind === kind);
-    if (all.length === 0) continue;
+  let embedderPromise: Promise<Embedder> | null = null;
+  const getEmbedderLazy = (): Promise<Embedder> =>
+    (embedderPromise ??= getEmbedder(model, {
+      modelPath,
+      embedder: opts.embedder,
+      loader: opts.loader,
+    }));
+
+  const embedDocs = async (kind: SemanticDoc['kind'], docs: SemanticDoc[]): Promise<void> => {
+    counts[kind] += docs.length;
+    total += docs.length;
+    const stale: SemanticDoc[] = [];
+    for (const doc of docs) {
+      corpusKeys.add(`${doc.kind}:${doc.id}`);
+      const existing = byKey.get(`${doc.kind}:${doc.id}`);
+      const nowMismatched =
+        existing && (existing.model !== model || existing.dim !== EMBEDDING_DIM);
+      if (!opts.full && existing && existing.hash === sha256(doc.text) && !nowMismatched) {
+        skipped++;
+        continue;
+      }
+      stale.push(doc);
+    }
+    if (stale.length === 0) return;
+    console.log(`embedding ${stale.length} ${kind} docs`);
+    const embedder = await getEmbedderLazy();
     const table = KIND_TO_TABLE[kind];
-    for (let start = 0; start < all.length; start += EMBED_BATCH_SIZE) {
-      const batch = all.slice(start, start + EMBED_BATCH_SIZE);
+    for (let start = 0; start < stale.length; start += EMBED_BATCH_SIZE) {
+      const batch = stale.slice(start, start + EMBED_BATCH_SIZE);
       const vectors = await embedder.embed(batch.map((d) => d.text));
       const insertVec = db.prepare(`INSERT INTO ${table}(embedding) VALUES (?)`);
       db.transaction(() => {
@@ -449,13 +438,38 @@ export async function embed(
         }
       })();
       chunksDone++;
-      if (chunksDone % 8 === 0) {
-        console.log(`embed: ${embedded}/${staleDocs.length}`);
-      }
+      if (chunksDone % 8 === 0) console.log(`embed: ${embedded} docs`);
     }
-  }
+  };
 
-  result.embedded = embedded;
-  result.skipped = corpus.length - embedded;
-  return result;
+  await embedDocs('entity', entityDocs(db));
+  const SYMBOL_PAGE = 2_000;
+  for (let offset = 0; ; offset += SYMBOL_PAGE) {
+    const page = symbolDocs(db, { limit: SYMBOL_PAGE, offset });
+    if (page.length === 0) break;
+    await embedDocs('symbol', page);
+  }
+  await embedDocs('module', moduleCards(db));
+  await embedDocs('doc', markdownChunks(opts.rootDir));
+
+  // Orphan purge last: the key set is complete only after the streamed corpus has
+  // been visited. Rows whose doc no longer exists lose their vec row too, so a
+  // deleted doc stops consuming KNN k-slots and coverage converges.
+  db.transaction(() => {
+    const del = db.prepare('DELETE FROM embeddings_meta WHERE kind = ? AND doc_id = ?');
+    for (const m of metaRows) {
+      if (corpusKeys.has(`${m.kind}:${m.doc_id}`)) continue;
+      const table = KIND_TO_TABLE[m.kind as SemanticDoc['kind']];
+      if (table) deleteVecRow(db, table, m.vec_rowid);
+      del.run(m.kind, m.doc_id);
+    }
+  })();
+
+  return {
+    embedded,
+    skipped,
+    model,
+    dim: EMBEDDING_DIM,
+    corpusCounts: counts,
+  };
 }

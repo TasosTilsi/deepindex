@@ -36,13 +36,26 @@ export function entityDocs(db: Database.Database): SemanticDoc[] {
 
 /** Symbol docs (D-25/D-27c): name, kind, path, docstring. Docstring may be
  *  '' — comment-thin repos degrade gracefully (KSRC-03). */
-export function symbolDocs(db: Database.Database): SemanticDoc[] {
+export function symbolDocs(
+  db: Database.Database,
+  opts: { limit?: number; offset?: number } = {}
+): SemanticDoc[] {
+  // Paged so the embedder can stream a large repo's symbols instead of holding
+  // every symbol doc in memory at once.
   const rows = db
     .prepare(
       `SELECT s.id, s.name, s.kind, s.docstring, f.path
-       FROM symbols s JOIN files f ON f.id = s.file_id`
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       ORDER BY s.id
+       LIMIT ? OFFSET ?`
     )
-    .all() as { id: number; name: string; kind: string; docstring: string; path: string }[];
+    .all(opts.limit ?? -1, opts.offset ?? 0) as {
+    id: number;
+    name: string;
+    kind: string;
+    docstring: string;
+    path: string;
+  }[];
   // Vendored/generated files (pdf.js bundles, dist output) are real code but
   // pollute every semantic query with generic names; they stay lexically
   // searchable and out of the vector corpus.
