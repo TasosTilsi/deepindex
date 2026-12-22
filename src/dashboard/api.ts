@@ -7,6 +7,7 @@ import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
 import { embedStatus } from '../semantic/embed.js';
 import { getHealth } from '../health.js';
 import { projectFullGraph } from '../graph/projection.js';
+import { isTestPath } from '../graph/analysis.js';
 import {
   architecture,
   findCyclesPage,
@@ -97,9 +98,16 @@ export function apiEntities(db: Database.Database, limit = 200) {
  *  client never receives edges to nodes it cannot draw. Service nodes cover
  *  both detected service files and every file that runs an included query —
  *  otherwise query→file edges would reference nodes the client can't draw. */
-export function apiDataflow(db: Database.Database, limit = 200) {
+export function apiDataflow(
+  db: Database.Database,
+  limit = 200,
+  opts: { includeTests?: boolean } = {}
+) {
+  const includeTests = opts.includeTests !== false;
   const g = projectFullGraph(db);
-  const queries = [...g.queries.entries()].slice(0, limit).map(([id, file]) => ({ id, file }));
+  const allQueries = [...g.queries.entries()];
+  const kept = allQueries.filter(([, file]) => includeTests || !isTestPath(file));
+  const queries = kept.slice(0, limit).map(([id, file]) => ({ id, file }));
   const queryIds = new Set(queries.map((q) => q.id));
   const tables = [...g.tables.entries()]
     .slice(0, limit)
@@ -109,7 +117,12 @@ export function apiDataflow(db: Database.Database, limit = 200) {
     if (!files.has(q.file)) files.set(q.file, '');
   }
   const services = [...files.entries()].slice(0, limit).map(([file, service]) => ({ file, service }));
-  return { tables, queries, services };
+  return {
+    tables,
+    queries,
+    services,
+    hidden: { queries: allQueries.length - kept.length, tables: 0 },
+  };
 }
 
 /** Search across entities. ASYNC (F-1): a mode-bearing request routes to the
@@ -420,7 +433,9 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   }
   if (path === '/api/dataflow') {
     const limit = limitParam(q.get('limit'), 200);
-    return { status: 200, body: apiDataflow(db, limit) };
+    const raw = q.get('includeTests');
+    const includeTests = raw !== 'false' && raw !== '0';
+    return { status: 200, body: apiDataflow(db, limit, { includeTests }) };
   }
   if (path === '/api/commits') {
     const limit = limitParam(q.get('limit'), 50);

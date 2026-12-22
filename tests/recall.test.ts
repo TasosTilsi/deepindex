@@ -96,6 +96,30 @@ describe('recall: golden output on fixtures/sample-repo', () => {
     expect(answer?.signature).toContain('export const ANSWER');
   });
 
+  it('leaves vendored and generated files out unless the path asks for them', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-noise-'));
+    const scratch = makeRefDb();
+    try {
+      const source = addFile(scratch, 'src/thing.ts');
+      addSymbol(scratch, source, 'thing');
+      const vendored = addFile(scratch, 'vendor/thing.min.js');
+      for (let index = 0; index < 10; index++) addSymbol(scratch, vendored, `thing${index}`);
+      const generated = addFile(scratch, 'dist/thing.js');
+      addSymbol(scratch, generated, 'thingCompiled');
+
+      const generic = recall(scratch, dir, 'thing', { budgetTokens: 8000 });
+      const paths = generic.symbols?.map((symbol) => symbol.path) ?? [];
+      expect(paths).toContain('src/thing.ts');
+      expect(paths.some((path) => path.startsWith('vendor/') || path.startsWith('dist/'))).toBe(false);
+
+      const explicit = recall(scratch, dir, 'thing', { path: 'vendor/', budgetTokens: 8000 });
+      expect(explicit.symbols?.every((symbol) => symbol.path.startsWith('vendor/'))).toBe(true);
+    } finally {
+      scratch.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('prefers source files over test files for the symbol section', () => {
     const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-tests-'));
     const scratch = makeRefDb();

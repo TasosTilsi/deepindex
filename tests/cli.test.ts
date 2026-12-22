@@ -85,6 +85,22 @@ describe('cli', { timeout: 30_000 }, () => {
   // warn loudly on stderr (the knowledge-graph layer silently degrades
   // today, which integrators misread) — while still exiting 0 (degradation,
   // not failure).
+  it('index --no-embed skips the embedding step explicitly', async () => {
+    const plain = join(dir, 'noembed-repo');
+    mkdirSync(plain, { recursive: true });
+    writeFileSync(join(plain, 'a.ts'), 'export const a = 1;\n');
+    const r = await run(['index', plain, '--db', join(dir, 'noembed.db'), '--no-embed']);
+    expect(r.code).toBe(0);
+    expect(r.stdout).toContain('embedding skipped (--no-embed)');
+  });
+
+  it('index advertises the embedding switches', async () => {
+    const help = await run(['index', '--help']);
+    expect(help.code).toBe(0);
+    expect(help.stdout).toContain('--no-embed');
+    expect(help.stdout).toContain('--embed');
+  });
+
   it('index on a non-git directory warns on stderr and still exits 0 (DI-07)', async () => {
     const plain = join(dir, 'plain-repo');
     mkdirSync(plain, { recursive: true });

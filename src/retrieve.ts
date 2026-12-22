@@ -3,13 +3,20 @@
 import type Database from 'better-sqlite3';
 import { readFileSync, existsSync } from 'node:fs';
 import { getSymbolByName, getDependents } from './graph/symbol-graph.js';
+import { pathNoiseFactor } from './graph/path-noise.js';
 import type { RetrieveHit, RetrieveSymbol } from './types.js';
 
 export const DEFAULT_TOP_K = 10;
 
 export function tokenize(text: string): string[] {
   if (!text) return [];
-  const lower = text.toLowerCase();
+  // Split camelCase and PascalCase before lowercasing: a path token like
+  // `FileViewer` must match the words "file" and "viewer", which it never did
+  // as the single token `fileviewer`.
+  const separated = text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  const lower = separated.toLowerCase();
   const parts = lower.split(/[^a-z0-9_]+/);
   const seen = new Set<string>();
   const out: string[] = [];
@@ -249,7 +256,10 @@ export function retrieve(
     fileIds.map((fid, i) => {
       const depth = fileDepth.get(fid) ?? 3;
       const proximity = 1 / (1 + depth);
-      const score = 0.6 * (tf[i] ?? 0) + 0.4 * proximity;
+      // Noise penalty: tests and vendored/generated paths still compete, but a
+      // genuinely better source match always outranks them on equal footing.
+      const noise = pathNoiseFactor(filePathById.get(fid) ?? '');
+      const score = (0.6 * (tf[i] ?? 0) + 0.4 * proximity) * noise;
       return {
         fileId: fid,
         score,

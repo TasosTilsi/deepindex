@@ -152,6 +152,37 @@ describe('dashboard api', () => {
     expect(r.symbols[0]).toHaveProperty('name');
   });
 
+  it('apiDataflow hides test-authored SQL unless includeTests is requested', async () => {
+    const insertFile = db.prepare(
+      'INSERT INTO files (path, hash, mtime, size) VALUES (?, ?, 1, 1)'
+    );
+    const srcId = Number(insertFile.run('src/flow-src.ts', 'h-src').lastInsertRowid);
+    const testId = Number(insertFile.run('tests/flow.test.ts', 'h-test').lastInsertRowid);
+    const insertQuery = db.prepare('INSERT INTO sql_queries (query_text, file_id) VALUES (?, ?)');
+    const srcQuery = Number(insertQuery.run('SELECT * FROM flow_users', srcId).lastInsertRowid);
+    const testQuery = Number(insertQuery.run('SELECT * FROM flow_users', testId).lastInsertRowid);
+    const link = db.prepare('INSERT INTO query_tables (query_id, table_name) VALUES (?, ?)');
+    link.run(srcQuery, 'flow_users');
+    link.run(testQuery, 'flow_users');
+    try {
+      const all = apiDataflow(db, 200);
+      expect(all.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(true);
+
+      const clean = apiDataflow(db, 200, { includeTests: false });
+      expect(clean.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(false);
+      expect(clean.queries.some((query) => query.file === 'src/flow-src.ts')).toBe(true);
+      expect(clean.hidden?.queries).toBeGreaterThan(0);
+
+      const routed = await handleApi(db, '/api/dataflow?includeTests=false');
+      expect(routed.status).toBe(200);
+      const body = routed.body as { queries: Array<{ file: string }> };
+      expect(body.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(false);
+    } finally {
+      db.prepare('DELETE FROM sql_queries WHERE id IN (?, ?)').run(srcQuery, testQuery);
+      db.prepare("DELETE FROM files WHERE path IN ('src/flow-src.ts', 'tests/flow.test.ts')").run();
+    }
+  });
+
   it('handleApi routes /api/overview and 404s unknown', async () => {
     const ov = await handleApi(db, '/api/overview');
     expect(ov.status).toBe(200);

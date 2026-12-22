@@ -261,11 +261,19 @@ export function semanticState(
 export async function autoEmbedStep(
   db: Database.Database,
   repoPath: string,
-  opts: { loader?: (m: string) => Promise<Embedder> } = {}
+  opts: { loader?: (m: string) => Promise<Embedder>; mode?: 'auto' | 'force' | 'off' } = {}
 ): Promise<void> {
+  if (opts.mode === 'off') return;
   const state = semanticState(db, repoPath);
   if (state.state === 'lexical-disabled') return; // never opted in: stay quiet
   if (!state.cached) {
+    if (opts.mode === 'force') {
+      warnSemanticOnce(
+        'uncached-forced',
+        'deepindex: --embed needs a cached model — run `deepindex semantic setup` first'
+      );
+      return;
+    }
     warnSemanticOnce(
       'uncached',
       `deepindex: ${state.reason ?? 'semantic is enabled but the model is not cached'}`
@@ -288,6 +296,8 @@ export async function autoEmbedStep(
  *  embeddings_meta forces a full re-embed with a warning (D-21b) — never
  *  silent reuse. Returns early with vec tables untouched when the sqlite-vec
  *  extension is unavailable (SRSR-03 degradation). */
+const EMBED_BATCH_SIZE = 64;
+
 export async function embed(
   db: Database.Database,
   opts: EmbedOptions
@@ -401,8 +411,11 @@ export async function embed(
   // call used to mean 5,848 symbol texts in a single ONNX inference for this
   // repository, which the OS killed for memory; a chunk keeps peak usage flat
   // and still lets the hash guard resume where a crashed run stopped.
-  const EMBED_BATCH_SIZE = 64;
+  console.log(
+    `embedding ${staleDocs.length} docs in ${Math.ceil(staleDocs.length / EMBED_BATCH_SIZE)} batches`
+  );
   let embedded = 0;
+  let chunksDone = 0;
   for (const kind of ['entity', 'symbol', 'module', 'doc'] as const) {
     const all = staleDocs.filter((d) => d.kind === kind);
     if (all.length === 0) continue;
@@ -435,6 +448,10 @@ export async function embed(
           embedded++;
         }
       })();
+      chunksDone++;
+      if (chunksDone % 8 === 0) {
+        console.log(`embed: ${embedded}/${staleDocs.length}`);
+      }
     }
   }
 

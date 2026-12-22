@@ -11,14 +11,9 @@ describe('retrieve', () => {
   describe('tokenize', () => {
     it('lowercases, splits on non-alphanum, dedupes, drops length<=1', () => {
       const t = tokenize('getUser ById_v2 alpha!beta');
-      // getuserbyid is a single token because ById is followed by _v2 (no separator
-      // between ById and _v2 from the perspective of letters; the regex split on
-      // [^a-z0-9_]+ sees ById_v2 as a single contiguous a-z0-9_ string after
-      // lowercasing).
-      // Actually: lowercased = "getuser byid_v2 alpha!beta"
-      // splits on [^a-z0-9_]+ → ["getuser", "byid_v2", "alpha", "beta"]
-      // length>1 + dedupe.
-      expect(t).toEqual(['getuser', 'byid_v2', 'alpha', 'beta']);
+      // camelCase is split first, then the text is lowercased and split on
+      // non-alphanumerics: get User By Id_v2 alpha beta.
+      expect(t).toEqual(['get', 'user', 'by', 'id_v2', 'alpha', 'beta']);
     });
 
     it('empty input -> []', () => {
@@ -155,7 +150,10 @@ describe('retrieve', () => {
         ['authB'],
       ]);
       expect(r[0]!.score).toBeGreaterThan(r[1]!.score);
-      expect(r[1]!.score).toBeCloseTo(0.4, 10);
+      // authB now tokenises to `auth` + `b`, so b.ts is a real lexical match and
+      // scores above pure proximity (0.4) rather than exactly at it.
+      expect(r[1]!.score).toBeGreaterThan(0.4);
+      expect(r[1]!.score).toBeLessThan(1);
       expect(r.map((h) => h.summary)).toEqual(['', '']);
       localDb.close();
       rmSync(dir, { recursive: true, force: true });

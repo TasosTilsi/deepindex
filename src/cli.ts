@@ -125,7 +125,9 @@ program
   .argument('<repo>', 'path to repository root')
   .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
   .option('--rebuild', 'force re-parse, bypass hash cache', false)
-  .action(async (repo: string, opts: { db: string; rebuild: boolean }) => {
+  .option('--embed', 'force semantic embedding this run (needs a cached model)')
+  .option('--no-embed', 'skip semantic embedding for this run')
+  .action(async (repo: string, opts: { db: string; rebuild: boolean; embed?: boolean }) => {
     const repoPath = resolve(repo);
     if (!existsSync(repoPath)) {
       console.error(`deepindex index: repository not found: ${repoPath}`);
@@ -165,8 +167,13 @@ program
       }
       // Auto-embed after index (D-26b): gated on semantic.enabled AND a
       // cached model; never fatal, never downloads (no network here).
+      // --no-embed / --embed make the choice explicit instead of incidental.
+      const embedMode = opts.embed === false ? 'off' : opts.embed === true ? 'force' : 'auto';
+      if (embedMode === 'off') {
+        console.log('deepindex index: embedding skipped (--no-embed)');
+      }
       try {
-        await autoEmbedStep(db, repoPath);
+        await autoEmbedStep(db, repoPath, { mode: embedMode });
       } catch (err) {
         // embedding failure never fails indexing (RSK-4) — but never silent:
         // the detail goes to stderr so embed bugs stay debuggable (REVIEW

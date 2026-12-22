@@ -319,6 +319,18 @@ describe('review-fix W2: orphan purge + mismatch convergence', () => {
     expect(row.snippet).not.toContain('\n');
   });
 
+  it('reports how many docs it is about to embed', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await embed(db, { rootDir: fixtureCopy, embedder: fakeEmbedder() });
+      expect(
+        log.mock.calls.some((call) => /embedding \d+ docs in \d+ batches/.test(String(call[0])))
+      ).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
   it('embeds a large corpus in bounded batches instead of one call per kind', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'deepindex-embed-batch-'));
     const batchDb = initDb(join(dir, 'batch.db'));

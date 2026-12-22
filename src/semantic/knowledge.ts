@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { ignoredDirs } from '../graph/ignore.js';
+import { pathKind } from '../graph/path-noise.js';
 import { readDirSafe } from '../graph/walk.js';
 
 // Knowledge-source corpus builders (D-25/D-27/D-27b/D-27c): pure functions of
@@ -42,13 +43,18 @@ export function symbolDocs(db: Database.Database): SemanticDoc[] {
        FROM symbols s JOIN files f ON f.id = s.file_id`
     )
     .all() as { id: number; name: string; kind: string; docstring: string; path: string }[];
-  return rows.map((r) => ({
-    kind: 'symbol',
-    id: `sym:${r.id}`,
-    label: r.name,
-    text: `${r.name} (${r.kind})\n${r.path}\n${r.docstring ?? ''}`,
-    sourcePath: r.path,
-  }));
+  // Vendored/generated files (pdf.js bundles, dist output) are real code but
+  // pollute every semantic query with generic names; they stay lexically
+  // searchable and out of the vector corpus.
+  return rows
+    .filter((r) => pathKind(r.path) === 'source' || pathKind(r.path) === 'test')
+    .map((r) => ({
+      kind: 'symbol',
+      id: `sym:${r.id}`,
+      label: r.name,
+      text: `${r.name} (${r.kind})\n${r.path}\n${r.docstring ?? ''}`,
+      sourcePath: r.path,
+    }));
 }
 
 /** Module cards (KSRC-01, D-27): per CODE file — exports, distinct
@@ -81,6 +87,7 @@ export function moduleCards(db: Database.Database): SemanticDoc[] {
   const cards: SemanticDoc[] = [];
   for (const file of fileRows) {
     if (file.path.toLowerCase().endsWith('.md')) continue;
+    if (pathKind(file.path) === 'generated' || pathKind(file.path) === 'vendored') continue;
     const lines: string[] = [];
     const exports = getExports.all(file.id) as { name: string; kind: string }[];
     if (exports.length > 0) {

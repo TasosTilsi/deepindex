@@ -18,6 +18,8 @@ export interface DataflowData {
   tables: Table[];
   queries: Query[];
   services: Service[];
+  /** Rows the API withheld (test/fixture SQL) when includeTests=false. */
+  hidden?: { queries: number; tables: number };
 }
 
 const ROW = 18;

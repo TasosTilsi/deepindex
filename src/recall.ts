@@ -13,6 +13,7 @@ import { readTextWithin } from './fs-safe.js';
 import { clampInt, DEFAULT_LIMIT } from './graph/paging.js';
 import { callPath } from './graph/query.js';
 import { impact, isTestPath, testsFor } from './graph/analysis.js';
+import { pathKind } from './graph/path-noise.js';
 import { searchEntities, getRelatedRecursive } from './git/search.js';
 import { retrieve, tokenize } from './retrieve.js';
 import { tokenCost } from './explain.js';
@@ -82,12 +83,20 @@ function matchedSymbols(
     .map((hit) => hit.path)
     .filter((path) => pathPrefix === undefined || path.startsWith(pathPrefix));
   if (ranked.length === 0) return { symbols: [], files: [] };
+  // Vendored/generated matches are only meaningful when the caller asked for
+  // that path explicitly; otherwise they are the pdf.js-bundle problem: 4,753
+  // generic symbols that answer nothing.
+  const candidates = ranked.filter(
+    (path) =>
+      pathPrefix !== undefined ||
+      (pathKind(path) !== 'generated' && pathKind(path) !== 'vendored')
+  );
   // Implementation before tests: a test can outrank its source file, and an
   // agent asking how something works wants the source. `paths.tests` still
   // surfaces the test files for the symbols the task names.
   const paths = [
-    ...ranked.filter((path) => !isTestPath(path)),
-    ...ranked.filter((path) => isTestPath(path)),
+    ...candidates.filter((path) => !isTestPath(path)),
+    ...candidates.filter((path) => isTestPath(path)),
   ].slice(0, MAX_TOP_FILES);
 
   const rows = db
@@ -134,7 +143,17 @@ function matchedSymbols(
     }
     if (!placed) break;
   }
-  return { symbols, files: paths };
+  // A minified file repeats the same identifier; one entry per (name, path)
+  // keeps the answer readable without hiding distinct declarations.
+  const deduped: SymbolDef[] = [];
+  const seenNamePath = new Set<string>();
+  for (const symbol of symbols) {
+    const key = `${symbol.name}\u0000${symbol.path}`;
+    if (seenNamePath.has(key)) continue;
+    seenNamePath.add(key);
+    deduped.push(symbol);
+  }
+  return { symbols: deduped, files: paths };
 }
 
 /** Merge overlapping 0-based row spans per file, then render numbered lines. */

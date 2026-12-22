@@ -4,62 +4,15 @@ import { withProject } from '../util';
 import Neighborhood from '../Neighborhood';
 import { ErDataMap, LayeredDataMap, type DataflowData } from '../DataMap';
 
-/** Test and fixture SQL is most of the raw model (66 of 99 queries on deepindex itself). */
-function isTestFile(file: string): boolean {
-  return /(^|\/)(tests?|__tests__|fixtures?)\//.test(file) || /\.(test|spec)\./i.test(file);
-}
-
-/** The SQL extractor also picks up string literals that only look like table names
- *  (`a`, `HEAD`, `history.ts`). Keep names that can plausibly be SQL identifiers. */
-const RESERVED = new Set([
-  'HEAD',
-  'SELECT',
-  'FROM',
-  'WHERE',
-  'INSERT',
-  'UPDATE',
-  'DELETE',
-  'CREATE',
-  'TABLE',
-  'JOIN',
-  'INTO',
-  'VALUES',
-  'SET',
-  'OF',
-  'ON',
-  'AS',
-  'BY',
-  'FOR',
-  'WITH',
-  'GROUP',
-  'ORDER',
-  'LIMIT',
-  'OFFSET',
-  'UNION',
-  'ALL',
-  'DISTINCT',
-  'CASE',
-  'WHEN',
-  'THEN',
-  'ELSE',
-  'END',
-  'AND',
-  'OR',
-  'NOT',
-  'NULL',
-]);
-
-function isPlausibleTable(name: string): boolean {
-  return /^[A-Za-z_][A-Za-z0-9_]{1,62}$/.test(name) && !RESERVED.has(name.toUpperCase());
-}
-
 function baseName(file: string): string {
   return file.split('/').pop() ?? file;
 }
 
 export default function DataFlow({ qs = '' }: { qs?: string }) {
-  const { data, loading, error } = useApi<DataflowData>(withProject('/api/dataflow', qs));
   const [includeTests, setIncludeTests] = useState(false);
+  const { data, loading, error } = useApi<DataflowData>(
+    withProject(`/api/dataflow?includeTests=${includeTests}`, qs)
+  );
   const [selected, setSelected] = useState<string | null>(null);
   const [search, setSearch] = useState('');
   const [overview, setOverview] = useState<null | 'layered' | 'er'>(null);
@@ -68,18 +21,20 @@ export default function DataFlow({ qs = '' }: { qs?: string }) {
     if (!data) return null;
     const serviceByFile = new Map(data.services.map((s) => [s.file, s.service]));
     const queryById = new Map(data.queries.map((q) => [q.id, q]));
-    const keptQueries = data.queries.filter((q) => includeTests || !isTestFile(q.file));
-    const keptIds = new Set(keptQueries.map((q) => q.id));
     const tables = data.tables
-      .map((table) => ({ table, queryIds: table.queryIds.filter((id) => keptIds.has(id)) }))
-      .filter((entry) => isPlausibleTable(entry.table.name))
+      .map((table) => ({ table, queryIds: table.queryIds }))
       .sort(
         (left, right) =>
           right.queryIds.length - left.queryIds.length ||
           left.table.name.localeCompare(right.table.name)
       );
-    return { tables, queryById, serviceByFile, hiddenQueries: data.queries.length - keptQueries.length };
-  }, [data, includeTests]);
+    return {
+      tables,
+      queryById,
+      serviceByFile,
+      hiddenQueries: data.hidden?.queries ?? 0,
+    };
+  }, [data]);
 
   const visible = (model?.tables ?? []).filter(
     (entry) => search.trim() === '' || entry.table.name.toLowerCase().includes(search.trim().toLowerCase())

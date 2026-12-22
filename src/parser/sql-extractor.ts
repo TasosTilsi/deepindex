@@ -60,13 +60,38 @@ function collectMatches(text: string, patterns: RegExp[]): Set<string> {
   return out;
 }
 
+/** Words that are SQL syntax or prose artefacts, not table names. */
+const TABLE_NAME_STOPWORDS = new Set([
+  'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'FROM', 'JOIN',
+  'INTO', 'VALUES', 'SET', 'WHERE', 'GROUP', 'ORDER', 'LIMIT', 'OFFSET', 'UNION',
+  'ALL', 'DISTINCT', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'AND', 'OR', 'NOT',
+  'NULL', 'IS', 'IN', 'LIKE', 'EXISTS', 'HAVING', 'ON', 'AS', 'BY', 'FOR', 'WITH',
+  'OF', 'HEAD', 'TABLE',
+]);
+
+/**
+ * A table name must be a dotted identifier, at least two characters, and not a
+ * SQL keyword: the regex path otherwise records aliases (`a`), prose words
+ * (`of`) and filenames (`history.ts`) as tables.
+ */
+export function isPlausibleTableName(name: string): boolean {
+  const parts = name.trim().split('.');
+  if (parts.length === 0 || parts.length > 2) return false;
+  return parts.every(
+    (part) =>
+      /^[A-Za-z_][A-Za-z0-9_]*$/.test(part) &&
+      part.length >= 2 &&
+      !TABLE_NAME_STOPWORDS.has(part.toUpperCase())
+  );
+}
+
 /** Extract referenced table/collection names from a block of source text
  *  (SQL, ORM annotations, or MongoDB calls) via the regex path. */
 export function extractTables(text: string): string[] {
   const stripped = stripComments(text);
   return Array.from(
     new Set([...collectMatches(stripped, TABLE_PATTERNS), ...collectMatches(stripped, ORM_PATTERNS)]),
-  );
+  ).filter(isPlausibleTableName);
 }
 
 /** Split a CREATE TABLE column-definition list on top-level commas, respecting
@@ -207,5 +232,7 @@ export function extractSql(text: string): { queries: SqlQuery[] } {
       `[sql-extractor] regex=${extractTables(text).length} formal-used=${usedFormal} merged=${regexTables.size}`,
     );
   }
-  return { queries: [{ text, tables: Array.from(regexTables) }] };
+  return {
+    queries: [{ text, tables: Array.from(regexTables).filter(isPlausibleTableName) }],
+  };
 }

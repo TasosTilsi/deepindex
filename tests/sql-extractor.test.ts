@@ -183,4 +183,17 @@ describe('extractSql coordinator (dual-path)', () => {
     expect(queries).toHaveLength(1);
     expect(queries[0].tables).toEqual([]);
   });
+
+  it('drops SQL-looking strings, aliases and filenames from the table list', () => {
+    // Test/prose SQL produced tables like `a`, `HEAD`, `of`, `history.ts` in the
+    // real-project data-flow view.
+    const { queries } = extractSql(
+      'SELECT a.x FROM a JOIN users u ON 1=1 WHERE of = 1; table="history.ts"'
+    );
+    const tables = queries[0].tables;
+    expect(tables).toContain('users');
+    for (const junk of ['a', 'HEAD', 'of', 'history.ts']) {
+      expect(tables, `${junk} must not be a table`).not.toContain(junk);
+    }
+  });
 });
