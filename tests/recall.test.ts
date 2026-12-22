@@ -96,6 +96,28 @@ describe('recall: golden output on fixtures/sample-repo', () => {
     expect(answer?.signature).toContain('export const ANSWER');
   });
 
+  it('prefers source files over test files for the symbol section', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-tests-'));
+    const scratch = makeRefDb();
+    try {
+      // Six test files outrank the implementation, enough to fill the whole
+      // retrieval window; a recall answer still leads with the source.
+      for (let file = 0; file < 6; file++) {
+        const testFile = addFile(scratch, `tests/thing-${file}.test.ts`);
+        for (let index = 0; index < 30; index++) addSymbol(scratch, testFile, `thing${file}_${index}`);
+      }
+      const source = addFile(scratch, 'src/impl.ts');
+      addSymbol(scratch, source, 'thing');
+
+      const r = recall(scratch, dir, 'thing', { budgetTokens: 8000 });
+      expect(r.symbols?.[0]?.path).toBe('src/impl.ts');
+      expect(r.symbols?.map((symbol) => symbol.path)).toContain('tests/thing-0.test.ts');
+    } finally {
+      scratch.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('spreads the symbol budget across matched files instead of filling it from the first', () => {
     const dir = mkdtempSync(join(tmpdir(), 'deepindex-recall-spread-'));
     const scratch = makeRefDb();

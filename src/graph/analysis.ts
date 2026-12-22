@@ -41,7 +41,7 @@ function stripFinalExtension(name: string): string {
 }
 
 /** A file is a test by the conventions the index already recognises. */
-function isTestPath(path: string): boolean {
+export function isTestPath(path: string): boolean {
   const lower = path.toLowerCase();
   const parts = lower.split('/');
   if (parts.some((part) => part === 'tests' || part === '__tests__')) return true;

@@ -12,7 +12,7 @@ import { basename } from 'node:path';
 import { readTextWithin } from './fs-safe.js';
 import { clampInt, DEFAULT_LIMIT } from './graph/paging.js';
 import { callPath } from './graph/query.js';
-import { impact, testsFor } from './graph/analysis.js';
+import { impact, isTestPath, testsFor } from './graph/analysis.js';
 import { searchEntities, getRelatedRecursive } from './git/search.js';
 import { retrieve, tokenize } from './retrieve.js';
 import { tokenCost } from './explain.js';
@@ -41,6 +41,8 @@ export interface RecallOptions {
 const DEFAULT_BUDGET_TOKENS = 4_000;
 const MAX_BUDGET_TOKENS = 20_000;
 const MAX_TOP_FILES = 5;
+/** Retrieval candidates, wider than the matched set so source files can be found. */
+const RETRIEVAL_TOP_K = 10;
 /** Declarations a recall answer carries; the hook nudge reports the same bound. */
 export const MAX_SYMBOLS = 12;
 const MAX_CALL_PATHS = 3;
@@ -75,11 +77,18 @@ function matchedSymbols(
   task: string,
   pathPrefix?: string
 ): { symbols: SymbolDef[]; files: string[] } {
-  const hits = retrieve(db, task, { topK: MAX_TOP_FILES, repoPath });
-  const paths = hits
+  const hits = retrieve(db, task, { topK: RETRIEVAL_TOP_K, repoPath });
+  const ranked = hits
     .map((hit) => hit.path)
     .filter((path) => pathPrefix === undefined || path.startsWith(pathPrefix));
-  if (paths.length === 0) return { symbols: [], files: [] };
+  if (ranked.length === 0) return { symbols: [], files: [] };
+  // Implementation before tests: a test can outrank its source file, and an
+  // agent asking how something works wants the source. `paths.tests` still
+  // surfaces the test files for the symbols the task names.
+  const paths = [
+    ...ranked.filter((path) => !isTestPath(path)),
+    ...ranked.filter((path) => isTestPath(path)),
+  ].slice(0, MAX_TOP_FILES);
 
   const rows = db
     .prepare(
