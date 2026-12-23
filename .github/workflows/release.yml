@@ -148,7 +148,11 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match package.json version $PACKAGE_VERSION"
             exit 1
           fi
-          curl -fsSL https://registry.npmjs.org/deepindex | grep -qE "\"$VERSION\"[[:space:]]*:"
+          # Fetch the packument to a file first: `curl | grep -q` makes grep exit on the first
+          # match, curl then gets SIGPIPE, and `set -o pipefail` reports the pipeline as failed
+          # even though the version was published. (Observed on v0.4.0.)
+          curl -fsSL https://registry.npmjs.org/deepindex -o /tmp/packument.json
+          grep -qE "\"$VERSION\"[[:space:]]*:" /tmp/packument.json
           awk -v v="$VERSION" '
             $0 ~ "^## \\["v"\\]" { inside=1; next }
             inside && /^## \[/ { exit }
