@@ -2,9 +2,48 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Non-publishing check: proves the npm Trusted Publisher for this repository is configured
+  # before a tag exists. Run it after changing npm package settings. workflow_dispatch works on
+  # any branch that has this file, so it can be exercised on the release branch before merge.
+  workflow_dispatch:
 
 jobs:
+  preflight:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # mint the OIDC token npm's exchange endpoint expects
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Is a Trusted Publisher configured for this package?
+        # npm's own exchange call: POST /-/npm/v1/oidc/token/exchange/package/<name> with the
+        # GitHub OIDC token as the registry auth token. 404 "package not found" means npm has no
+        # trusted publisher for the package, which is the exact failure that broke every historic
+        # release run. This job publishes nothing.
+        run: |
+          set -euo pipefail
+          PACKAGE=$(node -p "require('./package.json').name")
+          JWT=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" | jq -r .value)
+          if [ -z "$JWT" ] || [ "$JWT" = "null" ]; then
+            echo "::error::GitHub did not mint an OIDC token; check the workflow permissions (id-token: write)."
+            exit 1
+          fi
+          STATUS=$(curl -sS -o /tmp/exchange.json -w '%{http_code}' -X POST \
+            -H "//registry.npmjs.org/:_authToken: $JWT" \
+            "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/$PACKAGE")
+          echo "package: $PACKAGE"
+          echo "exchange HTTP status: $STATUS"
+          cat /tmp/exchange.json || true
+          if [ "$STATUS" != "200" ]; then
+            echo "::error::npm refused the OIDC exchange (HTTP $STATUS). Configure the Trusted Publisher at https://www.npmjs.com/package/$PACKAGE/access: provider GitHub Actions, owner TasosTilsi, repository deepindex, workflow release.yml, environment empty."
+            exit 1
+          fi
+          echo "Trusted Publisher is configured; a tag push can publish."
+
   verify:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -27,6 +66,7 @@ jobs:
         run: pnpm --dir dashboard build
 
   publish:
+    if: github.event_name == 'push'
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -63,7 +103,13 @@ jobs:
         # One real publish. This step is ALLOWED to fail the job: a release that never
         # reached the registry must not look shipped, and the previous two-attempt
         # diagnostic form ended in `true`, which could never fail.
-        run: npm publish
+        # `unset NODE_AUTH_TOKEN`: setup-node exports a placeholder token when no secret is
+        # supplied, and npm can prefer it over the OIDC exchange. The empty-userconfig sed above
+        # handles the file; this removes the environment copy of the same placeholder.
+        # `--provenance`: make the attestation explicit instead of relying on a default.
+        run: |
+          unset NODE_AUTH_TOKEN
+          npm publish --provenance
       - name: Publish diagnostics (only when the publish above failed)
         if: failure()
         run: |
@@ -77,6 +123,7 @@ jobs:
           echo "=== auth-related lines from the npm debug log:"
           grep -ihE "oidc|id.?token|eneedauth|need auth|trusted" /home/runner/.npm/_logs/*-debug-0.log 2>/dev/null | cut -c1-160 | head -40 || true
   release:
+    if: github.event_name == 'push'
     needs: publish
     runs-on: ubuntu-latest
     permissions:
