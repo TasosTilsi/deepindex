@@ -30,8 +30,9 @@ jobs:
             echo "::error::GitHub did not mint an OIDC token; check the workflow permissions (id-token: write)."
             exit 1
           fi
+          # npm passes this as a registry auth token, which reaches the wire as a bearer token.
           STATUS=$(curl -sS -o /tmp/exchange.json -w '%{http_code}' -X POST \
-            -H "//registry.npmjs.org/:_authToken: $JWT" \
+            -H "Authorization: Bearer $JWT" \
             "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/$PACKAGE")
           echo "package: $PACKAGE"
           echo "exchange HTTP status: $STATUS"
