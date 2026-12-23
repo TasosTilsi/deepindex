@@ -66,6 +66,7 @@
     ".tree-sitter/*.wasm",
     "dashboard/dist",
     "docs",
+    "!docs/archive/**",
     "CHANGELOG.md",
     "README.md",
     "LICENSE"

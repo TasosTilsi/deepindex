@@ -29,8 +29,10 @@ wins and the other is a bug.
 
 ## Maintenance rules
 
-1. **Every user-visible change gets a `CHANGELOG.md` entry in the same PR**, under `[Unreleased]`;
-   when a version ships, that section is renamed and dated and a new `[Unreleased]` is opened.
+1. **Every user-visible change gets a `CHANGELOG.md` entry in the same PR**, under `[Unreleased]`.
+   At release time that section is renamed and dated, a new `[Unreleased]` is opened, and
+   `package.json` version is bumped in the same PR; the tag must match it. Nothing rewrites these
+   files automatically — the checklist is in [release/README.md](release/README.md).
 2. **A release gets a record under `docs/release/`** when it ships: gate results, measurements and
    the review closure. Link it from the PR description, not from a second list.
 3. **A decision that will outlive one release gets an ADR.** Update an ADR's status when a later

@@ -133,13 +133,32 @@ jobs:
     permissions:
       contents: write   # gh release create, and nothing else
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: GitHub release from the tag
         # Gate on THIS version as a key of the registry's versions map. The whole packument was
         # searched before, so the literal `"0.3.4"` kept matching forever once 0.3.4 shipped, and
         # a release was cut even when its own publish had failed.
+        # The release notes are the CHANGELOG section for this version, so the changelog stays the
+        # one place release notes are written; `--generate-notes` is only the fallback.
         run: |
+          set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          if [ "$VERSION" != "$PACKAGE_VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $PACKAGE_VERSION"
+            exit 1
+          fi
           curl -fsSL https://registry.npmjs.org/deepindex | grep -qE "\"$VERSION\"[[:space:]]*:"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\["v"\\]" { inside=1; next }
+            inside && /^## \[/ { exit }
+            inside { print }
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ -s /tmp/release-notes.md ]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file /tmp/release-notes.md
+          else
+            echo "::warning::no CHANGELOG section for $VERSION; falling back to generated notes"
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

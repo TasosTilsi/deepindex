@@ -17,5 +17,19 @@ is the one in [../../CHANGELOG.md](../../CHANGELOG.md); this directory does not 
 Superseded material moved to [../archive/](../archive/): the 0.4.0 follow-up plan and the red/green
 evidence transcript.
 
-**For the next release:** add `docs/release/<version>/` (or `<version>-*.md` alongside these),
-link it from the PR description, and keep the summary in `CHANGELOG.md` only.
+## Release checklist
+
+1. **Version:** bump `package.json` (`version`) in the release PR. The plugin manifest, `.mcp.json`
+   pins, hook commands and skill command follow it; `tests/plugin.test.ts` fails on drift. There is
+   no separate version file.
+2. **Changelog:** move the `[Unreleased]` entries into a new `## [x.y.z] — YYYY-MM-DD` section and
+   leave `[Unreleased]` empty at the top; add the compare link at the bottom. The date is the
+   publish date.
+3. **Merge, then tag:** `git tag -a vx.y.z -m "deepindex x.y.z" && git push origin vx.y.z`. The tag
+   must equal `package.json` exactly; the `release` job refuses a mismatch.
+4. **CI publishes and releases:** the `Release` workflow verifies the tag, publishes with
+   provenance, then creates the GitHub release whose body is that changelog section (falling back
+   to generated notes only if the section is missing). Nothing rewrites the changelog or the
+   version automatically, so a release is always the content that was reviewed.
+5. **Evidence:** add the release record under `docs/release/` (gate results, measurements, review
+   closure) and link it from the PR description.
