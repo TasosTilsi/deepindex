@@ -109,13 +109,14 @@ claude plugin install deepindex@deepindex
 
 ## Documentation
 
+- **[Documentation index](docs/README.md)** — start here: what each document answers and the rules that keep them current.
 - **[Usage](docs/USAGE.md)** — full CLI reference, harness integration, dashboard, exit codes & preconditions.
-- **[Known issues](docs/ISSUES.md)** — upstream findings, fixes, and their evidence record.
-- **[Design](docs/DESIGN.md)** — architecture, data model, retrieval, repair, phases.
-- **[ADRs](docs/adr/)** — architecture decision records.
-- **[Release notes](CHANGELOG.md)** — what changed in each version.
-- **[Release records](docs/release/)** — verification runs, the review closure and the 0.4.1 backlog ledger.
-- **[Design plans and specs](docs/superpowers/)** — the reference-graph design and the implementation plans it came from.
+- **[Design](docs/DESIGN.md)** — architecture, data model, retrieval, repair.
+- **[Known issues](docs/ISSUES.md)** — accepted limitations today, and where to report new ones.
+- **[ADRs](docs/adr/)** — architecture decision records, with superseded decisions marked.
+- **[Release notes](CHANGELOG.md)** — the one place for user-visible changes per version.
+- **[Release records](docs/release/)** — gate results, measurements and the review closure behind a release.
+- **[Archive](docs/archive/)** — historical plans, specs and issue ledgers; not current documentation.
 
 ---
 

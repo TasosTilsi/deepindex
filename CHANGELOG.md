@@ -377,7 +377,7 @@ endpoints — stays backward compatible. New fields and surfaces are additive.
 
 These were considered and are not in this release; the review backlog that *was* deferred is
 closed in 0.4.0 (see "Post-review backlog closed in 0.4.0" below and
-`docs/release/0.4.1-backlog.md`):
+`docs/release/0.4.0-review-backlog.md`):
 
 - A live Jira/GitHub requirements pull with its credential model. Requirements sync from a
   committed export is supported; the network pull is not.

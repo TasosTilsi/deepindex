@@ -1,6 +1,6 @@
 # ADR-008: Semantic Search Deferred (Optional Enhancement)
 
-- **Status:** Accepted
+- **Status:** Superseded by [ADR-0010](0010-semantic-retrieval.md) (semantic search shipped in 0.4.0)
 - **Date:** 2026-08-11
 
 ## Context

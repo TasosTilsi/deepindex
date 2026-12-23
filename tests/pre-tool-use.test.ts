@@ -1,4 +1,4 @@
-// 0.4.0 advisory PreToolUse gate (design: docs/superpowers/specs/
+// 0.4.0 advisory PreToolUse gate (design: docs/archive/superpowers/specs/
 // 2026-12-21-recall-surface-gate-plugin-design.md).
 //
 // The gate may only ever ADD context. Every case here asserts two things a

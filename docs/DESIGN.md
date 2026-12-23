@@ -1,5 +1,9 @@
 # DeepIndex Design
 
+Status: current for **0.4.0**. Where this document and the code disagree, the code wins and the
+disagreement is a bug; the gate that verifies the current claims is
+[release/v0.4.0-verification.md](release/v0.4.0-verification.md).
+
 ## Overview
 
 DeepIndex is a **context engineering framework** for AI coding harnesses. It turns a repository into a persistent, queryable, self-repairing knowledge store. The core idea: **deterministic-first, LLM-optional** — all indexing and retrieval works without an LLM; LLM is configurable enrichment only.

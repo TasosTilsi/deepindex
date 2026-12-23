@@ -327,7 +327,7 @@ Method: token counts are bytes/4 (ASCII-dominant source heuristic — not a mode
 
 Caveats — read before quoting these numbers:
 
-- The sample queries follow the recommended phrasing (concept + identifier/path term — see [Retrieval tips](#retrieval-tips)). Cross-vocabulary phrasing is weaker lexically: the on-record A/B measured 3/5 precision on a 7-file Java demo (`docs/ISSUES.md` DI-08); near-synonym phrasing needs semantic mode.
+- The sample queries follow the recommended phrasing (concept + identifier/path term — see [Retrieval tips](#retrieval-tips)). Cross-vocabulary phrasing is weaker lexically: the on-record A/B measured 3/5 precision on a 7-file Java demo ([archive/ISSUES-0.3.x-history.md](archive/ISSUES-0.3.x-history.md), DI-08); near-synonym phrasing needs semantic mode.
 - Savings are only useful if the retrieval is relevant: hits were 7–10 files/query here; a total miss returns nothing and the agent falls back to grep — which then costs MORE overall.
 - Single-repo sample (~170 files). Whether the gap widens on larger repos is plausible but unmeasured — needs-a-run on a bigger codebase before claiming it.
 
