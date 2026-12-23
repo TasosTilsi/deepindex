@@ -8,12 +8,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 Entries reference the issue that drove the change. Every measured number in this file comes
 from a recorded run in the repository named in the entry; nothing is estimated.
 
+## [Unreleased]
+
+Nothing yet. Add entries here as they land; move them under a released version when it ships.
+
 ## [0.4.0] — 2026-12-23
 
 Reference graph & code intelligence. The schema reaches **v12**: raw symbol occurrences,
 resolved references/calls, SimHash fingerprints, scope/import bindings, and per-symbol source
-columns; new CLI verbs, six MCP tools, dashboard endpoints and an Architecture view expose
-them. Semantic search is now the default: install enables it and fetches the pinned model on a
+columns; new CLI verbs, seven MCP tools (one listed by default), dashboard endpoints and an
+Architecture view expose them. Semantic search is now the default: install enables it and fetches the pinned model on a
 terminal, while pipes stay network-free and every command degrades to lexical. The
 `embed --fetch-model` and `search --mode` flags are removed in favor of `deepindex semantic
 setup` and hybrid-by-default search. No-change git sync and incremental builds are
@@ -369,13 +373,17 @@ endpoints — stays backward compatible. New fields and surfaces are additive.
   previous behaviour was 0.0 for such a repository, and 0.99 in the presence of a hundred
   external imports and one genuine break.
 
-### Deferred
+### Out of scope for 0.4.0
 
-Recorded in the issues rather than half-shipped: the live Jira/GitHub pull and its credential
-model (#7), a `--from-playwright` parser (#4), full `.gitignore` semantics for the index walk
-(#10), Kotlin/Scala import resolution and workspace path aliases (#5, #16), a manual publish
-fallback if trusted publishing fails again (#11), Linear/Azure DevOps adapters (#7), and the
-intermittent `repair.test.ts` rebuild flake (#18).
+These were considered and are not in this release; the review backlog that *was* deferred is
+closed in 0.4.0 (see "Post-review backlog closed in 0.4.0" below and
+`docs/release/0.4.1-backlog.md`):
+
+- A live Jira/GitHub requirements pull with its credential model. Requirements sync from a
+  committed export is supported; the network pull is not.
+- A `--from-playwright` signal parser. `signal` accepts vitest, eslint and junit reports.
+- Linear and Azure DevOps requirements adapters.
+- Workspace path aliases beyond the shipped Java/Maven, TypeScript and Go resolution.
 
 ### Post-review backlog closed in 0.4.0
 
@@ -547,6 +555,7 @@ test-first (`docs/ISSUES.md`, DI-01…DI-09 and N-01).
 - Local-only inference with an explicit `--fetch-model` opt-in as the single network path,
   and a lexical fallback whenever the vector layer is unavailable.
 
+[Unreleased]: https://github.com/TasosTilsi/deepindex/compare/v0.4.0...HEAD
 [0.4.0]: https://github.com/TasosTilsi/deepindex/compare/v0.3.5...v0.4.0
 [0.3.5]: https://github.com/TasosTilsi/deepindex/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/TasosTilsi/deepindex/compare/v0.3.3...v0.3.4
