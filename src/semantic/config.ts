@@ -1,11 +1,10 @@
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readToml, tomlSection } from '../toml.js';
 import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
 
-// [semantic] / [hooks] config sections in .deepindex.toml — same
-// regex-per-section pattern as loadConfig in health.ts (R5). Unknown values
-// fall back to defaults without throwing (CONTEXT: config key naming edge
-// cases; v0.4.0: semantic is on by default, an explicit `enabled = false`
-// keeps the lexical-only posture).
+// [semantic] / [hooks] config sections in .deepindex.toml (section extraction via src/toml.ts).
+// Unknown values fall back to defaults without throwing (v0.4.0: semantic is on by default,
+// an explicit `enabled = false` keeps the lexical-only posture).
 
 export interface SemanticConfig {
   enabled: boolean;
@@ -38,17 +37,8 @@ function isInside(root: string, target: string): boolean {
 }
 
 export function loadSemanticConfig(repoPath: string): SemanticConfig {
-  const tomlPath = join(repoPath, '.deepindex.toml');
-  if (!existsSync(tomlPath)) return { ...DEFAULT_SEMANTIC_CONFIG };
-  let text: string;
-  try {
-    text = readFileSync(tomlPath, 'utf8');
-  } catch {
-    return { ...DEFAULT_SEMANTIC_CONFIG };
-  }
-  const sectionMatch = text.match(/\[semantic\]([\s\S]*?)(?=\n\[|$)/);
-  if (!sectionMatch) return { ...DEFAULT_SEMANTIC_CONFIG };
-  const block = sectionMatch[1] ?? '';
+  const block = tomlSection(readToml(repoPath), 'semantic');
+  if (block === null) return { ...DEFAULT_SEMANTIC_CONFIG };
   const enabledMatch = block.match(/enabled\s*=\s*(true|false)/);
   const modelMatch = block.match(/model\s*=\s*(minilm|bge)/);
   // Quoted first: a path may contain spaces and a bare form may carry a comment.
@@ -152,17 +142,8 @@ export function updateSemanticConfig(repoRoot: string, patch: SemanticConfigPatc
 
 /** [hooks] section: `session_budget_ms = <int>` (D-26c, default 10000). */
 export function loadHooksConfig(repoPath: string): HooksConfig {
-  const tomlPath = join(repoPath, '.deepindex.toml');
-  if (!existsSync(tomlPath)) return { ...DEFAULT_HOOKS_CONFIG };
-  let text: string;
-  try {
-    text = readFileSync(tomlPath, 'utf8');
-  } catch {
-    return { ...DEFAULT_HOOKS_CONFIG };
-  }
-  const sectionMatch = text.match(/\[hooks\]([\s\S]*?)(?=\n\[|$)/);
-  if (!sectionMatch) return { ...DEFAULT_HOOKS_CONFIG };
-  const block = sectionMatch[1] ?? '';
+  const block = tomlSection(readToml(repoPath), 'hooks');
+  if (block === null) return { ...DEFAULT_HOOKS_CONFIG };
   const budgetMatch = block.match(/session_budget_ms\s*=\s*(\d+)/);
   if (!budgetMatch) return { ...DEFAULT_HOOKS_CONFIG };
   const n = Number.parseInt(budgetMatch[1] ?? '', 10);

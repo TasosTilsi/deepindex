@@ -15,6 +15,8 @@ export const NESTED_TYPE_KINDS: ReadonlySet<string> = new Set([
   'record',
   /** Rust `impl` blocks contain methods outside the struct's own span. */
   'impl',
+  /** TypeScript `namespace`/`module`: members are direct members of the container. */
+  'namespace',
 ]);
 
 /**

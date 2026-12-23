@@ -226,15 +226,24 @@ function resolveNestedMethod(
       'f.path = ? AND s.name = ? AND s.start_line >= ? AND s.end_line <= ? AND s.id != ?',
       [type.path, methodName, type.startLine, type.endLine, type.id]
     ).filter((method) => isWithinSpan(method, type));
-    // A type nested inside this one owns its members: `Outer.run` must not claim
-    // `Inner.run` just because Inner sits inside Outer's span.
-    const nestedTypes = selectSymbols(
-      db,
-      `f.path = ? AND s.kind IN (${placeholders}) AND s.id != ?`,
-      [type.path, ...nestedKinds, type.id]
-    ).filter((other) => isWithinSpan(other, type));
+    // A method is a direct member of `type` only when no other stored symbol strictly
+    // contains it inside the type. That covers a declared nested type (`Inner.run`), a
+    // class expression (`x = class Inner {…}`, now its own symbol) and a Java anonymous
+    // class, whose methods sit inside the enclosing method's span.
+    const containers = selectSymbols(db, 'f.path = ? AND s.id != ?', [type.path, type.id]).filter(
+      (other) => isWithinSpan(other, type)
+    );
     for (const method of methods) {
-      if (nestedTypes.some((other) => isWithinSpan(method, other))) continue;
+      const owned = containers.some(
+        (other) =>
+          other.id !== method.id &&
+          isWithinSpan(method, other) &&
+          (other.startLine < method.startLine ||
+            (other.startLine === method.startLine && (other.startCol ?? 0) < (method.startCol ?? 0)) ||
+            other.endLine > method.endLine ||
+            (other.endLine === method.endLine && (other.endCol ?? 0) > (method.endCol ?? 0)))
+      );
+      if (owned) continue;
       candidates.set(method.id, method);
     }
   }

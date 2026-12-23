@@ -8,6 +8,8 @@ export type NormalizedKind =
   | 'const'
   /** Rust `impl` block: a member container, but not a type a receiver can name. */
   | 'impl'
+  /** TypeScript `namespace`/`module`: a member container. */
+  | 'namespace'
   | 'unknown';
 
 /**
@@ -126,6 +128,13 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
       'class_declaration': 'class',
       // Abstract classes declare a type whose methods are still real symbols.
       'abstract_class_declaration': 'class',
+      // A class *expression* (`x = class Inner {...}`) is a real container: without it,
+      // `Outer.method` could claim a member of an inner class the outer class only holds.
+      'class': 'class',
+      // `namespace N {...}` / `module M {...}` are containers; indexing them lets
+      // `N.f` resolve instead of dropping the qualifier on the floor.
+      'internal_module': 'namespace',
+      'module': 'namespace',
       'function_declaration': 'method',
       // Methods, including constructors, are `method_definition` in the TS grammar.
       'method_definition': 'method',
@@ -153,6 +162,8 @@ export const LANGUAGE_CONFIGS: Record<string, LanguageConfig> = {
     extensions: ['.js', '.jsx', '.mjs', '.cjs'],
     nodeMap: {
       'class_declaration': 'class',
+      // Class expressions are containers too (see the TypeScript config).
+      'class': 'class',
       'function_declaration': 'method',
       // Methods, including constructors, are `method_definition` in the JS grammar too.
       'method_definition': 'method',

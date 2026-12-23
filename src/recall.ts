@@ -72,6 +72,8 @@ interface SymbolRow {
   kind: string;
   start_line: number;
   end_line: number;
+  start_col: number;
+  end_col: number;
   path: string;
 }
 
@@ -111,7 +113,7 @@ function matchedSymbols(
 
   const rows = db
     .prepare(
-      `SELECT s.id, s.name, s.kind, s.start_line, s.end_line, f.path
+      `SELECT s.id, s.name, s.kind, s.start_line, s.end_line, s.start_col, s.end_col, f.path
          FROM symbols s
          JOIN files f ON f.id = s.file_id
         WHERE f.path IN (${paths.map(() => '?').join(',')})
@@ -147,6 +149,8 @@ function matchedSymbols(
         path: row.path,
         startLine: row.start_line,
         endLine: row.end_line,
+        startCol: row.start_col,
+        endCol: row.end_col,
         exported: true,
       });
       if (symbols.length >= MAX_SYMBOLS) break;
@@ -572,7 +576,7 @@ async function semanticBoost(
     if (symbolIds.length === 0) return { symbols: [], paths: [...new Set(paths)] };
     const rows = db
       .prepare(
-        `SELECT s.id, s.name, s.kind, s.start_line, s.end_line, f.path
+        `SELECT s.id, s.name, s.kind, s.start_line, s.end_line, s.start_col, s.end_col, f.path
            FROM symbols s JOIN files f ON f.id = s.file_id
           WHERE s.id IN (${symbolIds.map(() => '?').join(',')})`
       )
@@ -582,6 +586,8 @@ async function semanticBoost(
       kind: string;
       start_line: number;
       end_line: number;
+      start_col: number;
+      end_col: number;
       path: string;
     }>;
     const byId = new Map(rows.map((row) => [row.id, row]));
@@ -596,6 +602,8 @@ async function semanticBoost(
         path: row.path,
         startLine: row.start_line,
         endLine: row.end_line,
+        startCol: row.start_col,
+        endCol: row.end_col,
         exported: true,
       });
     }

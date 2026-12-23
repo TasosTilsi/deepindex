@@ -3,6 +3,7 @@
 // last_indexed_sha cursor (D-13).
 
 import type Database from 'better-sqlite3';
+import { sanitizeDiff } from './sanitize.js';
 import {
   fetchCommitDetails,
   git,
@@ -65,7 +66,10 @@ function upsertCommit(db: Database.Database, c: CommitRecord): void {
        deletions=excluded.deletions, parent_sha=excluded.parent_sha, commit_type=excluded.commit_type`
   ).run(
     c.sha,
-    c.message,
+    // The message is repository input and this row is served by /api/commits; the
+    // derived entity is sanitized separately, and leaving the raw copy here kept the
+    // secret one query away.
+    sanitizeDiff(c.message),
     c.author,
     c.authorDate,
     c.committerDate,

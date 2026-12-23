@@ -37,10 +37,6 @@ import {
   recallSchema,
 } from './tools.js';
 
-export interface McpServeOptions {
-  dbPath?: string;
-}
-
 const DEFAULT_DB = '.deepindex.db';
 
 /**

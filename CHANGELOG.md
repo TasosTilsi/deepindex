@@ -377,6 +377,27 @@ model (#7), a `--from-playwright` parser (#4), full `.gitignore` semantics for t
 fallback if trusted publishing fails again (#11), Linear/Azure DevOps adapters (#7), and the
 intermittent `repair.test.ts` rebuild flake (#18).
 
+### Post-review backlog closed in 0.4.0
+
+- **Deleted `hook post-tool-use`**, its `--tool` option, the module and its barrel export. The
+  design spec had retired it for one release; it is gone now. The installer still strips a
+  legacy `PostToolUse` entry from settings written by older versions.
+- **`sql-parser-cst` dependency removed.** Measured over 18 real statements, the CST path added
+  only quoted identifiers (CREATE/INSERT/DELETE) and `UPDATE ONLY`; the regex path now covers
+  all five (`QUOTED_TABLE_PATTERNS`), a re-run adds nothing, so the dependency and its walk are
+  gone.
+- **Containers are indexed:** TypeScript `namespace`/`module` (`N.f` resolves) and class
+  expressions; `Class.method` now rejects a method owned by any nested symbol, which closes
+  nested types, class expressions and Java anonymous classes.
+- **`commits.message` is sanitized at storage**, so `/api/commits` cannot serve what the entity
+  path already redacts.
+- **Dead public kinds removed** (`ReferenceKind 'decorator'`, `CycleReport.kind: 'call'`), and
+  three zero-reference exports (`McpServeOptions`, `AtomicRequirement`, `DEFAULT_MODEL_KEY`).
+- **`SymbolDef.startCol`/`endCol` are required**; the four hand-rolled TOML section readers
+  collapse into `src/toml.ts`; `withProject` uses `URL`/`URLSearchParams`; the five inline
+  numeric option parsers in `src/cli.ts` route through `parseOptionOrError`; `BuildOptions`
+  gains a `parsePool` test seam with a worker-crash test.
+
 ### Review fixes before release
 
 - **Security.** Every git invocation pins `-c core.fsmonitor=`: a repository-configured

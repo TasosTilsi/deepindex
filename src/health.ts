@@ -2,10 +2,10 @@
 // No CLI, no env reads, no module-level singletons. Pure functions of `db` and
 // optional config.
 
-import { readFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+
 import type Database from 'better-sqlite3';
 import { clamp01 } from './fingerprint.js';
+import { readToml, tomlSection } from './toml.js';
 import type { HealthConfig, HealthDims, HealthReport, HealthIssue, IssueGroup } from './types.js';
 
 export const DEFAULT_HEALTH_CONFIG: HealthConfig = { repairBelow: 80 };
@@ -114,17 +114,8 @@ export function getSignals(db: Database.Database): Record<string, number> {
 }
 
 export function loadConfig(repoPath: string): HealthConfig {
-  const tomlPath = join(repoPath, '.deepindex.toml');
-  if (!existsSync(tomlPath)) return { ...DEFAULT_HEALTH_CONFIG };
-  let text: string;
-  try {
-    text = readFileSync(tomlPath, 'utf8');
-  } catch {
-    return { ...DEFAULT_HEALTH_CONFIG };
-  }
-  const sectionMatch = text.match(/\[health\]([\s\S]*?)(?=\n\[|$)/);
-  if (!sectionMatch) return { ...DEFAULT_HEALTH_CONFIG };
-  const block = sectionMatch[1] ?? '';
+  const block = tomlSection(readToml(repoPath), 'health');
+  if (block === null) return { ...DEFAULT_HEALTH_CONFIG };
   const valueMatch = block.match(/repair_below\s*=\s*(\d+)/);
   if (!valueMatch) return { ...DEFAULT_HEALTH_CONFIG };
   // The regex above guarantees digits, but the contract says we throw on

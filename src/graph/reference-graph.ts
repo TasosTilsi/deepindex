@@ -621,7 +621,6 @@ function kindCompatibleForExact(referenceKind: string, symbolKind: string): bool
       return symbolKind === 'interface' || symbolKind === 'class' || symbolKind === 'unknown';
     case 'reference':
     case 'type':
-    case 'decorator':
       return true;
     default:
       return true;

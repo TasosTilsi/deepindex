@@ -19,7 +19,7 @@ import { runImpact } from './commands/impact.js';
 import { runExplain } from './commands/explain.js';
 import { runHistory } from './commands/history.js';
 import { runAnalyze } from './commands/analyze.js';
-import type { CommandResult } from './commands/result.js';
+import { parseOptionOrError, type CommandResult } from './commands/result.js';
 import { repair } from './repair.js';
 import { createWatcher } from './watcher.js';
 import { serve } from './serve.js';
@@ -67,7 +67,6 @@ import {
 import { registerProject } from './registry.js';
 import { sessionStart } from './hooks/session-start.js';
 import { userPromptSubmit } from './hooks/user-prompt-submit.js';
-import { postToolUse } from './hooks/post-tool-use.js';
 import { preToolUse } from './hooks/pre-tool-use.js';
 import { sessionEnd } from './hooks/session-end.js';
 import { readHookPayload } from './hooks/payload.js';
@@ -114,6 +113,16 @@ function emitCommandResult(result: CommandResult): void {
   process.exitCode = result.exitCode;
 }
 
+/** Parse an integer CLI option through the shared parser, exiting 2 on failure. */
+function intOption(verb: string, flag: string, raw: string, min: number): number {
+  const parsed = parseOptionOrError(verb, flag, raw, min);
+  if (!parsed.ok) {
+    console.error(parsed.result.error);
+    process.exit(2);
+  }
+  return parsed.value as number;
+}
+
 program
   .name('deepindex')
   .description('DeepIndex — self-healing context engineering framework')
@@ -143,8 +152,8 @@ program
     try {
       let jobs = Math.min(4, Math.max(1, cpus().length - 1));
       if (opts.jobs !== undefined) {
-        jobs = Number.parseInt(opts.jobs, 10);
-        if (!Number.isInteger(jobs) || jobs < 1 || jobs > 8) {
+        jobs = intOption('index', 'jobs', opts.jobs, 1);
+        if (jobs > 8) {
           console.error(`deepindex index: --jobs must be an integer from 1 to 8 (got ${opts.jobs})`);
           process.exit(2);
         }
@@ -243,16 +252,8 @@ program
       console.error(`deepindex health: repository not found: ${repoPath}`);
       process.exit(2);
     }
-    const issueLimit = Number.parseInt(opts.issuesLimit, 10);
-    if (!Number.isFinite(issueLimit) || issueLimit < 0) {
-      console.error(`deepindex health: invalid --issues-limit: ${opts.issuesLimit}`);
-      process.exit(2);
-    }
-    const issueOffset = Number.parseInt(opts.issuesOffset, 10);
-    if (!Number.isFinite(issueOffset) || issueOffset < 0) {
-      console.error(`deepindex health: invalid --issues-offset: ${opts.issuesOffset}`);
-      process.exit(2);
-    }
+    const issueLimit = intOption('health', 'issues-limit', opts.issuesLimit, 0);
+    const issueOffset = intOption('health', 'issues-offset', opts.issuesOffset, 0);
     const config = loadConfig(repoPath);
     const db = initDb(dbPath);
     try {
@@ -583,11 +584,7 @@ program
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
     .option('--host <addr>', 'loopback bind address (default 127.0.0.1)', '127.0.0.1')
     .action(async (opts: { port: string; db: string; host: string }) => {
-      const port = Number.parseInt(opts.port, 10);
-      if (!Number.isFinite(port) || port <= 0) {
-        console.error(`deepindex serve: invalid --port: ${opts.port}`);
-        process.exit(2);
-      }
+      const port = intOption('serve', 'port', opts.port, 1);
       const dbPath = resolve(opts.db);
       let handle: Awaited<ReturnType<typeof serve>> | null = null;
       try {
@@ -697,11 +694,7 @@ program
     .option('--debounce <ms>', 'debounce window in ms', '250')
     .action((opts: { db: string; ignore: boolean; debounce: string }) => {
       const dbPath = resolve(opts.db);
-      const debounce = Number.parseInt(opts.debounce, 10);
-      if (!Number.isFinite(debounce) || debounce < 0) {
-        console.error(`deepindex watch: invalid --debounce: ${opts.debounce}`);
-        process.exit(2);
-      }
+      const debounce = intOption('watch', 'debounce', opts.debounce, 0);
       const ignored = opts.ignore === false ? null : undefined;
       let handle: ReturnType<typeof createWatcher> | null = null;
       try {
@@ -1288,7 +1281,7 @@ program
     .description('Claude Code hook entry points')
     .argument(
       '<name>',
-      'session-start | user-prompt-submit | pre-tool-use | post-tool-use | session-end'
+      'session-start | user-prompt-submit | pre-tool-use | session-end'
     )
     .option(
       '-d, --db <path>',
@@ -1297,10 +1290,9 @@ program
     )
     .option('--repo <path>', 'repository path', '.')
     .option('--task <text>', 'task text (user-prompt-submit)')
-    .option('--tool <name>', 'tool name (post-tool-use)')
     .option('--session <id>', 'session id')
     .option('--summary <text>', 'session summary (session-end)')
-    .action(async (name: string, opts: { db: string; repo: string; task?: string; tool?: string; session?: string; summary?: string }) => {
+    .action(async (name: string, opts: { db: string; repo: string; task?: string; session?: string; summary?: string }) => {
       const repo = resolve(opts.repo);
       let result: { ok: boolean; message: string };
       switch (name) {
@@ -1312,20 +1304,6 @@ program
           // it on stdin. Explicit flags win (the OpenCode plugin uses argv).
           const payload = opts.task === undefined ? await readHookPayload() : {};
           result = await userPromptSubmit(opts.task ?? payload.prompt ?? '', repo, opts.db);
-          break;
-        }
-        case 'post-tool-use': {
-          // Read stdin when EITHER flag is missing: `--tool` alone must not drop
-          // the session id (and `--session` alone must not drop the tool name).
-          const payload =
-            opts.tool === undefined || opts.session === undefined
-              ? await readHookPayload()
-              : {};
-          result = postToolUse(
-            opts.tool ?? payload.toolName ?? '',
-            opts.session ?? payload.sessionId ?? 'unknown',
-            join(repo, '.deepindex')
-          );
           break;
         }
         case 'pre-tool-use': {

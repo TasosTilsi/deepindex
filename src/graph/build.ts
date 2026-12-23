@@ -62,6 +62,16 @@ export interface BuildOptions {
   resetOnRootChange?: boolean;
   /** Parse worker threads for a full build. Default 1 (sequential, deterministic). */
   jobs?: number;
+  /** TEST SEAM: replace the worker pool, so a crash path can be exercised without a
+   *  deliberately crashing worker. Production never sets it. */
+  parsePool?: (jobs: number) => {
+    parse(
+      absPath: string,
+      content: string,
+      ext: string
+    ): Promise<ParseResult>;
+    close(): Promise<void>;
+  };
 }
 
 /** The store already holds files from a different root. Indexing would either delete them
@@ -626,7 +636,10 @@ async function buildGraphLocked(
   );
 
   if (allFilesChanged) {
-    const pool = jobs > 1 && needsParse.length > 1 ? new ParsePool(jobs) : null;
+    const pool =
+      jobs > 1 && needsParse.length > 1
+        ? (opts.parsePool?.(jobs) ?? new ParsePool(jobs))
+        : null;
     try {
       if (pool === null) {
         for (const file of needsParse) {

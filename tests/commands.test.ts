@@ -36,8 +36,8 @@ describe('formatCandidates', () => {
   it('formats same-file ambiguous candidates with their 1-based line', () => {
     expect(
       formatCandidates([
-        { id: 1, name: 'render', kind: 'method', path: 'src/a.ts', startLine: 4, endLine: 6, exported: false },
-        { id: 2, name: 'render', kind: 'method', path: 'src/a.ts', startLine: 9, endLine: 11, exported: false },
+        { id: 1, name: 'render', kind: 'method', path: 'src/a.ts', startLine: 4, endLine: 6, startCol: 0, endCol: 0, exported: false },
+        { id: 2, name: 'render', kind: 'method', path: 'src/a.ts', startLine: 9, endLine: 11, startCol: 0, endCol: 0, exported: false },
       ])
     ).toBe('src/a.ts:render (line 5), src/a.ts:render (line 10)');
   });

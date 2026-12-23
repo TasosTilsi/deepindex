@@ -8,7 +8,6 @@ import { buildGraph } from '../src/graph/build.js';
 import { gitIndex } from '../src/git/indexer.js';
 import { sessionStart } from '../src/hooks/session-start.js';
 import { userPromptSubmit } from '../src/hooks/user-prompt-submit.js';
-import { postToolUse } from '../src/hooks/post-tool-use.js';
 import { sessionEnd } from '../src/hooks/session-end.js';
 import { parseHookPayload } from '../src/hooks/payload.js';
 import { installClaudeSettings } from '../src/mcp/install.js';
@@ -70,13 +69,6 @@ describe('hooks', () => {
     expect(r.message).not.toContain('{');
   });
 
-  it('post-tool-use captures tool calls (HOOK-03)', () => {
-    const logDir = join(tmpDir, 'log');
-    const r = postToolUse('Read', 's1', logDir);
-    expect(r.ok).toBe(true);
-    expect(existsSync(join(logDir, 'tool-use.log'))).toBe(true);
-  });
-
   it('session-end writes summary (HOOK-03)', () => {
     const logDir = join(tmpDir, 'log');
     const r = sessionEnd('s1', 'test summary', logDir);
@@ -116,7 +108,7 @@ describe('hooks', () => {
     ).toMatchObject({ toolName: 'Read', sessionId: 's1' });
   });
 
-  it('uses the prompt and tool name from stdin in the installed hook commands', async () => {
+  it('uses the prompt from stdin in the installed hook command', async () => {
     const prompt = await runHook(
       ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath],
       tmpDir,
@@ -126,27 +118,6 @@ describe('hooks', () => {
     expect(prompt.stdout.trim()).toMatch(
       /^deepindex: index (?:just now|\d+[smhd]), health \d+, recall available$/
     );
-
-    const tool = await runHook(
-      ['post-tool-use', '--repo', FIXTURE, '--db', dbPath],
-      tmpDir,
-      JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Read', session_id: 's1' })
-    );
-    expect(tool.code).toBe(0);
-    expect(tool.stdout).toContain('captured tool use: Read');
-  });
-
-  // The explicit-flag guard is load-bearing for the OpenCode argv path: when a
-  // flag is present the CLI must NOT let a conflicting stdin payload win.
-  it('explicit --tool wins over a conflicting stdin tool_name', async () => {
-    const tool = await runHook(
-      ['post-tool-use', '--repo', FIXTURE, '--db', dbPath, '--tool', 'Edit'],
-      tmpDir,
-      JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Read', session_id: 's1' })
-    );
-    expect(tool.code).toBe(0);
-    expect(tool.stdout).toContain('captured tool use: Edit');
-    expect(tool.stdout).not.toContain('captured tool use: Read');
   });
 
   // The prompt hook no longer reads the task at all — it reports freshness and
@@ -454,44 +425,6 @@ describe('hook stdin payload', () => {
     }
   });
 
-  it('post-tool-use reads the stdin session id even when --tool is present', async () => {
-    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-toolsession-'));
-    try {
-      const r = await runHook(
-        ['post-tool-use', '--tool', 'Edit'],
-        cwd,
-        '{"session_id":"stdin-session","hook_event_name":"PostToolUse"}'
-      );
-      expect(r.code).toBe(0);
-      const log = readFileSync(join(cwd, '.deepindex', 'tool-use.log'), 'utf8').trim();
-      expect(JSON.parse(log)).toMatchObject({ sessionId: 'stdin-session', tool: 'Edit' });
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-    }
-  });
-
-  it('refuses to append through a symlinked tool-use.log', async () => {
-    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-symlink-'));
-    const outside = join(tmpdir(), `deepindex-hook-victim-${Date.now()}.log`);
-    try {
-      writeFileSync(outside, 'ORIGINAL\n');
-      mkdirSync(join(cwd, '.deepindex'), { recursive: true });
-      symlinkSync(outside, join(cwd, '.deepindex', 'tool-use.log'));
-
-      const r = await runHook(
-        ['post-tool-use', '--tool', 'Edit'],
-        cwd,
-        '{"session_id":"s1","hook_event_name":"PostToolUse"}'
-      );
-
-      expect(r.code).not.toBe(0);
-      expect(r.stderr).toMatch(/symbolic link|refus/i);
-      expect(readFileSync(outside, 'utf8')).toBe('ORIGINAL\n');
-    } finally {
-      rmSync(cwd, { recursive: true, force: true });
-      rmSync(outside, { force: true });
-    }
-  });
 
   it('sanitizes a session id so it cannot escape the log directory', async () => {
     const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-traversal-'));

@@ -7,10 +7,12 @@ import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } 
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type Database from 'better-sqlite3';
 import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { gitIndex } from '../src/git/indexer.js';
 import { repair } from '../src/repair.js';
+import { resolveSymbolTarget } from '../src/graph/query.js';
 import { acquireBuildLock, BuildLockedError } from '../src/graph/lock.js';
 import { maxFileBytes } from '../src/graph/ignore.js';
 import { retrieve } from '../src/retrieve.js';
@@ -184,6 +186,25 @@ describe('git hardening residuals', () => {
     }
   });
 
+  it('does not store a commit-message secret in the commits table', async () => {
+    // The index copies `git log` messages into `commits.message`, which /api/commits serves.
+    // Sanitizing only the derived entity left the raw copy one query away.
+    const dir = gitRepo({ 'src/a.ts': 'export const a = 1;\n' }, 'add AKIAIOSFODNN7EXAMPLE for deploy');
+    const db = initDb(join(dir, 'commits.db'));
+    try {
+      gitIndex(db, dir);
+      const rows = db
+        .prepare("SELECT message FROM commits WHERE message LIKE '%AKIAIOSFODNN7EXAMPLE%'")
+        .all() as { message: string }[];
+      expect(rows).toEqual([]);
+      const total = db.prepare('SELECT COUNT(*) AS c FROM commits').get() as { c: number };
+      expect(total.c).toBeGreaterThan(0);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('does not store a commit-message secret in the entity content', async () => {
     // The deterministic extractor writes the message into `entities.content`, which is
     // served through FTS and MCP; only the LLM prompt used to be sanitized.
@@ -312,6 +333,115 @@ describe('verification residuals', () => {
         db.close();
       }
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+});
+
+describe('container symbols', () => {
+  async function index(files: Record<string, string>): Promise<{ db: Database.Database; dir: string }> {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-container-'));
+    for (const [rel, body] of Object.entries(files)) {
+      mkdirSync(join(dir, rel, '..'), { recursive: true });
+      writeFileSync(join(dir, rel), body);
+    }
+    const db = initDb(join(dir, 'container.db'));
+    await buildGraph(db, dir);
+    return { db, dir };
+  }
+
+  it('indexes a namespace container and resolves Namespace.member', async () => {
+    const { db, dir } = await index({
+      'a.ts': 'export namespace N { export function f() { return 1; } }\n',
+    });
+    try {
+      const names = (db.prepare('SELECT name, kind FROM symbols ORDER BY id').all() as {
+        name: string;
+        kind: string;
+      }[]).map((row) => row.name);
+      expect(names).toContain('N');
+      const resolved = resolveSymbolTarget(db, 'N.f');
+      expect(resolved.kind).toBe('symbol');
+      if (resolved.kind === 'symbol') expect(resolved.symbol.name).toBe('f');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not resolve Outer.run to a class expression\'s method', async () => {
+    const { db, dir } = await index({
+      'b.ts': [
+        'export class Outer {',
+        '  inner = class Inner { run() { return 1; } };',
+        '  build() { return 2; }',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    try {
+      expect(resolveSymbolTarget(db, 'Outer.run').kind).toBe('not-found');
+      expect(resolveSymbolTarget(db, 'Outer.build').kind).toBe('symbol');
+      const inner = resolveSymbolTarget(db, 'Inner.run');
+      expect(inner.kind).toBe('symbol');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not resolve C.run to a method of an anonymous class', async () => {
+    const { db, dir } = await index({
+      'C.java': [
+        'public class C {',
+        '  int f() {',
+        '    Runnable r = new Runnable() { public void run() { } };',
+        '    return 1;',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    try {
+      expect(resolveSymbolTarget(db, 'C.run').kind).toBe('not-found');
+      expect(resolveSymbolTarget(db, 'C.f').kind).toBe('symbol');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+});
+
+describe('parse worker crash', () => {
+  it('names the file and leaves no unhandled rejection when the pool rejects', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-pool-crash-'));
+    const db = initDb(join(dir, 'crash.db'));
+    let unhandled = 0;
+    const onUnhandled = (): void => {
+      unhandled += 1;
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      for (const name of ['a.ts', 'b.ts', 'c.ts']) {
+        writeFileSync(join(dir, name), `export const ${name[0]} = 1;\n`);
+      }
+      await expect(
+        buildGraph(db, dir, {
+          jobs: 2,
+          parsePool: () => ({
+            parse: () => Promise.reject(new Error('worker exploded')),
+            close: async () => {},
+          }),
+        })
+      ).rejects.toThrow(/parse worker failed on .*\.ts/);
+      // Let any unobserved rejection surface before the assertion.
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toBe(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      db.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

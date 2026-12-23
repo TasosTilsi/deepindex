@@ -66,8 +66,6 @@ export const MODEL_CONFIGS: Record<'minilm' | 'bge', ModelConfig> = {
   },
 };
 
-export const DEFAULT_MODEL_KEY: keyof typeof MODEL_CONFIGS = 'minilm';
-
 /** Single source of truth for model names downstream (embed() default,
  *  hybridSearch, the `semantic setup` bootstrap). */
 export function resolveModelName(config: SemanticConfig): string {

@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { readToml, tomlSection } from '../toml.js';
 
 /**
  * Directories the walks never descend into (issue #10): version control, dependency
@@ -90,17 +91,8 @@ const DEFAULT_INDEX_CONFIG: IndexConfig = {
  * ignored rather than fatal: a bad ignore list must never stop an index run.
  */
 function loadIndexConfig(repoPath: string): IndexConfig {
-  const tomlPath = join(repoPath, '.deepindex.toml');
-  if (!existsSync(tomlPath)) return { ...DEFAULT_INDEX_CONFIG };
-  let text: string;
-  try {
-    text = readFileSync(tomlPath, 'utf8');
-  } catch {
-    return { ...DEFAULT_INDEX_CONFIG };
-  }
-  const section = text.match(/\[index\]([\s\S]*?)(?=\n\[|$)/);
-  if (!section) return { ...DEFAULT_INDEX_CONFIG };
-  const body = section[1] ?? '';
+  const body = tomlSection(readToml(repoPath), 'index');
+  if (body === null) return { ...DEFAULT_INDEX_CONFIG };
   const list = body.match(/ignore\s*=\s*\[([^\]]*)\]/);
   const ignore = (list?.[1] ?? '')
     .split(',')

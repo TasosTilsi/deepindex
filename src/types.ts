@@ -154,7 +154,6 @@ export const REFERENCE_KINDS = [
   'implements',
   'new',
   'jsx',
-  'decorator',
 ] as const;
 
 export type ReferenceKind = (typeof REFERENCE_KINDS)[number];
@@ -181,11 +180,10 @@ export interface SymbolDef {
   startLine: number;
   /** 0-based tree-sitter end row (inclusive). */
   endLine: number;
-  /** 0-based tree-sitter start column. Optional for additive compatibility; stored rows
-   *  always populate it, while hand-built literals may omit it (treated as 0). */
-  startCol?: number;
-  /** 0-based tree-sitter end column (exclusive on `endLine`). Optional, like `startCol`. */
-  endCol?: number;
+  /** 0-based tree-sitter start column. */
+  startCol: number;
+  /** 0-based tree-sitter end column (exclusive on `endLine`). */
+  endCol: number;
   exported: boolean;
   docstring?: string;
 }
@@ -277,7 +275,8 @@ export interface DeadSymbol {
 /** One import/call cycle, canonicalised by sorted path. */
 export interface CycleReport {
   files: string[];
-  kind: 'import' | 'call';
+  /** Only import cycles are computed; a `call` kind was declared but never produced. */
+  kind: 'import';
 }
 
 /** A ranked complexity/risk hotspot. */

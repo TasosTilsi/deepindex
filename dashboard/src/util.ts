@@ -1,11 +1,13 @@
 /** Shared frontend helpers. */
 
-/** Merge the project query suffix (`?project=x` or '') into a path without
- *  producing a double-`?` or double-`&` — the bug class that used to 500 the
- *  Symbols view. */
+/** Merge the project query suffix (`?project=x` or '') into a path.
+ *  `URL`/`URLSearchParams` owns the separator rules, so the hand-merged
+ *  `?`/`&` branch that used to 500 the Symbols view cannot come back. */
 export function withProject(path: string, qs: string): string {
   if (!qs) return path;
-  return `${path}${path.includes('?') ? '&' : '?'}${qs.slice(1)}`;
+  const url = new URL(path, 'http://dashboard.local');
+  for (const [key, value] of new URLSearchParams(qs)) url.searchParams.set(key, value);
+  return `${url.pathname}${url.search}`;
 }
 
 /** "2m ago" / "3h ago" / "4d ago" style relative time. */
