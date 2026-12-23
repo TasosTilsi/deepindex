@@ -1,15 +1,17 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb, closeDb } from '../src/graph/db.js';
 import { cacheSet, cacheGet, cacheDelete, cacheStats } from '../src/cache.js';
 import { sha256 } from '../src/fingerprint.js';
+import { waitFor } from './helpers/wait.js';
 import type Database from 'better-sqlite3';
 
 describe('cache layer', () => {
   let db: Database.Database;
   let tmpDir: string;
+  const T0 = new Date('2026-01-01T00:00:00Z').getTime();
 
   beforeAll(() => {
     tmpDir = mkdtempSync(join(tmpdir(), 'deepindex-cache-'));
@@ -19,6 +21,18 @@ describe('cache layer', () => {
   afterAll(() => {
     closeDb();
     rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // The cache orders evictions by ms-resolution `last_access`. Fake only Date so
+  // each operation gets a distinct, deterministic tick instead of sleeping 2 ms
+  // and hoping the wall clock moved.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('set + get round-trips content and fingerprint', () => {
@@ -53,26 +67,22 @@ describe('cache layer', () => {
 
   it('LRU eviction when capacity exceeded', () => {
     const small = initDb2(join(tmpDir, 'small.db'), 100); // 100 byte cap
+    // ms-resolution last_access — each insert gets its own deterministic tick.
     cacheSet(small, 'a', 'x'.repeat(30), { capacityBytes: 100 });
-    // ms-resolution last_access — distinct inserts need distinct timestamps
-    const wait = (ms: number) =>
-      new Promise<void>((r) => setTimeout(r, ms));
-    return wait(2)
-      .then(() => cacheSet(small, 'b', 'y'.repeat(30), { capacityBytes: 100 }))
-      .then(() => wait(2))
-      .then(() => cacheSet(small, 'c', 'z'.repeat(30), { capacityBytes: 100 }))
-      .then(() => cacheGet(small, 'a')) // touch a
-      .then(() =>
-        cacheSet(small, 'd', 'w'.repeat(30), { capacityBytes: 100 })
-      )
-      .then(() => {
-        expect(cacheGet(small, 'a')).not.toBeNull();
-        expect(cacheGet(small, 'b')).toBeNull();
-      });
+    vi.setSystemTime(T0 + 1);
+    cacheSet(small, 'b', 'y'.repeat(30), { capacityBytes: 100 });
+    vi.setSystemTime(T0 + 2);
+    cacheSet(small, 'c', 'z'.repeat(30), { capacityBytes: 100 });
+    vi.setSystemTime(T0 + 3);
+    cacheGet(small, 'a'); // touch a
+    vi.setSystemTime(T0 + 4);
+    cacheSet(small, 'd', 'w'.repeat(30), { capacityBytes: 100 });
+    expect(cacheGet(small, 'a')).not.toBeNull();
+    expect(cacheGet(small, 'b')).toBeNull();
   });
 
   // CACH-02: eviction is logged, never silent
-  it('eviction emits a log line to stdout', async () => {
+  it('eviction emits a log line to stdout', () => {
     const small = initDb2(join(tmpDir, 'log.db'), 50);
     const logs: string[] = [];
     const originalLog = console.log;
@@ -81,7 +91,7 @@ describe('cache layer', () => {
     };
     try {
       cacheSet(small, 'k1', 'a'.repeat(30), { capacityBytes: 50 });
-      await new Promise((r) => setTimeout(r, 2));
+      vi.setSystemTime(T0 + 1);
       cacheSet(small, 'k2', 'b'.repeat(30), { capacityBytes: 50 });
       // k1 should be evicted, logged
       expect(logs.some((l) => l.includes('evicted') && l.includes('k1'))).toBe(true);
@@ -102,3 +112,30 @@ describe('cache layer', () => {
 function initDb2(path: string, _ignored: number): Database.Database {
   return initDb(path);
 }
+
+describe('waitFor', () => {
+  it('resolves with the first truthy value the predicate returns', async () => {
+    let polls = 0;
+    await expect(
+      waitFor(() => ++polls >= 3, { intervalMs: 1, description: 'third poll' })
+    ).resolves.toBe(true);
+    expect(polls).toBe(3);
+  });
+
+  it('rejects with a clear message naming the condition on timeout', async () => {
+    await expect(
+      waitFor(() => false, { timeoutMs: 20, intervalMs: 5, description: 'a ready widget' })
+    ).rejects.toThrow(/a ready widget did not become true within 20ms/);
+  });
+
+  it('treats a throwing predicate as not ready and reports the last error', async () => {
+    await expect(
+      waitFor(
+        () => {
+          throw new Error('connection refused');
+        },
+        { timeoutMs: 20, intervalMs: 5, description: 'the server' }
+      )
+    ).rejects.toThrow(/the server did not become true within 20ms \(last error: connection refused\)/);
+  });
+});

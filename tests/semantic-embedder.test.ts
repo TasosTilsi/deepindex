@@ -53,9 +53,9 @@ describe('semantic config ([semantic]/[hooks] sections)', () => {
     expect(loadHooksConfig(repo)).toEqual({ sessionBudgetMs: 5000 });
   });
 
-  it('missing file → defaults; garbage model value → minilm default', () => {
+  it('missing file → defaults (semantic on); garbage model value → minilm default', () => {
     const missing = join(tmp, 'cfg-missing');
-    expect(loadSemanticConfig(missing)).toEqual({ enabled: false, model: 'minilm' });
+    expect(loadSemanticConfig(missing)).toEqual({ enabled: true, model: 'minilm' });
     expect(loadHooksConfig(missing)).toEqual({ sessionBudgetMs: 10000 });
     const repo = join(tmp, 'cfg-garbage');
     mkdirSync(repo, { recursive: true });

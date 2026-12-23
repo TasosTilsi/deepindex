@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3';
 import { readFileSync, statSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { ignoredDirs } from '../graph/ignore.js';
+import { pathKind } from '../graph/path-noise.js';
 import { readDirSafe } from '../graph/walk.js';
 
 // Knowledge-source corpus builders (D-25/D-27/D-27b/D-27c): pure functions of
@@ -35,20 +36,38 @@ export function entityDocs(db: Database.Database): SemanticDoc[] {
 
 /** Symbol docs (D-25/D-27c): name, kind, path, docstring. Docstring may be
  *  '' — comment-thin repos degrade gracefully (KSRC-03). */
-export function symbolDocs(db: Database.Database): SemanticDoc[] {
+export function symbolDocs(
+  db: Database.Database,
+  opts: { limit?: number; offset?: number } = {}
+): SemanticDoc[] {
+  // Paged so the embedder can stream a large repo's symbols instead of holding
+  // every symbol doc in memory at once.
   const rows = db
     .prepare(
       `SELECT s.id, s.name, s.kind, s.docstring, f.path
-       FROM symbols s JOIN files f ON f.id = s.file_id`
+       FROM symbols s JOIN files f ON f.id = s.file_id
+       ORDER BY s.id
+       LIMIT ? OFFSET ?`
     )
-    .all() as { id: number; name: string; kind: string; docstring: string; path: string }[];
-  return rows.map((r) => ({
-    kind: 'symbol',
-    id: `sym:${r.id}`,
-    label: r.name,
-    text: `${r.name} (${r.kind})\n${r.path}\n${r.docstring ?? ''}`,
-    sourcePath: r.path,
-  }));
+    .all(opts.limit ?? -1, opts.offset ?? 0) as {
+    id: number;
+    name: string;
+    kind: string;
+    docstring: string;
+    path: string;
+  }[];
+  // Vendored/generated files (pdf.js bundles, dist output) are real code but
+  // pollute every semantic query with generic names; they stay lexically
+  // searchable and out of the vector corpus.
+  return rows
+    .filter((r) => pathKind(r.path) === 'source' || pathKind(r.path) === 'test')
+    .map((r) => ({
+      kind: 'symbol',
+      id: `sym:${r.id}`,
+      label: r.name,
+      text: `${r.name} (${r.kind})\n${r.path}\n${r.docstring ?? ''}`,
+      sourcePath: r.path,
+    }));
 }
 
 /** Module cards (KSRC-01, D-27): per CODE file — exports, distinct
@@ -81,6 +100,7 @@ export function moduleCards(db: Database.Database): SemanticDoc[] {
   const cards: SemanticDoc[] = [];
   for (const file of fileRows) {
     if (file.path.toLowerCase().endsWith('.md')) continue;
+    if (pathKind(file.path) === 'generated' || pathKind(file.path) === 'vendored') continue;
     const lines: string[] = [];
     const exports = getExports.all(file.id) as { name: string; kind: string }[];
     if (exports.length > 0) {
@@ -161,7 +181,9 @@ function walkMarkdown(root: string, ignore: ReadonlySet<string>): string[] {
       if (entry.isDirectory) {
         stack.push(full);
       } else if (entry.isFile && name.toLowerCase().endsWith('.md')) {
-        out.push(full.slice(root.length + 1));
+        // `join('.', name)` normalizes away the './', so slicing by root.length
+        // chopped real characters ('AGENTS.md' -> 'ENTS.md'). relative() is exact.
+        out.push(relative(root, full));
       }
     }
   }

@@ -109,4 +109,50 @@ describe('semantic knowledge corpus', () => {
       JSON.stringify(again.map((d) => d.id))
     );
   });
+
+  it('returns repo-relative markdown paths when the root is "."', () => {
+    const chunks = markdownChunks('.');
+    expect(chunks.length).toBeGreaterThan(0);
+    const paths = new Set(chunks.map((chunk) => chunk.sourcePath));
+    // path.join('.', 'README.md') is 'README.md', so slicing by root.length + 1
+    // used to chop the first two characters and yield 'EADME.md'.
+    expect(paths.has('README.md')).toBe(true);
+    for (const path of paths) {
+      expect(path).not.toMatch(/^[A-Z]?ENTS\.md$/);
+      expect(path!.startsWith('/')).toBe(false);
+    }
+  });
+
+  it('leaves vendored and generated code out of the vector corpus', () => {
+    const db = initDb(':memory:');
+    try {
+      const addFile = (path: string): number =>
+        Number(
+          db
+            .prepare('INSERT INTO files (path, hash, mtime, size) VALUES (?, ?, 1, 1)')
+            .run(path, `h:${path}`).lastInsertRowid
+        );
+      const src = addFile('src/real.ts');
+      const vendor = addFile('vendor/lib.min.js');
+      const dist = addFile('dist/bundle.js');
+      for (const [fileId, name] of [
+        [src, 'realThing'],
+        [vendor, 'vendorThing'],
+        [dist, 'distThing'],
+      ] as const) {
+        db.prepare(
+          'INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, ?, ?, 0, 1, 1)'
+        ).run(fileId, name, 'function');
+      }
+      const docs = buildCorpus(db, process.cwd());
+      const symbolPaths = docs.filter((doc) => doc.kind === 'symbol').map((doc) => doc.sourcePath);
+      expect(symbolPaths).toContain('src/real.ts');
+      expect(symbolPaths).not.toContain('vendor/lib.min.js');
+      expect(symbolPaths).not.toContain('dist/bundle.js');
+      const cardPaths = docs.filter((doc) => doc.kind === 'module').map((doc) => doc.sourcePath);
+      expect(cardPaths).not.toContain('vendor/lib.min.js');
+    } finally {
+      db.close();
+    }
+  });
 });

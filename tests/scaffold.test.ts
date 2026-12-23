@@ -1,5 +1,14 @@
 import { describe, it, expect, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -124,6 +133,41 @@ describe('backing up what install may rewrite', () => {
       rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('does not copy a target reached through a symlinked directory', () => {
+    const repo = tempRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'deepindex-backup-outside-'));
+    try {
+      // The repository plants `.claude` as a link out of itself, so a naive copy would read the
+      // outside file and write its contents into the backup snapshot.
+      writeFileSync(join(outside, 'settings.json'), 'SECRET\n');
+      symlinkSync(outside, join(repo, '.claude'));
+
+      const dir = backupFiles(repo, ['.claude/settings.json'], false);
+      expect(dir).toContain(BACKUP_ROOT);
+      expect(existsSync(join(dir!, '.claude', 'settings.json'))).toBe(false);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('refuses a backup root that is a symlink out of the repository', () => {
+    const repo = tempRepo();
+    const outside = mkdtempSync(join(tmpdir(), 'deepindex-backup-root-outside-'));
+    try {
+      // The source targets are safe, but the destination is planted: `.deepindex-backup` is a
+      // link, so the snapshot would be written outside the repository. No backup is returned.
+      writeFileSync(join(repo, '.gitignore'), 'node_modules\n');
+      symlinkSync(outside, join(repo, BACKUP_ROOT));
+
+      expect(backupFiles(repo, ['.gitignore'], false)).toBeNull();
+      expect(readdirSync(outside)).toEqual([]);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+      rmSync(outside, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('the files install creates or edits', () => {
@@ -132,7 +176,7 @@ describe('the files install creates or edits', () => {
     try {
       writeFileSync(join(repo, '.gitignore'), 'node_modules\n');
       const added = ensureGitignore(repo, false);
-      expect(added).toEqual(['.deepindex.db', '.deepindex.db-*', `${BACKUP_ROOT}/`]);
+      expect(added).toEqual(['.deepindex.db', '.deepindex.db-*', '*.build.lock', `${BACKUP_ROOT}/`]);
 
       const text = readFileSync(join(repo, '.gitignore'), 'utf8');
       expect(text).toContain('node_modules');
@@ -152,6 +196,7 @@ describe('the files install creates or edits', () => {
       expect(ensureRepoConfig(repo, false)).toBe(true);
       const text = readFileSync(join(repo, '.deepindex.toml'), 'utf8');
       expect(text).toContain('[semantic]');
+      expect(text).toContain('enabled = true');
 
       writeFileSync(join(repo, '.deepindex.toml'), '[health]\nrepair_below = 50\n');
       expect(ensureRepoConfig(repo, false)).toBe(false);
@@ -226,7 +271,7 @@ describe('the envelope as a whole', () => {
       const actions = scaffoldRepo(repo, { dryRun: true, guidance: 'codex' });
       expect(actions).toEqual([
         'would write .deepindex.toml',
-        'would add .deepindex.db, .deepindex.db-*, .deepindex-backup/ to .gitignore',
+        'would add .deepindex.db, .deepindex.db-*, *.build.lock, .deepindex-backup/ to .gitignore',
         'would add npm scripts: di:index, di:health, di:serve, di:retrieve',
         'would document deepindex in AGENTS.md',
       ]);

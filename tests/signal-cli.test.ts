@@ -97,7 +97,7 @@ describe('signal verb', () => {
       expect(signals.tests_total).toBe(1);
 
       // coverage = tests_rate * lint_factor, with the lint factor still neutral
-      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo((148 / 150) * 0.5, 5);
+      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(148 / 150, 5);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -110,7 +110,7 @@ describe('signal verb', () => {
       const r = await run(['signal', 'tests_pass=0.9', '--db', dbPath]);
       expect(r.code).toBe(0);
       expect(readSignals(dbPath).tests_pass).toBeCloseTo(0.9, 6);
-      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(0.45, 5);
+      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(0.9, 5);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -186,7 +186,7 @@ describe('signal verb', () => {
       const r = await run(['signal', '--from-vitest', report, '--db', dbPath]);
       expect(r.code).toBe(0);
       expect(readSignals(dbPath).tests_pass).toBeCloseTo(0.9, 6);
-      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(0.45, 5);
+      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(0.9, 5);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -226,7 +226,7 @@ describe('signal verb', () => {
       const r = await run(['signal', '--from-junit', reports, '--db', dbPath]);
       expect(r.code).toBe(0);
       expect(readSignals(dbPath).tests_pass).toBeCloseTo(12 / 15, 6);
-      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo((12 / 15) * 0.5, 5);
+      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(12 / 15, 5);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -283,7 +283,7 @@ describe('signal verb', () => {
       expect(r.code).toBe(0);
       expect(r.stdout).toMatch(/cleared 2 signals/);
       expect(readSignals(dbPath)).toEqual({});
-      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(0.25, 5);
+      expect(readHealth(dbPath).dimensions.coverage).toBeCloseTo(0.5, 5);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -17,6 +17,12 @@ import {
   apiRelations,
   apiEntity,
   apiActivity,
+  apiSymbolSearch,
+  apiSymbol,
+  apiImpact,
+  apiArchitecture,
+  apiHotspots,
+  apiHistory,
   handleApi,
 } from '../src/dashboard/api.js';
 import { registerProject } from '../src/registry.js';
@@ -29,6 +35,7 @@ describe('dashboard api', () => {
   let db: Database.Database;
   let tmpDir: string;
   let GIT_FIXTURE: string;
+  let sampleSymbol: { id: number; name: string };
 
   beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'deepindex-dash-'));
@@ -36,6 +43,9 @@ describe('dashboard api', () => {
     GIT_FIXTURE = createGitFixture();
     gitIndex(db, GIT_FIXTURE);
     await buildGraph(db, SAMPLE_FIXTURE);
+    sampleSymbol = db
+      .prepare('SELECT id, name FROM symbols ORDER BY id LIMIT 1')
+      .get() as { id: number; name: string };
   });
 
   afterAll(() => {
@@ -140,6 +150,39 @@ describe('dashboard api', () => {
     expect(r.files.length).toBeGreaterThan(0);
     expect(r.symbols.length).toBeGreaterThan(0);
     expect(r.symbols[0]).toHaveProperty('name');
+  });
+
+  it('apiDataflow hides test-authored SQL unless includeTests is requested', async () => {
+    const insertFile = db.prepare(
+      'INSERT INTO files (path, hash, mtime, size) VALUES (?, ?, 1, 1)'
+    );
+    const srcId = Number(insertFile.run('src/flow-src.ts', 'h-src').lastInsertRowid);
+    const testId = Number(insertFile.run('tests/flow.test.ts', 'h-test').lastInsertRowid);
+    const insertQuery = db.prepare('INSERT INTO sql_queries (query_text, file_id) VALUES (?, ?)');
+    const srcQuery = Number(insertQuery.run('SELECT * FROM flow_users', srcId).lastInsertRowid);
+    const testQuery = Number(insertQuery.run('SELECT * FROM flow_users', testId).lastInsertRowid);
+    const link = db.prepare('INSERT INTO query_tables (query_id, table_name) VALUES (?, ?)');
+    link.run(srcQuery, 'flow_users');
+    link.run(testQuery, 'flow_users');
+    link.run(srcQuery, 'HEAD');
+    try {
+      const all = apiDataflow(db, 200);
+      expect(all.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(true);
+
+      const clean = apiDataflow(db, 200, { includeTests: false });
+      expect(clean.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(false);
+      expect(clean.queries.some((query) => query.file === 'src/flow-src.ts')).toBe(true);
+      expect(clean.hidden?.queries).toBeGreaterThan(0);
+      expect(clean.tables.some((table) => table.name === 'HEAD')).toBe(false);
+
+      const routed = await handleApi(db, '/api/dataflow?includeTests=false');
+      expect(routed.status).toBe(200);
+      const body = routed.body as { queries: Array<{ file: string }> };
+      expect(body.queries.some((query) => query.file === 'tests/flow.test.ts')).toBe(false);
+    } finally {
+      db.prepare('DELETE FROM sql_queries WHERE id IN (?, ?)').run(srcQuery, testQuery);
+      db.prepare("DELETE FROM files WHERE path IN ('src/flow-src.ts', 'tests/flow.test.ts')").run();
+    }
   });
 
   it('handleApi routes /api/overview and 404s unknown', async () => {
@@ -254,6 +297,11 @@ describe('dashboard api', () => {
     }
     expect(typeof body.available).toBe('boolean');
     expect(body.dim).toBe(384);
+    // The dashboard shares the degradation contract with search/index: when
+    // not ready, the hint names the same state (disabled / uncached / no rows).
+    if (body.available === false) {
+      expect(body.hint).toMatch(/semantic setup|semantic on|no index|embedded|model/);
+    }
   });
 
   it('handleApi /api/search invalid mode behaves as omitted; malformed limits clamp to defaults', async () => {
@@ -276,5 +324,191 @@ describe('dashboard api', () => {
     const r = apiProjects(regPath);
     expect(r.projects.length).toBeGreaterThan(0);
     expect(r.projects[0].name).toBe('p1');
+  });
+
+  // --- v0.4.0 code-intelligence surface (Task 8.1) ---
+
+  it('apiSymbolSearch returns typed symbol defs; empty query is empty', () => {
+    const r = apiSymbolSearch(db, sampleSymbol.name);
+    expect(r.symbols.length).toBeGreaterThan(0);
+    const s = r.symbols[0];
+    expect(s).toHaveProperty('id');
+    expect(s).toHaveProperty('path');
+    expect(s).toHaveProperty('startLine');
+    expect(typeof s.exported).toBe('boolean');
+    expect(apiSymbolSearch(db, '   ')).toEqual({ symbols: [] });
+    expect(apiSymbolSearch(db, sampleSymbol.name, 5000).symbols.length).toBeLessThanOrEqual(200);
+  });
+
+  it('apiSymbol returns context for a known id and null for unknown', () => {
+    const ctx = apiSymbol(db, sampleSymbol.id);
+    expect(ctx).not.toBeNull();
+    expect(ctx && 'symbol' in ctx).toBe(true);
+    if (ctx && 'symbol' in ctx) {
+      expect(ctx.symbol.id).toBe(sampleSymbol.id);
+      expect(Array.isArray(ctx.definitions)).toBe(true);
+      expect(ctx.usages).toHaveProperty('items');
+      expect(ctx.callers).toHaveProperty('items');
+      expect(ctx.callees).toHaveProperty('items');
+    }
+    expect(apiSymbol(db, 99_999_999)).toBeNull();
+  });
+
+  it('apiImpact returns a report for a known id and null for unknown', () => {
+    const r = apiImpact(db, sampleSymbol.id);
+    expect(r).not.toBeNull();
+    expect(r).toHaveProperty('breakingChange');
+    expect(Array.isArray(r?.directCallers)).toBe(true);
+    expect(apiImpact(db, 99_999_999)).toBeNull();
+  });
+
+  it('apiArchitecture merges the report with import cycles', () => {
+    const r = apiArchitecture(db, 5);
+    expect(Array.isArray(r.files)).toBe(true);
+    expect(r.files.length).toBeLessThanOrEqual(5);
+    expect(Array.isArray(r.entryPoints)).toBe(true);
+    expect(Array.isArray(r.modules)).toBe(true);
+    expect(Array.isArray(r.cycles)).toBe(true);
+    for (const cycle of r.cycles) {
+      expect(cycle.kind).toBeDefined();
+      expect(Array.isArray(cycle.files)).toBe(true);
+    }
+  });
+
+  it('apiArchitecture reports the true cycle total when the page is capped', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-cycles-'));
+    const cycleDb = initDb(join(dir, 'cycles.db'));
+    try {
+      const insertFile = cycleDb.prepare(
+        'INSERT INTO files (path, hash, mtime, size, language, parsed_at) VALUES (?, ?, 0, 0, ?, 0)'
+      );
+      const insertImport = cycleDb.prepare(
+        'INSERT INTO imports (file_id, source, resolved_file_id, resolved, external) VALUES (?, ?, ?, 1, 0)'
+      );
+      for (let i = 0; i < 21; i++) {
+        const a = insertFile.run(`a${i}.ts`, `h${i}`, 'typescript').lastInsertRowid as number;
+        const b = insertFile.run(`b${i}.ts`, `h${i}`, 'typescript').lastInsertRowid as number;
+        insertImport.run(a, './b', b);
+        insertImport.run(b, './a', a);
+      }
+      const r = apiArchitecture(cycleDb);
+      expect(r.cycles).toHaveLength(20);
+      expect(r.cyclesTotal).toBe(21);
+    } finally {
+      cycleDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('apiHotspots returns a bounded, scored page', () => {
+    const r = apiHotspots(db, 3);
+    expect(r.total).toBeGreaterThan(0);
+    expect(r.items.length).toBeLessThanOrEqual(3);
+    expect(r.items[0]).toHaveProperty('score');
+    expect(r.items[0].symbol).toHaveProperty('path');
+  });
+
+  it('handleApi routes the symbol and architecture endpoints with 400/404 handling', async () => {
+    const search = await handleApi(db, `/api/symbols/search?q=${encodeURIComponent(sampleSymbol.name)}`);
+    expect(search.status).toBe(200);
+    expect((search.body as { symbols: unknown[] }).symbols.length).toBeGreaterThan(0);
+    const empty = await handleApi(db, '/api/symbols/search?q=');
+    expect(empty.status).toBe(200);
+    expect(empty.body).toEqual({ symbols: [] });
+
+    const sym = await handleApi(db, `/api/symbol?id=${sampleSymbol.id}`);
+    expect(sym.status).toBe(200);
+    expect((await handleApi(db, '/api/symbol?id=not-a-number')).status).toBe(400);
+    expect((await handleApi(db, '/api/symbol?id=99999999')).status).toBe(404);
+
+    expect((await handleApi(db, `/api/impact?id=${sampleSymbol.id}`)).status).toBe(200);
+    expect((await handleApi(db, '/api/impact?id=abc')).status).toBe(400);
+    expect((await handleApi(db, '/api/impact?id=99999999')).status).toBe(404);
+
+    expect((await handleApi(db, '/api/architecture?limit=2')).status).toBe(200);
+    expect((await handleApi(db, '/api/hotspots?limit=2')).status).toBe(200);
+  });
+
+  it('handleApi clamps new-endpoint limits', async () => {
+    const big = await handleApi(db, `/api/symbols/search?q=${encodeURIComponent(sampleSymbol.name)}&limit=9999`);
+    expect(big.status).toBe(200);
+    expect((big.body as { symbols: unknown[] }).symbols.length).toBeLessThanOrEqual(200);
+    const hot = await handleApi(db, '/api/hotspots?limit=-1');
+    expect(hot.status).toBe(200);
+    expect((hot.body as { items: unknown[] }).items.length).toBeLessThanOrEqual(20);
+    expect((await handleApi(db, '/api/architecture?limit=abc')).status).toBe(200);
+  });
+
+  // --- symbol history endpoint (dashboard review follow-up) ---
+
+  it('apiHistory returns the SymbolHistory contract', () => {
+    const r = apiHistory(db, SAMPLE_FIXTURE, sampleSymbol.id);
+    expect(r).not.toBeNull();
+    expect(r?.symbol.id).toBe(sampleSymbol.id);
+    expect(Array.isArray(r?.commits)).toBe(true);
+    expect(Array.isArray(r?.authors)).toBe(true);
+    expect(r?.related).toHaveProperty('decisions');
+    expect(r?.related).toHaveProperty('bugs');
+    expect(r?.related).toHaveProperty('patterns');
+    expect(Array.isArray(r?.related.requirements)).toBe(true);
+    expect(r?.firstSeen === null || typeof r?.firstSeen === 'string').toBe(true);
+    expect(apiHistory(db, SAMPLE_FIXTURE, 99_999_999)).toBeNull();
+  });
+
+  it('apiHistory clamps the commit limit to 200', () => {
+    const r = apiHistory(db, SAMPLE_FIXTURE, sampleSymbol.id, 9999);
+    expect(r).not.toBeNull();
+    expect(r!.commits.length).toBeLessThanOrEqual(200);
+  });
+
+  it('handleApi /api/history 400s malformed ids, 404s unknown and 200s a valid id', async () => {
+    expect(
+      (await handleApi(db, `/api/history?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE)).status
+    ).toBe(200);
+    expect((await handleApi(db, '/api/history?id=abc', undefined, SAMPLE_FIXTURE)).status).toBe(400);
+    expect((await handleApi(db, '/api/history?id=', undefined, SAMPLE_FIXTURE)).status).toBe(400);
+    expect((await handleApi(db, '/api/history', undefined, SAMPLE_FIXTURE)).status).toBe(400);
+    expect((await handleApi(db, '/api/history?id=99999999', undefined, SAMPLE_FIXTURE)).status).toBe(404);
+  });
+
+  it('handleApi /api/history clamps limits and degrades on a non-git repo root', async () => {
+    const big = await handleApi(db, `/api/history?id=${sampleSymbol.id}&limit=9999`, undefined, SAMPLE_FIXTURE);
+    expect(big.status).toBe(200);
+    expect((big.body as { commits: unknown[] }).commits.length).toBeLessThanOrEqual(200);
+    const neg = await handleApi(db, `/api/history?id=${sampleSymbol.id}&limit=-1`, undefined, SAMPLE_FIXTURE);
+    expect(neg.status).toBe(200);
+    // Non-git root: symbolHistory degrades to indexed file-level history and
+    // never throws, so the endpoint still answers 200.
+    const nonGit = await handleApi(db, `/api/history?id=${sampleSymbol.id}`, undefined, tmpDir);
+    expect(nonGit.status).toBe(200);
+  });
+
+  it('symbol context, impact and history resolve independently for one id', async () => {
+    const [sym, imp, hist] = await Promise.all([
+      handleApi(db, `/api/symbol?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE),
+      handleApi(db, `/api/impact?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE),
+      handleApi(db, `/api/history?id=${sampleSymbol.id}`, undefined, SAMPLE_FIXTURE),
+    ]);
+    expect([sym.status, imp.status, hist.status]).toEqual([200, 200, 200]);
+  });
+
+  it('caps an oversized limit at MAX_LIMIT on every list endpoint', async () => {
+    // `?limit=1000000000` used to return whole tables: the limit helper took an
+    // infinite maximum by default, unlike the symbol and history endpoints.
+    const limitDir = mkdtempSync(join(tmpdir(), 'deepindex-dash-limit-'));
+    const limitDb = initDb(join(limitDir, 'limit.db'));
+    try {
+      const insert = limitDb.prepare('INSERT INTO entities (id, type, name, content) VALUES (?, ?, ?, ?)');
+      for (let index = 0; index < 260; index++) {
+        insert.run(`e-${index}`, 'decision', `entity ${index}`, 'body');
+      }
+      const r = await handleApi(limitDb, '/api/entities?limit=1000000000');
+      expect(r.status).toBe(200);
+      expect((r.body as { entities: unknown[] }).entities.length).toBe(200);
+    } finally {
+      limitDb.close();
+      closeDb();
+      rmSync(limitDir, { recursive: true, force: true });
+    }
   });
 });

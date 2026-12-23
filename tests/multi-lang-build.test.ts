@@ -84,7 +84,7 @@ describe('multi-language build (walker-level e2e)', () => {
     // Known-good per-language symbols (verified against parseFile output).
     expect(symbols.some((s) => s.language === 'java' && s.name === 'MyJava' && s.kind === 'class')).toBe(true);
     expect(symbols.some((s) => s.language === 'rust' && s.name === 'MyRust' && s.kind === 'class')).toBe(true);
-    expect(symbols.some((s) => s.language === 'go' && s.name === 'doThing' && s.kind === 'method')).toBe(true);
+    expect(symbols.some((s) => s.language === 'go' && s.name === 'doThing' && s.kind === 'function')).toBe(true);
     expect(symbols.some((s) => s.language === 'c' && s.name === 'do_thing' && s.kind === 'method')).toBe(true);
   });
 });

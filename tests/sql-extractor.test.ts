@@ -2,7 +2,6 @@ import { describe, it, expect } from 'vitest';
 import {
   extractTables,
   splitColumnDefinitions,
-  extractTablesFormal,
   extractConfigMappings,
   extractSql,
 } from '../src/parser/sql-extractor.js';
@@ -123,18 +122,19 @@ describe('extractSql (Coordinator — regex + formal union)', () => {
   });
 
   it('returns an empty array for unparseable SQL without throwing', () => {
-    expect(extractTablesFormal('not actually sql at all !!')).toEqual([]);
+    expect(extractTables('not actually sql at all !!')).toEqual([]);
   });
 
-  it('extracts the table name from a CREATE TABLE statement (formal path)', () => {
-    const sql = 'CREATE TABLE users (id INT, meta JSON(10,2))';
-    expect(extractTablesFormal(sql)).toContain('users');
-  });
-
-  it('extracts the table from INSERT/UPDATE/DELETE statements (formal path)', () => {
-    expect(extractTablesFormal('INSERT INTO orders (a, b) VALUES (1, 2)').sort()).toEqual(['orders']);
-    expect(extractTablesFormal('UPDATE users SET x=1 WHERE id=5').sort()).toEqual(['users']);
-    expect(extractTablesFormal('DELETE FROM logs WHERE id=5').sort()).toEqual(['logs']);
+  it('extracts quoted identifiers and UPDATE ONLY, which the old formal path covered', () => {
+    // Measured before the dependency cut: 5 of 18 real statements (quoted CREATE/INSERT/
+    // DELETE, UPDATE ONLY) were visible only to sql-parser-cst. The regex path now covers
+    // every one of them, so the CST walk and its dependency are gone.
+    expect(extractTables('CREATE TABLE "quoted_users" (id INT)')).toContain('quoted_users');
+    expect(extractTables('CREATE TABLE IF NOT EXISTS "accounts" (id INT)')).toContain('accounts');
+    expect(extractTables('INSERT INTO "audit_log" (msg) VALUES (1)')).toContain('audit_log');
+    expect(extractTables('DELETE FROM "old_rows" WHERE id=1')).toContain('old_rows');
+    expect(extractTables('UPDATE ONLY accounts SET x = 1')).toContain('accounts');
+    expect(extractTables('CREATE TABLE users (id INT, meta JSON(10,2))')).toContain('users');
   });
 });
 
@@ -182,5 +182,18 @@ describe('extractSql coordinator (dual-path)', () => {
     const { queries } = extractSql('const greeting = "hello world";');
     expect(queries).toHaveLength(1);
     expect(queries[0].tables).toEqual([]);
+  });
+
+  it('drops SQL-looking strings, aliases and filenames from the table list', () => {
+    // Test/prose SQL produced tables like `a`, `HEAD`, `of`, `history.ts` in the
+    // real-project data-flow view.
+    const { queries } = extractSql(
+      'SELECT a.x FROM a JOIN users u ON 1=1 WHERE of = 1; table="history.ts"'
+    );
+    const tables = queries[0].tables;
+    expect(tables).toContain('users');
+    for (const junk of ['a', 'HEAD', 'of', 'history.ts']) {
+      expect(tables, `${junk} must not be a table`).not.toContain(junk);
+    }
   });
 });

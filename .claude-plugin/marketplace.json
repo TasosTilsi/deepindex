@@ -1,0 +1,13 @@
+{
+  "name": "deepindex",
+  "owner": {
+    "name": "Tasos Tilsi"
+  },
+  "plugins": [
+    {
+      "name": "deepindex",
+      "source": "./plugin",
+      "description": "Task-scoped context from a local code index: one call returns symbols, line-numbered source, call paths, blast radius and the decisions tied to them."
+    }
+  ]
+}

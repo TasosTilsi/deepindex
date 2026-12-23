@@ -19,10 +19,17 @@ export function getSymbolByName(
     .all(name) as SymbolRow[];
 }
 
+/**
+ * Edge kinds the symbol BFS can traverse. Imports stay the default so retrieval and the
+ * adapter keep their existing ranking; call-graph consumers opt into the reference kinds.
+ */
+export type SymbolGraphEdgeKind = 'imports' | 'calls' | 'extends' | 'implements';
+
 export function getDependencies(
   db: Database.Database,
   symbolId: number,
-  depth = 1
+  depth = 1,
+  kinds: readonly SymbolGraphEdgeKind[] = ['imports']
 ): number[] {
   if (depth < 0) return [];
   return runBfs(
@@ -30,14 +37,16 @@ export function getDependencies(
     symbolId,
     'from_symbol_id',
     'to_symbol_id',
-    depth
+    depth,
+    kinds
   );
 }
 
 export function getDependents(
   db: Database.Database,
   symbolId: number,
-  depth = 1
+  depth = 1,
+  kinds: readonly SymbolGraphEdgeKind[] = ['imports']
 ): number[] {
   if (depth < 0) return [];
   return runBfs(
@@ -45,7 +54,8 @@ export function getDependents(
     symbolId,
     'to_symbol_id',
     'from_symbol_id',
-    depth
+    depth,
+    kinds
   );
 }
 
@@ -54,16 +64,21 @@ function runBfs(
   startId: number,
   fromCol: 'from_symbol_id' | 'to_symbol_id',
   toCol: 'from_symbol_id' | 'to_symbol_id',
-  depth: number
+  depth: number,
+  kinds: readonly SymbolGraphEdgeKind[]
 ): number[] {
+  if (kinds.length === 0) return [];
   const seen = new Set<number>([startId]);
   let frontier = [startId];
   const result: number[] = [];
+  const kindPlaceholders = kinds.map(() => '?').join(',');
   for (let d = 0; d < depth; d++) {
     if (frontier.length === 0) break;
     const placeholders = frontier.map(() => '?').join(',');
-    const sql = `SELECT DISTINCT ${toCol} AS id FROM edges WHERE ${fromCol} IN (${placeholders})`;
-    const rows = db.prepare(sql).all(...frontier) as { id: number }[];
+    const sql = `SELECT DISTINCT ${toCol} AS id FROM edges
+                  WHERE ${fromCol} IN (${placeholders})
+                    AND kind IN (${kindPlaceholders})`;
+    const rows = db.prepare(sql).all(...frontier, ...kinds) as { id: number }[];
     const next: number[] = [];
     for (const r of rows) {
       if (!seen.has(r.id)) {

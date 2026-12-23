@@ -1,10 +1,10 @@
-import { readFileSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync } from 'node:fs';
+import { readToml, tomlSection } from '../toml.js';
 import { isAbsolute, join, normalize, relative, resolve } from 'node:path';
 
-// [semantic] / [hooks] config sections in .deepindex.toml — same
-// regex-per-section pattern as loadConfig in health.ts (R5). Unknown values
-// fall back to defaults without throwing (CONTEXT: config key naming edge
-// cases; D-26b: semantic is opt-in so degradation is the default posture).
+// [semantic] / [hooks] config sections in .deepindex.toml (section extraction via src/toml.ts).
+// Unknown values fall back to defaults without throwing (v0.4.0: semantic is on by default,
+// an explicit `enabled = false` keeps the lexical-only posture).
 
 export interface SemanticConfig {
   enabled: boolean;
@@ -23,7 +23,7 @@ export interface HooksConfig {
 }
 
 export const DEFAULT_SEMANTIC_CONFIG: SemanticConfig = {
-  enabled: false,
+  enabled: true,
   model: 'minilm',
 };
 
@@ -37,17 +37,8 @@ function isInside(root: string, target: string): boolean {
 }
 
 export function loadSemanticConfig(repoPath: string): SemanticConfig {
-  const tomlPath = join(repoPath, '.deepindex.toml');
-  if (!existsSync(tomlPath)) return { ...DEFAULT_SEMANTIC_CONFIG };
-  let text: string;
-  try {
-    text = readFileSync(tomlPath, 'utf8');
-  } catch {
-    return { ...DEFAULT_SEMANTIC_CONFIG };
-  }
-  const sectionMatch = text.match(/\[semantic\]([\s\S]*?)(?=\n\[|$)/);
-  if (!sectionMatch) return { ...DEFAULT_SEMANTIC_CONFIG };
-  const block = sectionMatch[1] ?? '';
+  const block = tomlSection(readToml(repoPath), 'semantic');
+  if (block === null) return { ...DEFAULT_SEMANTIC_CONFIG };
   const enabledMatch = block.match(/enabled\s*=\s*(true|false)/);
   const modelMatch = block.match(/model\s*=\s*(minilm|bge)/);
   // Quoted first: a path may contain spaces and a bare form may carry a comment.
@@ -79,19 +70,80 @@ export function loadSemanticConfig(repoPath: string): SemanticConfig {
   return config;
 }
 
+export interface SemanticConfigPatch {
+  enabled?: boolean;
+  model?: 'minilm' | 'bge';
+  /** Absolute path written back as a quoted TOML string. */
+  modelPath?: string;
+}
+
+/** Locate the `[semantic]` section by line, so updates never touch another section. */
+function semanticSectionBounds(lines: string[]): { header: number; end: number } | null {
+  const header = lines.findIndex((line) => /^\s*\[semantic\]\s*(?:#.*)?$/.test(line));
+  if (header === -1) return null;
+  let end = lines.length;
+  for (let i = header + 1; i < lines.length; i++) {
+    if (/^\s*\[/.test(lines[i]!)) {
+      end = i;
+      break;
+    }
+  }
+  return { header, end };
+}
+
+/**
+ * Idempotent `[semantic]` editor (v0.4.0). Updates only the requested keys,
+ * creating the section when absent. The rest of the file — other keys, other
+ * sections, comments, ordering — is preserved: every other line is copied
+ * verbatim and an existing key keeps its inline comment.
+ *
+ * Returns true when the file changed.
+ */
+export function updateSemanticConfig(repoRoot: string, patch: SemanticConfigPatch): boolean {
+  const path = join(repoRoot, '.deepindex.toml');
+  const original = existsSync(path) ? readFileSync(path, 'utf8') : '';
+  const lines = original === '' ? [] : original.replace(/\n$/, '').split('\n');
+  const wanted: Array<['enabled' | 'model' | 'modelPath', string]> = [];
+  if (patch.enabled !== undefined) wanted.push(['enabled', String(patch.enabled)]);
+  if (patch.model !== undefined) wanted.push(['model', patch.model]);
+  if (patch.modelPath !== undefined) wanted.push(['modelPath', JSON.stringify(patch.modelPath)]);
+  if (wanted.length === 0) return false;
+
+  const bounds = semanticSectionBounds(lines);
+  if (!bounds) {
+    const entries = wanted.map(([key, value]) => `${key === 'modelPath' ? 'model_path' : key} = ${value}`);
+    while (lines.length > 0 && lines[lines.length - 1]!.trim() === '') lines.pop();
+    if (lines.length > 0) lines.push('');
+    lines.push('[semantic]', ...entries);
+  } else {
+    let insertAt = bounds.end;
+    // Keep the blank separator between sections: insert before it.
+    while (insertAt > bounds.header + 1 && lines[insertAt - 1]!.trim() === '') insertAt--;
+    for (const [key, value] of wanted) {
+      const name = key === 'modelPath' ? 'model_path' : key;
+      const row = lines.findIndex(
+        (line, i) => i > bounds.header && i < bounds.end && new RegExp(`^\\s*${name}\\s*=`).test(line)
+      );
+      if (row !== -1) {
+        const current = lines[row]!;
+        const comment = /\s*(#.*)$/.exec(current)?.[1];
+        lines[row] = `${name} = ${value}${comment ? ` ${comment}` : ''}`;
+      } else {
+        lines.splice(insertAt++, 0, `${name} = ${value}`);
+      }
+    }
+  }
+
+  const next = lines.length === 0 ? '' : `${lines.join('\n')}\n`;
+  if (next === original) return false;
+  writeFileSync(path, next);
+  return true;
+}
+
 /** [hooks] section: `session_budget_ms = <int>` (D-26c, default 10000). */
 export function loadHooksConfig(repoPath: string): HooksConfig {
-  const tomlPath = join(repoPath, '.deepindex.toml');
-  if (!existsSync(tomlPath)) return { ...DEFAULT_HOOKS_CONFIG };
-  let text: string;
-  try {
-    text = readFileSync(tomlPath, 'utf8');
-  } catch {
-    return { ...DEFAULT_HOOKS_CONFIG };
-  }
-  const sectionMatch = text.match(/\[hooks\]([\s\S]*?)(?=\n\[|$)/);
-  if (!sectionMatch) return { ...DEFAULT_HOOKS_CONFIG };
-  const block = sectionMatch[1] ?? '';
+  const block = tomlSection(readToml(repoPath), 'hooks');
+  if (block === null) return { ...DEFAULT_HOOKS_CONFIG };
   const budgetMatch = block.match(/session_budget_ms\s*=\s*(\d+)/);
   if (!budgetMatch) return { ...DEFAULT_HOOKS_CONFIG };
   const n = Number.parseInt(budgetMatch[1] ?? '', 10);

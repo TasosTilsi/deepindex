@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import {
   mkdtempSync,
   cpSync,
@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { buildCorpus } from '../src/semantic/knowledge.js';
-import { embed, autoEmbedStep } from '../src/semantic/embed.js';
+import { embed, autoEmbedStep, resetSemanticWarnings } from '../src/semantic/embed.js';
 import { MODEL_CONFIGS, type Embedder } from '../src/semantic/embedder.js';
 
 const FIXTURE = resolve(process.cwd(), 'fixtures/sample-repo');
@@ -52,6 +52,9 @@ describe('semantic embed lifecycle (hash guard + file-scoped re-embed)', () => {
       `INSERT INTO entities (id, type, name, content) VALUES ('e-seed', 'decision', 'seed entity', 'seeded for embed test')`
     ).run();
   });
+
+  // The warning is once per process by design; each test asserts its own first call.
+  beforeEach(() => resetSemanticWarnings());
 
   afterAll(() => {
     rmSync(tmpDir, { recursive: true, force: true });
@@ -182,19 +185,75 @@ describe('semantic embed lifecycle (hash guard + file-scoped re-embed)', () => {
     expect(scan.corpusCounts.doc).toBeGreaterThan(0);
   });
 
-  // (f) D-26b autoEmbedStep gate: enabled=false → hint path, loader never
-  // called (and never any download attempt).
-  it('autoEmbedStep with semantic disabled prints the hint and never loads', async () => {
+  // (f) D-26b autoEmbedStep gate: enabled=false → silent, loader never called
+  // (and never any download attempt).
+  it('autoEmbedStep with semantic disabled prints nothing and never loads', async () => {
+    // The fixture copy may carry a developer's config; this test is about the disabled branch.
+    writeFileSync(join(fixtureCopy, '.deepindex.toml'), '[semantic]\nenabled = false\n');
     const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     const loader = vi.fn(async (m: string) => fakeEmbedder(m));
     try {
       await autoEmbedStep(db, fixtureCopy, { loader });
-      expect(
-        log.mock.calls.some((c) => String(c[0]).includes('semantic embedding not enabled'))
-      ).toBe(true);
+      expect(log).not.toHaveBeenCalled();
+      expect(error).not.toHaveBeenCalled();
       expect(loader).not.toHaveBeenCalled();
     } finally {
       log.mockRestore();
+      error.mockRestore();
+    }
+  });
+
+  // SEC-05: a repository-supplied model_path must never be auto-loaded. Indexing a
+  // hostile repo would otherwise make onnxruntime load its weights without the user
+  // asking for it. The env var is user-controlled and still works.
+  it('autoEmbedStep never auto-loads a repository-supplied model_path', async () => {
+    const modelDir = join(fixtureCopy, 'repo-model');
+    mkdirSync(join(modelDir, 'onnx'), { recursive: true });
+    writeFileSync(join(modelDir, 'config.json'), '{}');
+    writeFileSync(join(modelDir, 'tokenizer.json'), '{}');
+    writeFileSync(join(modelDir, 'onnx', 'model.onnx'), 'not weights');
+    writeFileSync(
+      join(fixtureCopy, '.deepindex.toml'),
+      '[semantic]\nenabled = true\nmodel_path = "./repo-model"\n'
+    );
+    const saved = process.env.DEEPINDEX_MODEL_PATH;
+    delete process.env.DEEPINDEX_MODEL_PATH;
+    resetSemanticWarnings();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const loader = vi.fn(async (m: string) => fakeEmbedder(m));
+    try {
+      await autoEmbedStep(db, fixtureCopy, { loader });
+      expect(loader).not.toHaveBeenCalled();
+      expect(String(error.mock.calls[0]?.[0] ?? '')).toMatch(/repository-supplied/);
+    } finally {
+      if (saved !== undefined) process.env.DEEPINDEX_MODEL_PATH = saved;
+      error.mockRestore();
+    }
+  });
+
+  // (f2) enabled=true + model missing → one actionable warning per process.
+  it('autoEmbedStep with semantic enabled and no model warns once', async () => {
+    const emptyCache = join(tmpDir, 'empty-model-cache');
+    mkdirSync(emptyCache, { recursive: true });
+    process.env.DEEPINDEX_MODEL_CACHE_DIR = emptyCache;
+    writeFileSync(
+      join(fixtureCopy, '.deepindex.toml'),
+      '[semantic]\nenabled = true\nmodel = minilm\n'
+    );
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const loader = vi.fn(async (m: string) => fakeEmbedder(m));
+    try {
+      await autoEmbedStep(db, fixtureCopy, { loader });
+      await autoEmbedStep(db, fixtureCopy, { loader });
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(String(error.mock.calls[0]![0])).toContain(
+        'enabled but the model is not cached'
+      );
+      expect(loader).not.toHaveBeenCalled();
+    } finally {
+      error.mockRestore();
+      delete process.env.DEEPINDEX_MODEL_CACHE_DIR;
     }
   });
 
@@ -286,5 +345,52 @@ describe('review-fix W2: orphan purge + mismatch convergence', () => {
     expect(row.label.length).toBeGreaterThan(0);
     expect(row.snippet.length).toBeGreaterThan(0);
     expect(row.snippet).not.toContain('\n');
+  });
+
+  it('reports how many docs it is about to embed', async () => {
+    const log = vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      await embed(db, { rootDir: fixtureCopy, embedder: fakeEmbedder() });
+      expect(
+        log.mock.calls.some((call) => /embedding \d+ (entity|symbol|module|doc) docs/.test(String(call[0])))
+      ).toBe(true);
+    } finally {
+      log.mockRestore();
+    }
+  });
+
+  it('embeds a large corpus in bounded batches instead of one call per kind', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-embed-batch-'));
+    const batchDb = initDb(join(dir, 'batch.db'));
+    try {
+      const fileId = Number(
+        batchDb
+          .prepare('INSERT INTO files (path, hash, mtime, size) VALUES (?, ?, ?, ?)')
+          .run('src/many.ts', 'h', 1, 1).lastInsertRowid
+      );
+      for (let index = 0; index < 150; index++) {
+        batchDb
+          .prepare(
+            'INSERT INTO symbols (file_id, name, kind, start_line, end_line, exported) VALUES (?, ?, ?, 0, 5, 1)'
+          )
+          .run(fileId, `many${index}`, 'function');
+      }
+      const sizes: number[] = [];
+      const embedder: Embedder = {
+        model: 'batch-fake',
+        dim: 384,
+        embed: async (texts) => {
+          sizes.push(texts.length);
+          return texts.map(fakeVec);
+        },
+      };
+      const result = await embed(batchDb, { rootDir: dir, embedder });
+      expect(result.embedded).toBeGreaterThanOrEqual(150);
+      expect(Math.max(...sizes)).toBeLessThanOrEqual(64);
+      expect(sizes.filter((size) => size > 0).length).toBeGreaterThan(1);
+    } finally {
+      batchDb.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

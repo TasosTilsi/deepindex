@@ -1,10 +1,10 @@
 import type Database from 'better-sqlite3';
 import { searchEntities, type SearchHit } from '../git/search.js';
 import { retrieve } from '../retrieve.js';
-import { ensureVecTables, vecSearch, type VecTable } from './vec.js';
+import { vecSearch, type VecTable } from './vec.js';
 import { firstLine } from './knowledge.js';
-import { getEmbedder, resolveModelName, type Embedder } from './embedder.js';
-import { loadSemanticConfig } from './config.js';
+import { getEmbedder, type Embedder } from './embedder.js';
+import { semanticState } from './embed.js';
 
 // Hybrid search core (D-28/D-28b): fuse three ranked sources — FTS5 entities
 // (searchEntities), vec KNN over the lazy vec0 tables, and retrieve() file
@@ -15,10 +15,11 @@ import { loadSemanticConfig } from './config.js';
 // so semantic/hybrid modes await the query embedding. Call sites: CLI search
 // verb, MCP semantic_search handler, /api/search?mode= branch.
 //
-// Degradation (SRSR-03): lexical mode returns searchEntities output VERBATIM
-// (byte-identical pin); semantic mode falls back to lexically-wrapped entity
-// hits when semantic is disabled, the extension is unavailable, vec tables
-// are empty, or the embedder cannot load (RSK-4 — never throws past here).
+// Degradation (SRSR-03, v0.4.0): lexical mode returns searchEntities output
+// VERBATIM (byte-identical pin); hybrid/semantic fall back to lexically-wrapped
+// entity hits whenever semanticState is not `ready` — disabled, uncached,
+// extension unavailable, empty vectors, or an embedder load failure (RSK-4 —
+// never throws past here). `onDegrade` reports the reason to the surface.
 
 export type HitKind = 'entity' | 'symbol' | 'module' | 'doc' | 'file';
 
@@ -46,6 +47,8 @@ export interface HybridSearchOptions {
   embedder?: Embedder;
   /** Loader-spy injection — called with the resolved model name. */
   loader?: (m: string) => Promise<Embedder>;
+  /** Called once when the request falls back to lexical; carries the reason. */
+  onDegrade?: (reason: string) => void;
 }
 
 /** Deterministic kind tie-break order (OQ-11): identical fused scores render
@@ -72,10 +75,6 @@ function compareHits(a: HybridHit, b: HybridHit): number {
     KIND_RANK[a.kind] - KIND_RANK[b.kind] ||
     (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
   );
-}
-
-function metaRowCount(db: Database.Database): number {
-  return (db.prepare('SELECT COUNT(*) c FROM embeddings_meta').get() as { c: number }).c;
 }
 
 /** E-01/E-17 fallback contract: searchEntities hits wrapped as entity-kind
@@ -184,33 +183,29 @@ export async function hybridSearch(
     return searchEntities(db, query, limit);
   }
 
-  const cfg = loadSemanticConfig(repoPath);
-  const model = resolveModelName(cfg);
+  // One degradation contract (v0.4.0): not-ready means the lexical page,
+  // whichever mode was requested. `onDegrade` carries the reason to the
+  // surface (CLI, MCP) that reports it.
+  const st = semanticState(db, repoPath, {
+    modelAvailable: Boolean(opts.embedder ?? opts.loader),
+  });
+  if (st.state !== 'ready') {
+    opts.onDegrade?.(st.reason ?? st.state);
+    return lexicalFallback(db, query, limit);
+  }
 
   if (mode === 'semantic') {
-    if (!cfg.enabled) {
-      return lexicalFallback(db, query, limit);
-    }
-    const cap = ensureVecTables(db);
-    if (!cap.ok) {
-      console.warn(`hybridSearch: ${cap.error} — semantic mode degraded to lexical`);
-      return lexicalFallback(db, query, limit);
-    }
-    if (metaRowCount(db) === 0) {
-      console.warn('hybridSearch: no embedded docs — semantic mode degraded to lexical');
-      return lexicalFallback(db, query, limit);
-    }
     try {
-      const embedder = await getEmbedder(model, {
-        modelPath: cfg.modelPath,
+      const embedder = await getEmbedder(st.model, {
+        modelPath: st.modelPathTrusted ? st.modelPath : undefined,
         embedder: opts.embedder,
         loader: opts.loader,
       });
       const [queryVec] = await embedder.embed([query]);
       return vecHits(db, queryVec ?? [], limit);
     } catch (e) {
-      console.warn(
-        `hybridSearch: semantic layer unavailable (${
+      opts.onDegrade?.(
+        `semantic layer unavailable (${
           e instanceof Error ? e.message : String(e)
         }) — degraded to lexical`
       );
@@ -218,9 +213,9 @@ export async function hybridSearch(
     }
   }
 
-  // mode 'hybrid': three ranked lists → rrfFuse. Vec list stays empty (and
-  // the fusion degrades to FTS5 + file) whenever semantic is unavailable —
-  // no meta rows, extension failure, or embedder failure (RSK-4).
+  // mode 'hybrid': three ranked lists → rrfFuse. The vec list is the only
+  // optional one: an embedder failure keeps FTS + file fusion and reports the
+  // degradation (RSK-4).
   const lists: { hit: HybridHit }[][] = [
     searchEntities(db, query, limit).map((h) => ({
       hit: {
@@ -233,25 +228,20 @@ export async function hybridSearch(
       },
     })),
   ];
-  if (metaRowCount(db) > 0) {
-    const cap = ensureVecTables(db);
-    if (cap.ok) {
-      try {
-        const embedder = await getEmbedder(model, {
-          modelPath: cfg.modelPath,
-          embedder: opts.embedder,
-          loader: opts.loader,
-        });
-        const [queryVec] = await embedder.embed([query]);
-        lists.push(vecHits(db, queryVec ?? [], limit).map((hit) => ({ hit })));
-      } catch (e) {
-        console.warn(
-          `hybridSearch: semantic layer unavailable (${
-            e instanceof Error ? e.message : String(e)
-          }) — hybrid degrades to FTS + file fusion`
-        );
-      }
-    }
+  try {
+    const embedder = await getEmbedder(st.model, {
+      modelPath: st.modelPathTrusted ? st.modelPath : undefined,
+      embedder: opts.embedder,
+      loader: opts.loader,
+    });
+    const [queryVec] = await embedder.embed([query]);
+    lists.push(vecHits(db, queryVec ?? [], limit).map((hit) => ({ hit })));
+  } catch (e) {
+    opts.onDegrade?.(
+      `semantic layer unavailable (${
+        e instanceof Error ? e.message : String(e)
+      }) — hybrid degrades to FTS + file fusion`
+    );
   }
   lists.push(
     retrieve(db, query, { topK: limit }).map((r) => ({

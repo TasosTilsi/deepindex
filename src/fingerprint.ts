@@ -20,7 +20,8 @@ function computeConfidence(signals: FingerprintSignals): number {
   return round3(hashStable * 0.4 + importsResolved * 0.3 + testsPass * 0.3);
 }
 
-function clamp01(n: number): number {
+/** Clamp a value into [0, 1]. Exported: health.ts had a verbatim copy. */
+export function clamp01(n: number): number {
   if (n < 0) return 0;
   if (n > 1) return 1;
   return n;

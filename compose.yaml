@@ -1,0 +1,55 @@
+# Optional Docker path. The local CLI remains the default.
+#
+#   docker compose build
+#   docker compose run --rm index          # index the repo mounted at /repo -> /data/index.db
+#   docker compose up -d deepindex         # dashboard + POST /context on http://localhost:7352
+#
+# The dashboard is unauthenticated and binds loopback only. The container uses host
+# networking so 127.0.0.1 is the host's loopback; nothing is published to the LAN.
+#
+# The repository is mounted read-only: the index never writes into it. The store and the
+# semantic model cache live in named volumes, so repeated runs are incremental.
+
+name: deepindex
+
+services:
+  deepindex:
+    build: .
+    image: deepindex:local
+    command: ["serve", "--host", "127.0.0.1", "-p", "${DEEPINDEX_PORT:-7352}", "-d", "/data/index.db"]
+    network_mode: host
+    environment:
+      DEEPINDEX_MODEL_CACHE_DIR: /models
+    volumes:
+      - "${DEEPINDEX_REPO:-.}:/repo:ro"
+      - deepindex-data:/data
+      - deepindex-models:/models
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://127.0.0.1:7352/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+  index:
+    profiles: ["tools"]
+    build: .
+    image: deepindex:local
+    command: ["index", "/repo", "-d", "/data/index.db"]
+    environment:
+      DEEPINDEX_MODEL_CACHE_DIR: /models
+    volumes:
+      - "${DEEPINDEX_REPO:-.}:/repo:ro"
+      - deepindex-data:/data
+      - deepindex-models:/models
+
+volumes:
+  deepindex-data:
+  deepindex-models:

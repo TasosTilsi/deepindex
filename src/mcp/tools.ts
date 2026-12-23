@@ -1,12 +1,51 @@
-// Phase 6: MCP tools — 6 read-only tools over the merged store (D-07/D-11).
+// Phase 6: MCP tools — 13 optional read-only tools plus the default `deepindex_recall`
+// over the merged store (D-07/D-11).
 // All logging to stderr only (never stdout — corrupts MCP protocol).
 
 import type Database from 'better-sqlite3';
 import { z } from 'zod';
+import { REFERENCE_KINDS } from '../types.js';
 import { searchEntities, getRelatedRecursive, type SearchHit } from '../git/search.js';
 import { syncSafe } from '../git/indexer.js';
 import { projectFullGraph } from '../graph/projection.js';
 import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
+import { repoRootFor } from '../graph/db.js';
+import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
+import { findSymbols, resolveTarget, symbolContext, callers, callees } from '../graph/query.js';
+import { impact } from '../graph/analysis.js';
+import { explain } from '../explain.js';
+import { recallHybrid } from '../recall.js';
+import { symbolHistory, fileHistory } from '../git/history.js';
+import type {
+  CallHit,
+  ExplainResult,
+  ImpactReport,
+  Page,
+  RecallResult,
+  ReferenceKind,
+  SymbolCommit,
+  SymbolDef,
+  SymbolHistory,
+  UsageHit,
+} from '../types.js';
+
+/** The MCP shape for an unresolvable target. */
+type McpTargetError =
+  | { error: 'ambiguous'; candidates: SymbolDef[] }
+  | { error: 'not found'; symbol: string | number };
+
+/** Resolve a target, mapping failure to the MCP error envelope. */
+function resolveMcpTarget(
+  db: Database.Database,
+  input: string | number
+): { symbol: SymbolDef } | McpTargetError {
+  const resolution = resolveTarget(db, input);
+  if (resolution.ok) return { symbol: resolution.symbol };
+  if (resolution.reason === 'ambiguous') {
+    return { error: 'ambiguous', candidates: resolution.candidates };
+  }
+  return { error: 'not found', symbol: input };
+}
 
 // --- Tool schemas (zod) ---
 
@@ -36,14 +75,95 @@ export const typeListSchema = {
   limit: z.number().int().min(1).max(100).default(20).optional(),
 };
 
+// --- v0.4.0 symbol intelligence schemas ---
+
+/** Shared symbol target grammar: id, `#id`, `path:name`, `path#name`, bare name,
+ *  or `Class.method` (see `resolveSymbolTarget`). */
+const symbolTargetSchema = z
+  .union([z.string(), z.number().int()])
+  .describe('Symbol id, #id, path:name, path#name, bare name, or Class.method');
+
+export const findSymbolSchema = {
+  query: z.string().describe('Symbol name or substring to search for'),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+  kind: z.string().optional().describe('Exact symbol kind filter (e.g. function, class)'),
+};
+
+export const findUsagesSchema = {
+  symbol: symbolTargetSchema,
+  kind: z.enum(REFERENCE_KINDS).optional().describe('Only return this reference kind'),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+  offset: z.number().int().min(0).default(0).optional(),
+  includeUnresolved: z
+    .boolean()
+    .default(false)
+    .optional()
+    .describe('Include same-name occurrences that resolved to no symbol'),
+};
+
+export const callGraphSchema = {
+  symbol: symbolTargetSchema,
+  direction: z.enum(['callers', 'callees', 'both']).default('both').optional(),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(DEFAULT_LIMIT).optional(),
+  offset: z.number().int().min(0).default(0).optional(),
+};
+
+export const impactSchema = {
+  symbol: symbolTargetSchema,
+  depth: z.number().int().min(0).max(10).default(3).optional(),
+  include_tests: z.boolean().default(true).optional(),
+};
+
+export const explainSymbolSchema = {
+  symbol: symbolTargetSchema,
+  budget: z.number().int().min(0).max(20_000).default(4_000).optional(),
+  history: z.boolean().default(true).optional(),
+  include_snippets: z.boolean().default(false).optional(),
+};
+
+/** 0.4.0 task-scoped surface: one call for "what do I need for this task?". */
+export const recallSchema = {
+  task: z.string().describe('Task or question to gather context for'),
+  maxTokens: z.number().int().min(0).max(20_000).default(4_000).optional(),
+  path: z
+    .string()
+    .optional()
+    .describe('Only match files under this repository-relative path prefix'),
+  minConfidence: z
+    .enum(['exact', 'heuristic', 'unresolved'])
+    .default('heuristic')
+    .optional()
+    .describe('Attach a fallback notice when the match is weaker than this'),
+  includeCode: z
+    .boolean()
+    .default(false)
+    .optional()
+    .describe('Keep verbatim source slices when the budget is tight (code requests)'),
+};
+
+/** `history` and the standalone verb default to 50 commits; the other tools page at 20. */
+const HISTORY_DEFAULT_LIMIT = 50;
+
+export const symbolHistorySchema = {
+  symbol: z
+    .union([z.string(), z.number().int()])
+    .optional()
+    .describe('Exactly one of symbol/path: symbol id, #id, path:name, path#name, or bare name'),
+  path: z
+    .string()
+    .optional()
+    .describe('Exactly one of symbol/path: repository-relative file path'),
+  limit: z.number().int().min(1).max(MAX_LIMIT).default(HISTORY_DEFAULT_LIMIT).optional(),
+};
+
 // --- Tool implementations ---
 
 /** search_knowledge — FTS5 search across entity name+content.
  *  DI-06: sync first — long-lived MCP sessions must see commits made after
  *  serve start (syncSafe is non-fatal; stderr stays protocol-clean). */
 export function searchKnowledge(db: Database.Database, args: { query: string; limit?: number }) {
-  syncSafe(db, process.cwd());
-  const hits = searchEntities(db, args.query, args.limit ?? 20);
+  syncSafe(db, repoRootFor(db));
+  const hits = searchEntities(db, args.query, args.limit ?? DEFAULT_LIMIT);
   return {
     results: hits.map((h) => ({
       id: h.id,
@@ -59,17 +179,37 @@ export function searchKnowledge(db: Database.Database, args: { query: string; li
 /** semantic_search — hybrid RRF search (D-28b). ASYNC: the embedder contract
  *  is async (ONNX inference). The embedder model resolves inside hybridSearch
  *  from the [semantic] config at the repo (D-24) — no model threading. */
+export interface SemanticSearchResult {
+  results: HybridHit[] | SearchHit[];
+  /** The mode the caller asked for (the machine escape hatch stays). */
+  mode: 'lexical' | 'semantic' | 'hybrid';
+  /** True when the server answered lexically because semantic was not ready. */
+  degraded: boolean;
+  degraded_reason?: string;
+}
+
 export async function semanticSearch(
   db: Database.Database,
   args: { query: string; limit?: number; mode?: 'lexical' | 'semantic' | 'hybrid' }
-): Promise<{ results: HybridHit[] | SearchHit[] }> {
-  syncSafe(db, process.cwd());
+): Promise<SemanticSearchResult> {
+  syncSafe(db, repoRootFor(db));
+  const mode = args.mode ?? 'hybrid';
+  let degradedReason: string | undefined;
+  const results = await hybridSearch(db, args.query, {
+    mode,
+    limit: args.limit ?? DEFAULT_LIMIT,
+    repoPath: repoRootFor(db),
+    onDegrade: (reason) => {
+      degradedReason = reason;
+    },
+  });
+  // Degradation is a successful result with flags — never an `error`, so the
+  // MCP envelope is not isError.
   return {
-    results: await hybridSearch(db, args.query, {
-      mode: args.mode,
-      limit: args.limit ?? 20,
-      repoPath: process.cwd(),
-    }),
+    results,
+    mode,
+    degraded: degradedReason !== undefined,
+    ...(degradedReason !== undefined ? { degraded_reason: degradedReason } : {}),
   };
 }
 
@@ -77,7 +217,7 @@ export async function semanticSearch(
  *  linked symbols + data-flow context (D-11, MCP-03). Syncs first (DI-06) —
  *  an entity from a fresh commit must be findable by name. */
 export function getEntity(db: Database.Database, args: { entity_id: string }) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const row = db
     .prepare('SELECT id, type, name, content, commit_sha, created_at, last_seen FROM entities WHERE id = ?')
     .get(args.entity_id) as EntityRow | undefined;
@@ -156,7 +296,7 @@ function requirementContext(db: Database.Database, reqId: string) {
 /** get_backlinks — multi-hop traversal with cycle guard. Enriched with
  *  linked symbols + data-flow (D-11). Syncs first (DI-06). */
 export function getBacklinks(db: Database.Database, args: { entity_id: string; hops?: number }) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const row = db.prepare('SELECT id FROM entities WHERE id = ? OR name = ?').get(args.entity_id, args.entity_id) as
     | { id: string }
     | undefined;
@@ -178,21 +318,190 @@ export function getBacklinks(db: Database.Database, args: { entity_id: string; h
 /** Type-filtered entity lists. Syncs first (DI-06) — covers the
  *  get_decisions/get_bugs/get_patterns tools. */
 export function listByType(db: Database.Database, type: string, limit: number) {
-  syncSafe(db, process.cwd());
+  syncSafe(db, repoRootFor(db));
   const rows = db
     .prepare('SELECT id, type, name, content, commit_sha FROM entities WHERE type = ? ORDER BY created_at DESC LIMIT ?')
     .all(type, limit) as EntityRow[];
   return { results: rows };
 }
 
+
+/** Kept as the published helpers their MCP tool names map to; `listByType` does the work. */
 export function getDecisions(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'decision', args.limit ?? 20);
+  return listByType(db, 'decision', args.limit ?? DEFAULT_LIMIT);
 }
 export function getBugs(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'bug_fix', args.limit ?? 20);
+  return listByType(db, 'bug_fix', args.limit ?? DEFAULT_LIMIT);
 }
 export function getPatterns(db: Database.Database, args: { limit?: number }) {
-  return listByType(db, 'pattern', args.limit ?? 20);
+  return listByType(db, 'pattern', args.limit ?? DEFAULT_LIMIT);
+}
+
+// --- v0.4.0 symbol intelligence tools ---
+// Every handler is read-only and syncs git index metadata first (DI-06), exactly
+// like the existing query tools. Results are JSON-serializable and bounded by
+// explicit defaults (limit 20).
+
+/** find_symbol — ranked, bounded symbol declaration lookup. */
+export function findSymbol(
+  db: Database.Database,
+  args: { query: string; limit?: number; kind?: string }
+): { definitions: SymbolDef[] } {
+  syncSafe(db, repoRootFor(db));
+  return {
+    definitions: findSymbols(db, args.query, {
+      limit: args.limit ?? DEFAULT_LIMIT,
+      kind: args.kind,
+    }),
+  };
+}
+
+/** find_usages — one resolved symbol plus a truthful page of its occurrences.
+ *  Ambiguous and unknown targets are reported explicitly, never as an empty page. */
+export function findUsages(
+  db: Database.Database,
+  args: {
+    symbol: string | number;
+    kind?: ReferenceKind;
+    limit?: number;
+    offset?: number;
+    includeUnresolved?: boolean;
+  }
+):
+  | { symbol: SymbolDef; usages: Page<UsageHit> }
+  | McpTargetError {
+  syncSafe(db, repoRootFor(db));
+  const context = symbolContext(db, args.symbol, {
+    usageLimit: args.limit ?? DEFAULT_LIMIT,
+    offset: args.offset ?? 0,
+    kinds: args.kind !== undefined ? [args.kind] : undefined,
+    includeUnresolved: args.includeUnresolved === true,
+  });
+  if (context === null) return { error: 'not found', symbol: args.symbol };
+  if ('error' in context) return context;
+  return { symbol: context.symbol, usages: context.usages };
+}
+
+/** call_graph — direct caller and/or callee pages for one resolved symbol.
+ *  Each `CallHit` pairs the occurrence's `callSitePath`/`line` with the target
+ *  symbol's definition (`symbol.path`/`symbol.name`).
+ *  These are direct pages; no depth parameter is advertised or accepted. */
+export function callGraph(
+  db: Database.Database,
+  args: {
+    symbol: string | number;
+    direction?: 'callers' | 'callees' | 'both';
+    limit?: number;
+    offset?: number;
+  }
+):
+  | { callers?: Page<CallHit>; callees?: Page<CallHit> }
+  | McpTargetError {
+  syncSafe(db, repoRootFor(db));
+  const target = resolveMcpTarget(db, args.symbol);
+  if ('error' in target) return target;
+
+  const direction = args.direction ?? 'both';
+  const limit = args.limit ?? DEFAULT_LIMIT;
+  const offset = args.offset ?? 0;
+  const result: { callers?: Page<CallHit>; callees?: Page<CallHit> } = {};
+  if (direction === 'callers' || direction === 'both') {
+    result.callers = callers(db, target.symbol.id, { limit, offset });
+  }
+  if (direction === 'callees' || direction === 'both') {
+    result.callees = callees(db, target.symbol.id, { limit, offset });
+  }
+  return result;
+}
+
+/** impact — blast radius for one resolved symbol. */
+export function impactTool(
+  db: Database.Database,
+  args: { symbol: string | number; depth?: number; include_tests?: boolean }
+):
+  | ImpactReport
+  | McpTargetError {
+  syncSafe(db, repoRootFor(db));
+  const target = resolveMcpTarget(db, args.symbol);
+  if ('error' in target) return target;
+
+  const report = impact(db, target.symbol.id, {
+    depth: args.depth,
+    includeTests: args.include_tests ?? true,
+  });
+  return report ?? { error: 'not found', symbol: args.symbol };
+}
+
+/** explain_symbol — composite answer, budgeted and history-on by default. */
+export function explainSymbol(
+  db: Database.Database,
+  args: {
+    symbol: string | number;
+    budget?: number;
+    history?: boolean;
+    include_snippets?: boolean;
+  }
+):
+  | ExplainResult
+  | McpTargetError {
+  syncSafe(db, repoRootFor(db));
+  const result = explain(db, repoRootFor(db), args.symbol, {
+    budgetTokens: args.budget ?? 4_000,
+    history: args.history ?? true,
+    includeSnippets: args.include_snippets ?? false,
+  });
+  if (result === null) return { error: 'not found', symbol: args.symbol };
+  return result;
+}
+
+/** deepindex_recall — task-scoped composite: symbols, source, paths, knowledge. */
+export async function recallTool(
+  db: Database.Database,
+  args: {
+    task: string;
+    maxTokens?: number;
+    path?: string;
+    minConfidence?: 'exact' | 'heuristic' | 'unresolved';
+    includeCode?: boolean;
+  }
+): Promise<RecallResult> {
+  syncSafe(db, repoRootFor(db));
+  // Hybrid when vectors are ready; the lexical answer otherwise, byte-identical
+  // to the sync `recall` library call.
+  return recallHybrid(db, repoRootFor(db), args.task, {
+    budgetTokens: args.maxTokens ?? 4_000,
+    path: args.path,
+    confidenceFloor: args.minConfidence ?? 'heuristic',
+    includeCode: args.includeCode ?? false,
+  });
+}
+
+/** symbol_history — exactly one of `symbol` (timeline) or `path` (file page). */
+export function symbolHistoryTool(
+  db: Database.Database,
+  args: { symbol?: string | number; path?: string; limit?: number }
+):
+  | { history: SymbolHistory }
+  | { history: Page<SymbolCommit> }
+  | { error: 'missing argument' | 'pass exactly one of symbol or path' }
+  | McpTargetError {
+  syncSafe(db, repoRootFor(db));
+  const hasSymbol = args.symbol !== undefined;
+  const hasPath = args.path !== undefined && args.path !== '';
+  if (hasSymbol === hasPath) {
+    return { error: hasSymbol ? 'pass exactly one of symbol or path' : 'missing argument' };
+  }
+
+  const limit = args.limit ?? HISTORY_DEFAULT_LIMIT;
+  if (hasPath) {
+    return { history: fileHistory(db, args.path!, { limit }) };
+  }
+
+  const target = resolveMcpTarget(db, args.symbol!);
+  if ('error' in target) return target;
+  const history = symbolHistory(db, repoRootFor(db), target.symbol.id, { limit });
+  if (history === null) return { error: 'not found', symbol: args.symbol! };
+  return { history };
 }
 
 // --- Helpers ---

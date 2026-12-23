@@ -1,15 +1,23 @@
 // Phase 2: Retrieval — tokenize, tfidf, retrieve. Hybrid ranking = 0.6*tfidf + 0.4*graphProximity.
 
 import type Database from 'better-sqlite3';
-import { readFileSync, existsSync } from 'node:fs';
 import { getSymbolByName, getDependents } from './graph/symbol-graph.js';
+import { pathNoiseFactor } from './graph/path-noise.js';
+import { escapeLike } from './graph/query.js';
+import { readTextWithin } from './fs-safe.js';
 import type { RetrieveHit, RetrieveSymbol } from './types.js';
 
 export const DEFAULT_TOP_K = 10;
 
 export function tokenize(text: string): string[] {
   if (!text) return [];
-  const lower = text.toLowerCase();
+  // Split camelCase and PascalCase before lowercasing: a path token like
+  // `FileViewer` must match the words "file" and "viewer", which it never did
+  // as the single token `fileviewer`.
+  const separated = text
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2');
+  const lower = separated.toLowerCase();
   const parts = lower.split(/[^a-z0-9_]+/);
   const seen = new Set<string>();
   const out: string[] = [];
@@ -102,7 +110,7 @@ export function retrieve(
   const seedSymbolIds = new Set<number>();
   const allSeedRows: SymbolLite[] = [];
   const fileDepth = new Map<number, number>();
-  const pathLike = db.prepare('SELECT id FROM files WHERE LOWER(path) LIKE ?');
+  const pathLike = db.prepare(`SELECT id FROM files WHERE LOWER(path) LIKE ? ESCAPE '\\'`);
   for (const t of seedTerms) {
     const exact = getSymbolByName(db, t);
     for (const r of exact) {
@@ -121,9 +129,9 @@ export function retrieve(
     const like = db
       .prepare(
         `SELECT id, file_id, name, kind, start_line, end_line, exported
-         FROM symbols WHERE LOWER(name) LIKE ?`
+         FROM symbols WHERE LOWER(name) LIKE ? ESCAPE '\\'`
       )
-      .all(`%${t}%`) as {
+      .all(`%${escapeLike(t)}%`) as {
         id: number;
         file_id: number;
         name: string;
@@ -145,7 +153,7 @@ export function retrieve(
         exported: r.exported === 1,
       });
     }
-    for (const r of pathLike.all(`%${t}%`) as { id: number }[]) {
+    for (const r of pathLike.all(`%${escapeLike(t)}%`) as { id: number }[]) {
       if (!fileDepth.has(r.id)) fileDepth.set(r.id, 0);
     }
   }
@@ -173,6 +181,33 @@ export function retrieve(
   }
   const fileIds = [...fileDepth.keys()];
 
+  // 2b) Additive counts per hit file, in two grouped queries (never per symbol):
+  //     usageCount = occurrence rows located in the file;
+  //     callerCount = resolved rows targeting symbols declared in the file.
+  const filePlaceholders = fileIds.map(() => '?').join(',');
+  const usageCounts = new Map<number, number>();
+  const usageRows = db
+    .prepare(
+      `SELECT file_id AS fileId, COUNT(*) AS count
+         FROM symbol_refs
+        WHERE file_id IN (${filePlaceholders})
+        GROUP BY file_id`
+    )
+    .all(...fileIds) as { fileId: number; count: number }[];
+  for (const row of usageRows) usageCounts.set(row.fileId, row.count);
+
+  const callerCounts = new Map<number, number>();
+  const callerRows = db
+    .prepare(
+      `SELECT s.file_id AS fileId, COUNT(*) AS count
+         FROM symbol_refs r
+         JOIN symbols s ON s.id = r.target_symbol_id
+        WHERE s.file_id IN (${filePlaceholders})
+        GROUP BY s.file_id`
+    )
+    .all(...fileIds) as { fileId: number; count: number }[];
+  for (const row of callerRows) callerCounts.set(row.fileId, row.count);
+
   // 3) Build docs for tfidf: file path tokens + exported symbol name tokens.
   const fileRows = db
     .prepare(
@@ -183,10 +218,11 @@ export function retrieve(
 
   const symbolRows = db
     .prepare(
-      `SELECT file_id, name, kind, start_line, end_line, exported
+      `SELECT id, file_id, name, kind, start_line, end_line, exported
        FROM symbols WHERE file_id IN (${fileIds.map(() => '?').join(',')})`
     )
     .all(...fileIds) as {
+      id: number;
       file_id: number;
       name: string;
       kind: string;
@@ -198,6 +234,7 @@ export function retrieve(
   for (const s of symbolRows) {
     const arr = symbolsByFile.get(s.file_id) ?? [];
     arr.push({
+      id: s.id,
       name: s.name,
       kind: s.kind,
       startLine: s.start_line,
@@ -220,7 +257,10 @@ export function retrieve(
     fileIds.map((fid, i) => {
       const depth = fileDepth.get(fid) ?? 3;
       const proximity = 1 / (1 + depth);
-      const score = 0.6 * (tf[i] ?? 0) + 0.4 * proximity;
+      // Noise penalty: tests and vendored/generated paths still compete, but a
+      // genuinely better source match always outranks them on equal footing.
+      const noise = pathNoiseFactor(filePathById.get(fid) ?? '');
+      const score = (0.6 * (tf[i] ?? 0) + 0.4 * proximity) * noise;
       return {
         fileId: fid,
         score,
@@ -238,6 +278,8 @@ export function retrieve(
       score: r.score,
       symbols: r.symbols,
       summary,
+      usageCount: usageCounts.get(r.fileId) ?? 0,
+      callerCount: callerCounts.get(r.fileId) ?? 0,
     };
   });
 }
@@ -248,30 +290,34 @@ function buildSummary(
   symbols: RetrieveSymbol[]
 ): string {
   if (!repoPath || !relPath) return '';
-  const absPath = `${repoPath.replace(/\/+$/, '')}/${relPath}`;
-  if (!existsSync(absPath)) return '';
   let text: string;
   try {
-    text = readFileSync(absPath, 'utf8');
+    // `relPath` is a stored row, so a shipped database can point it outside the
+    // repository. The summary must answer with nothing rather than leak a file.
+    text = readTextWithin(repoPath, relPath);
   } catch {
     return '';
   }
   const lines = text.split('\n');
-  const excerpts: string[] = [];
+  // Build incrementally and cap each excerpt: a minified file is one enormous line,
+  // and joining thousands of full-line excerpts exceeds the JS string limit.
+  let summary = '';
   for (const s of symbols) {
-    if (s.startLine < 1 || s.endLine < s.startLine) {
-      excerpts.push(s.name);
-      continue;
+    if (summary.length > 200) break;
+    let excerpt = s.name;
+    if (s.startLine >= 0 && s.endLine >= s.startLine) {
+      // Symbol rows are 0-based tree-sitter rows; slice end is exclusive.
+      const start = s.startLine;
+      const end = Math.min(s.endLine + 1, lines.length);
+      const slice = lines.slice(start, end);
+      const found = slice.find(
+        (l) => /^\s*([^/\s#*].*)$/.test(l) && !/^\s*(\/\/|\/\*|\*|#)/.test(l)
+      );
+      if (found) excerpt = found.trim().slice(0, 120);
     }
-    const start = s.startLine - 1;
-    const end = Math.min(s.endLine, lines.length);
-    const slice = lines.slice(start, end);
-    const found = slice.find(
-      (l) => /^\s*([^/\s#*].*)$/.test(l) && !/^\s*(\/\/|\/\*|\*|#)/.test(l)
-    );
-    excerpts.push(found ? found.trim() : s.name);
+    if (summary !== '') summary += ' | ';
+    summary += excerpt;
   }
-  let summary = excerpts.join(' | ');
   if (summary.length > 200) summary = summary.slice(0, 197) + '...';
   return summary;
 }

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
+import { maxFileBytes } from '../src/graph/ignore.js';
 
 /**
  * Index hygiene (issue #10).
@@ -45,14 +46,50 @@ describe('index ignore set', () => {
   it('skips regenerable tool caches and scratch dirs by default', async () => {
     const dir = makeRepo();
     try {
-      for (const d of ['.nx/workspace-data', '.turbo', '.gradle', 'tmp', 'node_modules/pkg']) {
+      for (const d of ['.nx/workspace-data', '.turbo', '.gradle', '.nuxt', '.svelte-kit', 'tmp', '.tmp/next-cache', 'node_modules/pkg']) {
         seed(dir, d);
       }
       const paths = await indexedPaths(dir);
       expect(paths).toContain('src/keep.ts');
-      for (const d of ['.nx/', '.turbo/', '.gradle/', 'tmp/', 'node_modules/']) {
+      for (const d of ['.nx/', '.turbo/', '.gradle/', '.nuxt/', '.svelte-kit/', 'tmp/', '.tmp/', 'node_modules/']) {
         expect(paths.some((p) => p.startsWith(d))).toBe(false);
       }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips agent tooling state directories by default', async () => {
+    // Pre-publish run: `deepindex index .` walked `.superpowers/sdd` and indexed 64 agent
+    // artifacts (.mjs/.md). Tooling state is not source and must never reach the graph.
+    const dir = makeRepo();
+    try {
+      const tooling = ['.superpowers', '.scratch', '.serena', '.opencode', '.windsurf'];
+      for (const d of tooling) {
+        seed(dir, `${d}/sdd`);
+        writeFileSync(join(dir, d, 'artifact.mjs'), 'export const noise = 1;\n');
+        writeFileSync(join(dir, d, 'notes.md'), '# agent artifact\n');
+      }
+      const paths = await indexedPaths(dir);
+      expect(paths).toContain('src/keep.ts');
+      for (const d of tooling) {
+        expect(paths.some((p) => p === d || p.startsWith(`${d}/`))).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips deepindex state and backup directories by default', async () => {
+    const dir = makeRepo();
+    try {
+      seed(dir, '.deepindex');
+      writeFileSync(join(dir, '.deepindex', 'session-abc.md'), '# session\n');
+      seed(dir, '.deepindex-backup/pkg');
+      const paths = await indexedPaths(dir);
+      expect(paths).toContain('src/keep.ts');
+      expect(paths.some((p) => p.startsWith('.deepindex/'))).toBe(false);
+      expect(paths.some((p) => p.startsWith('.deepindex-backup/'))).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -96,6 +133,48 @@ describe('index ignore set', () => {
       const paths = await indexedPaths(dir, '[index]\nignore = [unterminated\n');
       expect(paths).toContain('src/keep.ts');
       expect(paths.some((p) => p.startsWith('tmp/'))).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('honors [index] max_file_bytes and records the skipped files', async () => {
+    const dir = makeRepo();
+    try {
+      writeFileSync(
+        join(dir, 'src', 'huge.ts'),
+        `export const huge = "${'x'.repeat(200)}";\n`
+      );
+      writeFileSync(join(dir, '.deepindex.toml'), '[index]\nmax_file_bytes = 50\n');
+      const db = initDb(join(dir, 'cap.db'));
+      const stats = await buildGraph(db, dir);
+      expect(stats.skippedOversizeFiles).toContain('src/huge.ts');
+      const hugeSymbols = db
+        .prepare(
+          "SELECT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = 'src/huge.ts'"
+        )
+        .all();
+      expect(hugeSymbols).toEqual([]);
+      const keepSymbols = db
+        .prepare(
+          "SELECT s.name FROM symbols s JOIN files f ON f.id = s.file_id WHERE f.path = 'src/keep.ts'"
+        )
+        .all();
+      expect(keepSymbols.length).toBeGreaterThan(0);
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('defaults max_file_bytes to 2 MiB and ignores a malformed value', () => {
+    const dir = makeRepo();
+    try {
+      expect(maxFileBytes(dir)).toBe(2_097_152);
+      writeFileSync(join(dir, '.deepindex.toml'), '[index]\nmax_file_bytes = "big"\n');
+      expect(maxFileBytes(dir)).toBe(2_097_152);
+      writeFileSync(join(dir, '.deepindex.toml'), '[index]\nmax_file_bytes = 2048\n');
+      expect(maxFileBytes(dir)).toBe(2048);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -3,11 +3,24 @@
 // last_indexed_sha cursor (D-13).
 
 import type Database from 'better-sqlite3';
-import { walkCommits, type CommitRecord } from './walker.js';
+import { sanitizeDiff } from './sanitize.js';
+import {
+  fetchCommitDetails,
+  git,
+  gitTopLevel,
+  headSha,
+  rebaseTopLevelPaths,
+  topLevelPrefix,
+  walkCommitHeaders,
+  walkCommits,
+  type CommitRecord,
+  type GitRunner,
+} from './walker.js';
 import {
   extractDeterministic,
   deriveRelationships,
   entityId,
+  DEFAULT_MAX_RELATIONSHIPS_PER_FILE,
   type EntityRecord,
   type RelationshipRecord,
 } from './extract.js';
@@ -20,6 +33,18 @@ export interface IndexResult {
   entitiesUpdated: number;
   relationshipsWritten: number;
 }
+
+export interface GitSyncOptions {
+  /** Test seam: observe or replace every git invocation made by the sync. */
+  runGit?: GitRunner;
+}
+
+const ZERO_RESULT: IndexResult = {
+  commitsProcessed: 0,
+  entitiesInserted: 0,
+  entitiesUpdated: 0,
+  relationshipsWritten: 0,
+};
 
 /** Derive commit_type from conventional-commit prefix (D-16). */
 export function deriveCommitType(message: string): string {
@@ -41,7 +66,10 @@ function upsertCommit(db: Database.Database, c: CommitRecord): void {
        deletions=excluded.deletions, parent_sha=excluded.parent_sha, commit_type=excluded.commit_type`
   ).run(
     c.sha,
-    c.message,
+    // The message is repository input and this row is served by /api/commits; the
+    // derived entity is sanitized separately, and leaving the raw copy here kept the
+    // secret one query away.
+    sanitizeDiff(c.message),
     c.author,
     c.authorDate,
     c.committerDate,
@@ -115,8 +143,31 @@ function writeLastSha(db: Database.Database, sha: string): void {
   db.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(LAST_SHA_KEY, sha);
 }
 
+/**
+ * Rebase each commit's changed paths from the git top level onto `repoRoot`.
+ *
+ * `git diff --name-only` prints work-tree-top-level paths even when run from a
+ * subdirectory, while `files.path` is `repoRoot`-relative. Without this, a store
+ * indexed at `packages/foo` records `packages/foo/src/a.ts` in `commit_files`
+ * and every join against `files.path = 'src/a.ts'` misses — so file-level
+ * history silently returns nothing. Paths outside the indexed root (other
+ * packages in the same monorepo) are dropped rather than mis-joined.
+ *
+ * The relation is resolved once by the batch helper: rebasing the full history
+ * per path paid two realpath calls each, so `gitSync` also narrows the list to
+ * the new commits before calling this.
+ */
+function rebaseChangedPaths(commits: CommitRecord[], repoRoot: string): void {
+  const topLevel = gitTopLevel(repoRoot);
+  if (!topLevel) return;
+  const prefix = topLevelPrefix(topLevel, repoRoot);
+  for (const commit of commits) {
+    commit.filesChanged = rebaseTopLevelPaths(prefix, commit.filesChanged);
+  }
+}
+
 /** Commits after a given sha (oldest-first list). Falls back to all if sha not found. */
-function commitsAfter(commits: CommitRecord[], sha: string | null): CommitRecord[] {
+function commitsAfter<T extends { sha: string }>(commits: T[], sha: string | null): T[] {
   if (!sha) return commits;
   for (let i = 0; i < commits.length; i++) {
     if (commits[i]!.sha === sha) return commits.slice(i + 1);
@@ -145,7 +196,11 @@ function processCommits(
       commitFilesByEntity.set(entityId(e), c.filesChanged);
     }
   }
-  const rels = deriveRelationships(allEntities, commitFilesByEntity);
+  // Thread the shared default explicitly so production `git-index`/`git-sync`
+  // stay bounded on a large history by the same cap direct callers get.
+  const rels = deriveRelationships(allEntities, commitFilesByEntity, {
+    maxPerFile: DEFAULT_MAX_RELATIONSHIPS_PER_FILE,
+  });
   writeBacklinks(db, rels);
   return { inserted, updated, relationships: rels.length * 2 };
 }
@@ -153,6 +208,7 @@ function processCommits(
 /** Full rebuild: walk all commits, extract, index. */
 export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
   const commits = walkCommits(repoRoot);
+  rebaseChangedPaths(commits, repoRoot);
   const tx = db.transaction(() => {
     db.prepare('DELETE FROM metadata WHERE key = ?').run(LAST_SHA_KEY);
     const r = processCommits(db, commits);
@@ -169,13 +225,30 @@ export function gitIndex(db: Database.Database, repoRoot: string): IndexResult {
 }
 
 /** Incremental sync: only commits since last_indexed_sha; auto-init if no DB. */
-export function gitSync(db: Database.Database, repoRoot: string): IndexResult {
+export function gitSync(
+  db: Database.Database,
+  repoRoot: string,
+  opts: GitSyncOptions = {}
+): IndexResult {
+  const run = opts.runGit ?? git;
+  // One `rev-parse HEAD` decides whether there is anything to walk: an unchanged
+  // HEAD means no new commits, so skip the `git log` and its two subprocesses per
+  // commit. A merge HEAD differs from the recorded non-merge cursor and falls
+  // through to the walk, which still returns zeros.
+  const head = headSha(repoRoot, run);
   const lastSha = readLastSha(db);
-  const all = walkCommits(repoRoot);
-  const newCommits = commitsAfter(all, lastSha);
-  if (newCommits.length === 0) {
-    return { commitsProcessed: 0, entitiesInserted: 0, entitiesUpdated: 0, relationshipsWritten: 0 };
+  if (head !== '' && lastSha !== null && head === lastSha) return ZERO_RESULT;
+
+  // List headers first (one subprocess), then fetch detail only for the commits
+  // this sync will actually process.
+  const all = walkCommitHeaders(repoRoot, run);
+  const newHeaders = commitsAfter(all, lastSha);
+  if (newHeaders.length === 0) {
+    return ZERO_RESULT;
   }
+  const newCommits = fetchCommitDetails(repoRoot, newHeaders, run);
+  // Only the commits that will be processed need their paths rebased.
+  rebaseChangedPaths(newCommits, repoRoot);
   const tx = db.transaction(() => {
     const r = processCommits(db, newCommits);
     writeLastSha(db, newCommits[newCommits.length - 1]!.sha);

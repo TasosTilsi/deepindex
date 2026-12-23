@@ -19,8 +19,8 @@ describe('semantic vec layer (schema v6 + lazy vec0)', () => {
     rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  // (a) Pin: initDb NEVER requires the extension — readonly watcher/serve
-  // connections open a v6 db and never touch vec0 tables (RSK-2).
+  // (a) Pin: initDb NEVER requires the extension — readonly cache readers and
+  // serve DB copies open an older db and never touch vec0 tables (RSK-2).
   it('initDb creates embeddings_meta but no vec0 tables', () => {
     const names = (
       db.prepare('SELECT name FROM sqlite_master').all() as { name: string }[]
@@ -30,7 +30,7 @@ describe('semantic vec layer (schema v6 + lazy vec0)', () => {
     expect(names).not.toContain('symbol_vecs');
     expect(names).not.toContain('doc_vecs');
     const v = db.pragma('user_version', { simple: true }) as number;
-    expect(v).toBe(7);
+    expect(v).toBe(12);
   });
 
   // (b) Lazy creation loads the extension per connection and builds all three

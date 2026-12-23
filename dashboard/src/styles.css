@@ -646,15 +646,6 @@ body {
 .search-meta { display: flex; gap: 12px; font-family: var(--font-mono); font-size: 10px; color: var(--text-faint); text-transform: uppercase; letter-spacing: 0.1em; margin-bottom: 16px; }
 
 /* ============ Graph views ============ */
-.graph {
-  height: calc(100vh - 220px);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  background: var(--panel);
-  background-image: radial-gradient(circle at 2px 2px, rgba(17, 17, 17, 0.06) 1px, transparent 0);
-  background-size: 40px 40px;
-  position: relative;
-}
 .graph-toolbar {
   position: absolute;
   top: 14px;
@@ -667,19 +658,6 @@ body {
   padding: 6px 10px;
   border-radius: 6px;
   border: 1px solid var(--line);
-}
-.graph-legend {
-  position: absolute;
-  bottom: 14px;
-  left: 14px;
-  z-index: 5;
-  background: var(--panel);
-  padding: 12px 14px;
-  border-radius: 6px;
-  border: 1px solid var(--line);
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
 }
 .filter-btn {
   font-family: var(--font-mono);
@@ -704,6 +682,46 @@ th { font-family: var(--font-mono); font-size: 10px; text-transform: uppercase; 
 td.mono { font-family: var(--font-mono); font-size: 11.5px; color: var(--text-dim); }
 tr:hover td { background: var(--surface); }
 tr:last-child td { border-bottom: none; }
+
+/* ============ Architecture ============ */
+.arch-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+@media (max-width: 1100px) { .arch-grid { grid-template-columns: 1fr; } }
+.arch-entry {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+.arch-entry:last-child { border-bottom: none; padding-bottom: 0; }
+.arch-entry-name { font-family: var(--font-mono); font-size: 12px; color: var(--text); }
+.arch-entry-path {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+}
+.arch-cycle {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 12px 14px;
+  background: var(--surface);
+}
+.arch-cycle + .arch-cycle { margin-top: 8px; }
+.cycle-files { list-style: none; margin-top: 8px; display: flex; flex-direction: column; gap: 2px; }
+.cycle-files li {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.card table { margin-top: 4px; }
 
 /* ============ States ============ */
 .state {
@@ -823,3 +841,72 @@ tr:last-child td { border-bottom: none; }
 ::-webkit-scrollbar { width: 4px; height: 4px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: #dcdcd8; border-radius: 2px; }
+
+/* Per-selection 1-hop neighborhood (static SVG; replaces the whole-graph tab). */
+.neighborhood {
+  margin: 0 0 16px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+}
+.neighborhood svg { width: 100%; height: auto; display: block; }
+.neighborhood-label {
+  font-family: var(--font-mono);
+  font-size: 8px;
+  fill: var(--text-dim);
+}
+.neighborhood-edge-label {
+  font-family: var(--font-mono);
+  font-size: 7px;
+  fill: var(--text-dim);
+}
+.neighborhood-node.selectable { cursor: pointer; }
+.neighborhood-node.selectable:hover .neighborhood-label { fill: var(--text); }
+.neighborhood-caption {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-dim);
+  text-align: center;
+  padding-top: 4px;
+}
+
+/* Data-flow diagrams: static SVG layers / ER map, scrollable, no simulation. */
+.detail-graph { margin-top: 14px; }
+.detail-graph .neighborhood { margin: 0; padding: 0; border: none; background: transparent; }
+.datamap {
+  max-height: 70vh;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 10px;
+}
+.datamap svg { display: block; height: auto; }
+.datamap-edge { stroke: rgba(17, 17, 17, 0.16); stroke-width: 1; }
+.datamap-box { stroke: #ffffff; stroke-width: 1.5; }
+.datamap-box.service { fill: #956400; }
+.datamap-box.query { fill: #346538; }
+.datamap-box.table { fill: #1f6c9f; }
+.datamap-text { font-family: var(--font-mono); font-size: 9px; fill: #ffffff; }
+.datamap-text.dim { fill: var(--text-dim); }
+.datamap-col-label { font-family: var(--font-mono); font-size: 9px; fill: var(--text-dim); }
+.datamap-caption { font-family: var(--font-mono); font-size: 10px; color: var(--text-dim); margin: 8px 0 0; }
+
+/* Data-flow explorer: table list on the left, one table's diagram and lists on the right. */
+.dataflow-layout { display: grid; grid-template-columns: minmax(240px, 340px) minmax(0, 1fr); gap: 24px; align-items: start; }
+@media (max-width: 900px) { .dataflow-layout { grid-template-columns: 1fr; } }
+.dataflow-list { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 10px; max-height: 70vh; overflow: auto; }
+.dataflow-search { width: 100%; margin-bottom: 8px; }
+.dataflow-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  width: 100%; padding: 6px 8px; border: none; border-radius: 4px; background: transparent;
+  font-family: var(--font-mono); font-size: 11px; color: var(--text); cursor: pointer; text-align: left;
+}
+.dataflow-item:hover { background: var(--hover); }
+.dataflow-item.on { background: var(--accent); color: #ffffff; }
+.dataflow-item-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dataflow-item-count { font-size: 10px; opacity: 0.7; }
+.dataflow-detail { border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 16px; min-width: 0; }
+.dataflow-detail-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
+.datamap-toggle { display: inline-flex; align-items: center; gap: 6px; font-family: var(--font-mono); font-size: 10px; color: var(--text-dim); }

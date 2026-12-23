@@ -1,13 +1,15 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
-import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, existsSync, readFileSync, writeFileSync, mkdirSync, appendFileSync, symlinkSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
 import { initDb, closeDb } from '../src/graph/db.js';
+import { buildGraph } from '../src/graph/build.js';
 import { gitIndex } from '../src/git/indexer.js';
 import { sessionStart } from '../src/hooks/session-start.js';
 import { userPromptSubmit } from '../src/hooks/user-prompt-submit.js';
-import { postToolUse } from '../src/hooks/post-tool-use.js';
 import { sessionEnd } from '../src/hooks/session-end.js';
+import { parseHookPayload } from '../src/hooks/payload.js';
 import { installClaudeSettings } from '../src/mcp/install.js';
 import { createGitFixture } from './helpers/git-fixture.js';
 import type { Embedder } from '../src/semantic/embedder.js';
@@ -28,12 +30,15 @@ describe('hooks', () => {
   let dbPath: string;
   let FIXTURE: string;
 
-  beforeAll(() => {
+  beforeAll(async () => {
     tmpDir = mkdtempSync(join(tmpdir(), 'deepindex-hooks-'));
     dbPath = join(tmpDir, 'test.db');
     db = initDb(dbPath);
     FIXTURE = createGitFixture();
     gitIndex(db, FIXTURE);
+    // retrieve() seeds from symbols AND files paths; the git index alone leaves
+    // both empty, so build the code graph or every task returns no topFiles.
+    await buildGraph(db, FIXTURE);
   });
 
   afterAll(() => {
@@ -53,17 +58,15 @@ describe('hooks', () => {
     expect(r.ok).toBe(false);
   });
 
-  it('user-prompt-submit injects context (HOOK-02)', async () => {
+  it('user-prompt-submit emits one freshness and health line (no pointer list)', async () => {
     const r = await userPromptSubmit('counter loop', FIXTURE, dbPath);
     expect(r.ok).toBe(true);
-    expect(r.message).toContain('topFiles');
-  });
-
-  it('post-tool-use captures tool calls (HOOK-03)', () => {
-    const logDir = join(tmpDir, 'log');
-    const r = postToolUse('Read', 's1', logDir);
-    expect(r.ok).toBe(true);
-    expect(existsSync(join(logDir, 'tool-use.log'))).toBe(true);
+    expect(r.message).toMatch(/^deepindex: index (?:just now|\d+[smhd]), health \d+, recall available$/);
+    // The retrieval-shaped pointer list this hook used to push is gone: no
+    // file paths, no entity names, no JSON.
+    expect(r.message).not.toContain('topFiles');
+    expect(r.message).not.toContain('src/');
+    expect(r.message).not.toContain('{');
   });
 
   it('session-end writes summary (HOOK-03)', () => {
@@ -88,6 +91,61 @@ describe('hooks', () => {
     const r2 = installClaudeSettings(proj);
     expect(r2.mcpAdded).toBe(false);
     expect(r2.hooksAdded).toBe(false);
+  });
+
+  // The installed UserPromptSubmit/PostToolUse commands pass no prompt/tool
+  // argv — the data arrives on stdin, so the CLI must read it there.
+  it('parses prompt and tool name from hook stdin', () => {
+    expect(
+      parseHookPayload(
+        JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'auth', session_id: 's1' })
+      )
+    ).toMatchObject({ prompt: 'auth', sessionId: 's1' });
+    expect(
+      parseHookPayload(
+        JSON.stringify({ hook_event_name: 'PostToolUse', tool_name: 'Read', session_id: 's1' })
+      )
+    ).toMatchObject({ toolName: 'Read', sessionId: 's1' });
+  });
+
+  it('uses the prompt from stdin in the installed hook command', async () => {
+    const prompt = await runHook(
+      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath],
+      tmpDir,
+      JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'counter loop', session_id: 's1' })
+    );
+    expect(prompt.code).toBe(0);
+    expect(prompt.stdout.trim()).toMatch(
+      /^deepindex: index (?:just now|\d+[smhd]), health \d+, recall available$/
+    );
+  });
+
+  // The prompt hook no longer reads the task at all — it reports freshness and
+  // health only — so `--task` has no observable effect to test here. The flag
+  // stays accepted for the OpenCode argv path, which still passes nothing.
+  it('user-prompt-submit never echoes the prompt text', async () => {
+    const prompt = await runHook(
+      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath],
+      tmpDir,
+      JSON.stringify({ hook_event_name: 'UserPromptSubmit', prompt: 'zzz_no_such_term', session_id: 's1' })
+    );
+    expect(prompt.code).toBe(0);
+    expect(prompt.stdout).not.toContain('zzz_no_such_term');
+  });
+
+  // `--task` stays accepted for the OpenCode argv path but is deliberately
+  // unused now that the hook reports freshness only: prove it neither errors
+  // nor changes the line.
+  it('accepts --task and ignores it', async () => {
+    const prompt = await runHook(
+      ['user-prompt-submit', '--repo', FIXTURE, '--db', dbPath, '--task', 'anything at all'],
+      tmpDir,
+      ''
+    );
+    expect(prompt.code).toBe(0);
+    expect(prompt.stdout.trim()).toMatch(
+      /^deepindex: index (?:just now|\d+[smhd]), health \d+, recall available$/
+    );
   });
 });
 
@@ -161,9 +219,9 @@ describe('sessionStart auto-chain (HOOK-04, D-26c/D-29)', () => {
     expect(loader).toHaveBeenCalledTimes(0);
   });
 
-  // (c) Budget expiry: budgetMs 0 skips the embed step but git sync + index
-  // still apply, ok stays true (cursor/hash guards make deferral safe).
-  it('budgetMs 0 defers the embed step while git sync and index still apply', async () => {
+  // (c) Budget expiry: budgetMs 0 defers every step — git sync, re-index and
+  // embed — and ok stays true (cursor/hash guards make deferral safe).
+  it('budgetMs 0 defers git sync, re-index and embed', async () => {
     const { appendFileSync } = await import('node:fs');
     appendFileSync(join(fixture, 'src', 'mul.ts'), '// budget test mutation\n');
     const loader = vi.fn(async (m: string) => fakeEmbedder(m));
@@ -172,8 +230,8 @@ describe('sessionStart auto-chain (HOOK-04, D-26c/D-29)', () => {
       loader,
     });
     expect(r.ok).toBe(true);
-    expect(r.message).toContain('git sync');
-    expect(r.message).toContain('indexed');
+    expect(r.message).not.toContain('git sync:');
+    expect(r.message).not.toContain('indexed ');
     expect(r.message).toContain('deferred');
     expect(loader).toHaveBeenCalledTimes(0);
   });
@@ -203,7 +261,7 @@ describe('hooks: auto-embed gate (REVIEW finding 1)', () => {
   // "Model uncached" must be a property of the test, not of the machine that
   // runs it. The step-3 gate keys off hasCachedModel(), which resolves
   // DEEPINDEX_MODEL_CACHE_DIR; unpinned, a developer who has run
-  // `deepindex embed --fetch-model` opens the gate, the `vi.fn()` loader (no
+  // `deepindex semantic setup` opens the gate, the `vi.fn()` loader (no
   // implementation) returns undefined, and the suite goes red for a local-state
   // reason. The chain describe above pins the same variable for the opposite
   // case; this pins it empty.
@@ -272,10 +330,117 @@ describe('hooks: sessionStart auto-repair (step 4, D-06/D-29)', () => {
       writeFileSync(join(fixture, '.deepindex.toml'), '[health]\nrepair_below = 40\n');
       const r = await sessionStart(fixture, join(tmpRepair, 'ok.db'));
       expect(r.ok).toBe(true);
-      expect(r.message).toContain('health OK (score 60 >= threshold 40)');
+      expect(r.message).toContain('health OK (score 65 >= threshold 40)');
       expect(r.message).not.toContain('auto-repair');
     } finally {
       rmSync(fixture, { recursive: true, force: true });
+    }
+  });
+});
+
+// Claude Code delivers hook context on stdin as JSON; SessionEnd used to
+// ignore it and write session-unknown.md for every real session.
+function runHook(
+  args: string[],
+  cwd: string,
+  input: string
+): Promise<{ code: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolveRun) => {
+    const tsxBin = resolve(process.cwd(), 'node_modules/.bin/tsx');
+    const cli = resolve(process.cwd(), 'src/cli.ts');
+    const child = spawn(tsxBin, [cli, 'hook', ...args], {
+      cwd,
+      env: { ...process.env, DEEPINDEX_MODEL_CACHE_DIR: join(cwd, '.empty-model-cache') },
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.on('data', (d) => (stdout += d.toString()));
+    child.stderr.on('data', (d) => (stderr += d.toString()));
+    child.on('close', (code) => resolveRun({ code, stdout, stderr }));
+    child.on('error', (err) => resolveRun({ code: -1, stdout, stderr: stderr + '\n' + err.message }));
+    // A spawn/exit race can make the stdin write fail with EPIPE; that must not
+    // become an unhandled error in the test process.
+    child.stdin.on('error', () => {});
+    child.stdin.end(input);
+  });
+}
+
+describe('hook stdin payload', () => {
+  it('maps Claude Code snake_case fields to the hook payload', () => {
+    expect(parseHookPayload('{"session_id":"abc","hook_event_name":"SessionEnd"}')).toEqual({
+      sessionId: 'abc',
+      event: 'SessionEnd',
+    });
+  });
+
+  it('is defensive: empty, malformed or non-object JSON is an empty payload', () => {
+    expect(parseHookPayload('')).toEqual({});
+    expect(parseHookPayload('not json')).toEqual({});
+    expect(parseHookPayload('null')).toEqual({});
+    expect(parseHookPayload('[]')).toEqual({});
+  });
+
+  it('session-end records the real session id from stdin', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-stdin-'));
+    try {
+      const r = await runHook(
+        ['session-end'],
+        cwd,
+        '{"session_id":"abc","hook_event_name":"SessionEnd","summary":"did work"}'
+      );
+      expect(r.code).toBe(0);
+      expect(existsSync(join(cwd, '.deepindex', 'session-abc.md'))).toBe(true);
+      expect(existsSync(join(cwd, '.deepindex', 'session-unknown.md'))).toBe(false);
+      expect(readFileSync(join(cwd, '.deepindex', 'session-abc.md'), 'utf8')).toContain('did work');
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it('session-end is a no-op with empty or invalid stdin', async () => {
+    const empty = mkdtempSync(join(tmpdir(), 'deepindex-hook-empty-'));
+    const invalid = mkdtempSync(join(tmpdir(), 'deepindex-hook-invalid-'));
+    try {
+      const a = await runHook(['session-end'], empty, '');
+      expect(a.code).toBe(0);
+      expect(existsSync(join(empty, '.deepindex'))).toBe(false);
+
+      const b = await runHook(['session-end'], invalid, '{"session_id":');
+      expect(b.code).toBe(0);
+      expect(existsSync(join(invalid, '.deepindex'))).toBe(false);
+    } finally {
+      rmSync(empty, { recursive: true, force: true });
+      rmSync(invalid, { recursive: true, force: true });
+    }
+  });
+
+  it('session-end still honours --session when there is no stdin payload', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-flag-'));
+    try {
+      const r = await runHook(['session-end', '--session', 'flag-id', '--summary', 'from flag'], cwd, '');
+      expect(r.code).toBe(0);
+      expect(existsSync(join(cwd, '.deepindex', 'session-flag-id.md'))).toBe(true);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+
+  it('sanitizes a session id so it cannot escape the log directory', async () => {
+    const cwd = mkdtempSync(join(tmpdir(), 'deepindex-hook-traversal-'));
+    try {
+      const r = await runHook(
+        ['session-end'],
+        cwd,
+        '{"session_id":"x/../../README","hook_event_name":"SessionEnd","summary":"work"}'
+      );
+      expect(r.code).toBe(0);
+      expect(existsSync(join(cwd, 'README.md'))).toBe(false);
+      expect(existsSync(join(cwd, '.deepindex', 'session-README.md'))).toBe(true);
+      const entries = readdirSync(join(cwd, '.deepindex'));
+      expect(entries).toEqual(['session-README.md']);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 });

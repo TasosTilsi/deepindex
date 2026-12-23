@@ -2,9 +2,10 @@
 // No CLI, no env reads, no module-level singletons. Pure functions of `db` and
 // optional config.
 
-import { readFileSync, existsSync } from 'node:fs';
-import { join } from 'node:path';
+
 import type Database from 'better-sqlite3';
+import { clamp01 } from './fingerprint.js';
+import { readToml, tomlSection } from './toml.js';
 import type { HealthConfig, HealthDims, HealthReport, HealthIssue, IssueGroup } from './types.js';
 
 export const DEFAULT_HEALTH_CONFIG: HealthConfig = { repairBelow: 80 };
@@ -113,17 +114,8 @@ export function getSignals(db: Database.Database): Record<string, number> {
 }
 
 export function loadConfig(repoPath: string): HealthConfig {
-  const tomlPath = join(repoPath, '.deepindex.toml');
-  if (!existsSync(tomlPath)) return { ...DEFAULT_HEALTH_CONFIG };
-  let text: string;
-  try {
-    text = readFileSync(tomlPath, 'utf8');
-  } catch {
-    return { ...DEFAULT_HEALTH_CONFIG };
-  }
-  const sectionMatch = text.match(/\[health\]([\s\S]*?)(?=\n\[|$)/);
-  if (!sectionMatch) return { ...DEFAULT_HEALTH_CONFIG };
-  const block = sectionMatch[1] ?? '';
+  const block = tomlSection(readToml(repoPath), 'health');
+  if (block === null) return { ...DEFAULT_HEALTH_CONFIG };
   const valueMatch = block.match(/repair_below\s*=\s*(\d+)/);
   if (!valueMatch) return { ...DEFAULT_HEALTH_CONFIG };
   // The regex above guarantees digits, but the contract says we throw on
@@ -154,10 +146,14 @@ export function getHealth(
 
   const totalFilesRow = db.prepare(`SELECT COUNT(*) AS c FROM files`).get() as { c: number };
   const totalFiles = totalFilesRow.c;
-  const parsedRecentRow = db
-    .prepare(`SELECT COUNT(*) AS c FROM files WHERE parsed_at IS NOT NULL AND parsed_at > ?`)
+  // Freshness is monotonic evidence of the last index sweep, not of a re-parse:
+  // `checked_at` advances for every file the sweep examined, including unchanged
+  // ones it could skip. `parsed_at` only advances on an actual re-parse, so an
+  // incremental build over a warm cache would look stale even though it just ran.
+  const checkedRecentRow = db
+    .prepare(`SELECT COUNT(*) AS c FROM files WHERE checked_at > ?`)
     .get(freshnessWindow) as { c: number };
-  const parsedRecently = parsedRecentRow.c;
+  const checkedRecently = checkedRecentRow.c;
 
   const totalImportsRow = db.prepare(`SELECT COUNT(*) AS c FROM imports`).get() as { c: number };
   const externalImportsRow = db
@@ -177,14 +173,9 @@ export function getHealth(
   const brokenImports = brokenImportsRow.c;
 
   // Dimensions
-  let freshness: number;
-  if (totalFiles === 0) {
-    freshness = 0.5;
-  } else if (parsedRecently === 0) {
-    freshness = 0.5;
-  } else {
-    freshness = clamp01(parsedRecently / totalFiles);
-  }
+  // No neutral fallback: an empty store is vacuously fresh, and a store whose
+  // files were all checked more than 24h ago is genuinely 0% fresh.
+  const freshness = totalFiles === 0 ? 1.0 : clamp01(checkedRecently / totalFiles);
 
   let consistency: number;
   if (inRepoImports === 0) {
@@ -200,10 +191,17 @@ export function getHealth(
   // [0,1]), so the numerator alone is enough. Requiring the `_total` partner made
   // a lone `tests_pass` move confidence while silently leaving coverage at 0.25.
   const testsPass = signals.tests_pass;
-  const testsRate = typeof testsPass === 'number' ? clamp01(testsPass) : 0.5;
   const lintErrors = signals.lint_errors;
-  const lintFactor = typeof lintErrors === 'number' ? clamp01(1 - lintErrors) : 0.5;
-  const coverage = clamp01(testsRate * lintFactor);
+  // With no signals at all the dimension is genuinely unknown, so it is neutral
+  // (0.5) rather than 0.25. The old 0.5×0.5 product dragged every real repository
+  // below the default repair_below floor, which kept the advisory gate silent.
+  const coverage =
+    testsPass === undefined && lintErrors === undefined
+      ? 0.5
+      : clamp01(
+          (typeof testsPass === 'number' ? clamp01(testsPass) : 1) *
+            (typeof lintErrors === 'number' ? clamp01(1 - lintErrors) : 1)
+        );
 
   const importsResolvedRate =
     inRepoImports === 0 ? 0.5 : clamp01(1 - brokenImports / inRepoImports);
@@ -274,8 +272,4 @@ function summariseIssues(issues: HealthIssue[]): IssueGroup[] {
     .slice(0, ISSUE_SUMMARY_GROUPS);
 }
 
-function clamp01(n: number): number {
-  if (n < 0) return 0;
-  if (n > 1) return 1;
-  return n;
-}
+

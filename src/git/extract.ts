@@ -73,8 +73,12 @@ export function deriveName(message: string): string {
 /** Deterministic extraction: one entity per commit, typed by heuristics. */
 export function extractDeterministic(commit: CommitRecord): ExtractionResult {
   const type = classifyType(commit.message, commit.filesChanged);
-  const name = deriveName(commit.message);
-  const content = `${commit.message} — files: ${commit.filesChanged.join(', ') || 'none'}`;
+  // Sanitize once, before BOTH the stored name and the stored content: `entities_fts`
+  // indexes name and content, so a secret in the slug was searchable even with the content
+  // redacted, and the LLM prompt was sanitized separately.
+  const safeMessage = sanitizeDiff(commit.message);
+  const name = deriveName(safeMessage);
+  const content = `${safeMessage} — files: ${commit.filesChanged.join(', ') || 'none'}`;
   const entity: EntityRecord = {
     type,
     name,
@@ -84,11 +88,21 @@ export function extractDeterministic(commit: CommitRecord): ExtractionResult {
   return { entities: [entity], relationships: [] };
 }
 
+/**
+ * Default cap on entities considered per file when deriving relationships.
+ * A long-lived, frequently-edited file would otherwise contribute O(n²) ordered
+ * pairs; keeping the most recent N bounds the row count without changing the
+ * result for small inputs (GitHub issue #23).
+ */
+export const DEFAULT_MAX_RELATIONSHIPS_PER_FILE = 200;
+
 /** Deterministic relationships from shared files / type semantics (D-11). */
 export function deriveRelationships(
   entities: EntityRecord[],
-  commitFilesByEntity: Map<string, string[]>
+  commitFilesByEntity: Map<string, string[]>,
+  opts: { maxPerFile?: number } = {}
 ): RelationshipRecord[] {
+  const maxPerFile = Math.max(0, Math.floor(opts.maxPerFile ?? DEFAULT_MAX_RELATIONSHIPS_PER_FILE));
   const rels: RelationshipRecord[] = [];
   const byId = new Map<string, EntityRecord>();
   for (const e of entities) byId.set(entityId(e), e);
@@ -114,7 +128,9 @@ export function deriveRelationships(
   const seen = new Set<string>();
   for (const [file, ids] of [...entityIdsByFile.entries()].sort(([a], [b]) => (a < b ? -1 : 1))) {
     void file;
-    const sorted = [...ids].sort();
+    // Entities arrive oldest-first, so the tail of each per-file bucket is the
+    // most recent N. Slice before sorting so recency still decides who is kept.
+    const sorted = ids.slice(Math.max(0, ids.length - maxPerFile)).sort();
     for (const from of sorted) {
       const entity = byId.get(from);
       if (!entity) continue;
@@ -192,7 +208,10 @@ const DIFF_PER_COMMIT = 800;
 export function buildBatchPrompt(batch: CommitRecord[]): string {
   const blocks = batch.map((r) => {
     const diff = sanitizeDiff(r.diff).slice(0, DIFF_PER_COMMIT);
-    return `--- Commit ${r.shortSha} by ${r.author} ---\nMessage: ${r.message}\nDiff (sanitized):\n${diff}`;
+    // The message is as attacker-controlled as the diff: a secret pasted into a
+    // commit message was stored unsanitized and served back through FTS/MCP.
+    const message = sanitizeDiff(r.message).slice(0, DIFF_PER_COMMIT);
+    return `--- Commit ${r.shortSha} by ${r.author} ---\nMessage: ${message}\nDiff (sanitized):\n${diff}`;
   });
   return `You are a code knowledge extractor. Return ONLY valid JSON:
 {"entities": [{"type": "<decision|bug_fix|pattern|tech_debt|concept|breaking_change|security_fix|workflow>", "name": "<lowercase kebab-case>", "content": "<why and how>", "commit_sha": "<7-char sha>"}]}

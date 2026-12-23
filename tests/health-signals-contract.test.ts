@@ -35,8 +35,8 @@ describe('health signal contract', () => {
     withDb((db) => {
       recordSignal(db, 'tests_pass', 0.9, 'ci');
       const r = getHealth(db);
-      // coverage = tests_rate * lint_factor, with the lint factor still neutral 0.5
-      expect(r.dimensions.coverage).toBeCloseTo(0.9 * 0.5, 5);
+      // A missing partner signal is no penalty (factor 1), so coverage is the rate.
+      expect(r.dimensions.coverage).toBeCloseTo(0.9, 5);
       // confidence = 0.5 * importsResolvedRate + 0.5 * testsPassRate; no imports -> 0.5
       expect(r.dimensions.confidence).toBeCloseTo(0.7, 5);
     });
@@ -46,8 +46,8 @@ describe('health signal contract', () => {
     withDb((db) => {
       recordSignal(db, 'lint_errors', 0.2, 'eslint');
       const r = getHealth(db);
-      // lint_factor = 1 - 0.2; tests_rate stays neutral 0.5
-      expect(r.dimensions.coverage).toBeCloseTo(0.5 * 0.8, 5);
+      // lint_factor = 1 - 0.2; the missing test rate is no penalty.
+      expect(r.dimensions.coverage).toBeCloseTo(0.8, 5);
     });
   });
 
@@ -56,7 +56,7 @@ describe('health signal contract', () => {
       recordSignal(db, 'tests_pass', 0.9, 'ci');
       recordSignal(db, 'tests_total', 1.0, 'ci');
       const r = getHealth(db);
-      expect(r.dimensions.coverage).toBeCloseTo(0.45, 5);
+      expect(r.dimensions.coverage).toBeCloseTo(0.9, 5);
     });
   });
 

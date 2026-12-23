@@ -1,15 +1,25 @@
 #!/usr/bin/env node
-import { Command } from 'commander';
-import { buildGraph } from './graph/build.js';
-import { initDb } from './graph/db.js';
+import { Command, Option } from 'commander';
+import { buildGraph, RootMismatchError } from './graph/build.js';
+import { BuildLockedError } from './graph/lock.js';
+import { initDb, StoreVersionError } from './graph/db.js';
 import { cacheStats, cacheDelete } from './cache.js';
 import {
-  DEFAULT_HEALTH_CONFIG,
   DEFAULT_ISSUE_LIMIT,
   getHealth,
   loadConfig,
 } from './health.js';
-import { retrieve, DEFAULT_TOP_K } from './retrieve.js';
+import { DEFAULT_TOP_K } from './retrieve.js';
+import { runRetrieve } from './commands/retrieve.js';
+import { runSearch } from './commands/search.js';
+import { runFind } from './commands/find.js';
+import { runUsages } from './commands/usages.js';
+import { runCall } from './commands/callgraph.js';
+import { runImpact } from './commands/impact.js';
+import { runExplain } from './commands/explain.js';
+import { runHistory } from './commands/history.js';
+import { runAnalyze } from './commands/analyze.js';
+import { parseOptionOrError, type CommandResult } from './commands/result.js';
 import { repair } from './repair.js';
 import { createWatcher } from './watcher.js';
 import { serve } from './serve.js';
@@ -43,29 +53,29 @@ import {
   type RequirementFormat,
 } from './requirements/sources.js';
 import { calculateReqCoverage } from './requirements/coverage.js';
-import { gitIndex, gitSync, syncSafe, type IndexResult } from './git/indexer.js';
-import { searchEntities, type SearchHit } from './git/search.js';
-import { hybridSearch, type HybridHit } from './semantic/search-hybrid.js';
+import { gitIndex, gitSync, type IndexResult } from './git/indexer.js';
+import { git } from './git/walker.js';
 import { serveMcp } from './mcp/server.js';
 import { installClaudeSettings } from './mcp/install.js';
-import { installInteractive, installHarness, type Harness } from './install.js';
+import {
+  bootstrapSemantic,
+  embedAfterInstall,
+  installInteractive,
+  installHarness,
+  type Harness,
+} from './install.js';
 import { registerProject } from './registry.js';
 import { sessionStart } from './hooks/session-start.js';
 import { userPromptSubmit } from './hooks/user-prompt-submit.js';
-import { postToolUse } from './hooks/post-tool-use.js';
+import { preToolUse } from './hooks/pre-tool-use.js';
 import { sessionEnd } from './hooks/session-end.js';
+import { readHookPayload } from './hooks/payload.js';
 import { embed, autoEmbedStep } from './semantic/embed.js';
-import {
-  fetchModel,
-  loadRealEmbedder,
-  modelCacheDir,
-  resolveModelName,
-  checkModelPath,
-  SemanticUnavailableError,
-} from './semantic/embedder.js';
-import { loadSemanticConfig } from './semantic/config.js';
+import { SemanticUnavailableError } from './semantic/embedder.js';
+import { semanticSetEnabled, semanticSetup, semanticStatus } from './semantic/setup.js';
 import { readVersion } from './version.js';
 import { basename, join, relative, resolve } from 'node:path';
+import { cpus } from 'node:os';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import type Database from 'better-sqlite3';
 
@@ -74,7 +84,8 @@ const program = new Command();
 /** Shared preamble for read-only DB verbs: resolve --db, require an existing
  *  index, open the DB, run the action, format+exit on error. Centralizes the
  *  resolve/existsSync/initDb/try-catch boilerplate so each verb is its logic. */
-function withDb<T>(  verb: string,
+function withDb<T>(
+  verb: string,
   opts: { db: string },
   fn: (db: Database.Database) => T
 ): void {
@@ -95,10 +106,21 @@ function withDb<T>(  verb: string,
   }
 }
 
-/** Freshness seam for read-only query verbs: delegates to git/syncSafe (DI-06).
- *  Non-fatal: if the repo isn't a git repo or sync fails, the query still runs. */
-function syncBeforeQuery(db: Database.Database, repoPath: string): void {
-  syncSafe(db, repoPath);
+/** Print a command module result: stdout text, stderr error, then the exit code. */
+function emitCommandResult(result: CommandResult): void {
+  if (result.output !== '') console.log(result.output);
+  if (result.error !== undefined) console.error(result.error);
+  process.exitCode = result.exitCode;
+}
+
+/** Parse an integer CLI option through the shared parser, exiting 2 on failure. */
+function intOption(verb: string, flag: string, raw: string, min: number): number {
+  const parsed = parseOptionOrError(verb, flag, raw, min);
+  if (!parsed.ok) {
+    console.error(parsed.result.error);
+    process.exit(2);
+  }
+  return parsed.value as number;
 }
 
 program
@@ -111,8 +133,11 @@ program
   .description('Index a repository: parse files, build graph, populate SQLite')
   .argument('<repo>', 'path to repository root')
   .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
-  .option('--rebuild', 'force re-parse, bypass hash cache', false)
-  .action(async (repo: string, opts: { db: string; rebuild: boolean }) => {
+  .option('--rebuild', 'force re-parse; also resets a store built for another root', false)
+  .option('--embed', 'force semantic embedding this run (needs a cached model)')
+  .option('--no-embed', 'skip semantic embedding for this run')
+  .option('--jobs <n>', 'parse worker threads for a full build (default: auto)')
+  .action(async (repo: string, opts: { db: string; rebuild: boolean; embed?: boolean; jobs?: string }) => {
     const repoPath = resolve(repo);
     if (!existsSync(repoPath)) {
       console.error(`deepindex index: repository not found: ${repoPath}`);
@@ -125,13 +150,30 @@ program
     console.log(`indexing ${repoPath} ...`);
     const db = initDb(dbPath);
     try {
-      const stats = await buildGraph(db, repoPath, { force: opts.rebuild });
+      let jobs = Math.min(4, Math.max(1, cpus().length - 1));
+      if (opts.jobs !== undefined) {
+        jobs = intOption('index', 'jobs', opts.jobs, 1);
+        if (jobs > 8) {
+          console.error(`deepindex index: --jobs must be an integer from 1 to 8 (got ${opts.jobs})`);
+          process.exit(2);
+        }
+      }
+      const stats = await buildGraph(db, repoPath, {
+        force: opts.rebuild,
+        resetOnRootChange: opts.rebuild,
+        jobs,
+      });
       // Also index git history into the knowledge graph (entities, backlinks).
       // Non-fatal: symbol indexing succeeds even if the repo isn't a git repo.
       // DI-07: degrade LOUDLY — a silently missing knowledge graph reads as a
       // broken install to scripted consumers.
       let gitStats: IndexResult | null = null;
-      if (!existsSync(join(repoPath, '.git'))) {
+      // Ask git whether the target is inside a work tree. Looking for `<repo>/.git` was
+      // wrong twice over: a subdirectory of a repository has no `.git` of its own, so the
+      // warning fired on monorepo packages and on the fixture inside this repository,
+      // and it claimed the git layer was "skipped" while `gitIndex` ran and wrote rows
+      // (PR #26 review, finding F3).
+      if (git(repoPath, ['rev-parse', '--is-inside-work-tree']) !== 'true') {
         console.error(
           `deepindex index: not a git repository — knowledge-graph layer skipped (git-sync, search, and MCP entity tools will be empty for ${repoPath})`
         );
@@ -144,8 +186,13 @@ program
       }
       // Auto-embed after index (D-26b): gated on semantic.enabled AND a
       // cached model; never fatal, never downloads (no network here).
+      // --no-embed / --embed make the choice explicit instead of incidental.
+      const embedMode = opts.embed === false ? 'off' : opts.embed === true ? 'force' : 'auto';
+      if (embedMode === 'off') {
+        console.log('deepindex index: embedding skipped (--no-embed)');
+      }
       try {
-        await autoEmbedStep(db, repoPath);
+        await autoEmbedStep(db, repoPath, { mode: embedMode });
       } catch (err) {
         // embedding failure never fails indexing (RSK-4) — but never silent:
         // the detail goes to stderr so embed bugs stay debuggable (REVIEW
@@ -159,6 +206,13 @@ program
       } catch {
         // registry write failed — ignore
       }
+      if (stats.skippedOversizeFiles.length > 0) {
+        console.error(
+          `deepindex: skipped ${stats.skippedOversizeFiles.length} file(s) over [index] max_file_bytes ` +
+            `(kept as file rows, not parsed): ${stats.skippedOversizeFiles.slice(0, 5).join(', ')}` +
+            (stats.skippedOversizeFiles.length > 5 ? ', …' : '')
+        );
+      }
       const gitPart = gitStats
         ? `, ${gitStats.entitiesInserted} entities, ${gitStats.relationshipsWritten} backlinks`
         : '';
@@ -166,6 +220,14 @@ program
         `indexed ${stats.fileCount} files, ${stats.symbolCount} symbols, ${stats.brokenImportCount} broken imports${gitPart}`
       );
     } catch (err) {
+      if (err instanceof RootMismatchError) {
+        console.error(err.message);
+        process.exit(2);
+      }
+      if (err instanceof BuildLockedError) {
+        console.error(err.message);
+        process.exit(2);
+      }
       const message = err instanceof Error ? err.message : String(err);
       console.error(`deepindex index: ${message}`);
       process.exit(1);
@@ -183,24 +245,16 @@ program
     const repoPath = resolve(repo);
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.log('no index — run `deepindex index <repo>` first');
+      console.error('no index — run `deepindex index <repo>` first');
       process.exit(2);
     }
     if (!existsSync(repoPath)) {
       console.error(`deepindex health: repository not found: ${repoPath}`);
       process.exit(2);
     }
-    const issueLimit = Number.parseInt(opts.issuesLimit, 10);
-    if (!Number.isFinite(issueLimit) || issueLimit < 0) {
-      console.error(`deepindex health: invalid --issues-limit: ${opts.issuesLimit}`);
-      process.exit(2);
-    }
-    const issueOffset = Number.parseInt(opts.issuesOffset, 10);
-    if (!Number.isFinite(issueOffset) || issueOffset < 0) {
-      console.error(`deepindex health: invalid --issues-offset: ${opts.issuesOffset}`);
-      process.exit(2);
-    }
-    const config = loadConfig(repoPath) ?? DEFAULT_HEALTH_CONFIG;
+    const issueLimit = intOption('health', 'issues-limit', opts.issuesLimit, 0);
+    const issueOffset = intOption('health', 'issues-offset', opts.issuesOffset, 0);
+    const config = loadConfig(repoPath);
     const db = initDb(dbPath);
     try {
       const report = getHealth(db, { config, issueLimit, issueOffset });
@@ -265,14 +319,14 @@ program
     const repoPath = resolve(repo);
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.error(`deepindex repair: no index — run \`deepindex build <repo>\` first`);
+      console.error(`deepindex repair: no index — run \`deepindex index <repo>\` first`);
       process.exit(2);
     }
     if (!existsSync(repoPath)) {
       console.error(`deepindex repair: repository not found: ${repoPath}`);
       process.exit(2);
     }
-    const config = loadConfig(repoPath) ?? DEFAULT_HEALTH_CONFIG;
+    const config = loadConfig(repoPath);
     const db = initDb(dbPath);
     const before = getHealth(db, { config });
     try {
@@ -307,31 +361,21 @@ program
   .action((query: string, opts: { db: string; topK: string; json: boolean }) => {
     const dbPath = resolve(opts.db);
     if (!existsSync(dbPath)) {
-      console.error(`deepindex retrieve: no index — run \`deepindex build <repo>\` first`);
-      process.exit(2);
-    }
-    const topK = Number.parseInt(opts.topK, 10);
-    if (!Number.isFinite(topK) || topK <= 0) {
-      console.error(`deepindex retrieve: invalid --top-k: ${opts.topK}`);
+      console.error(`deepindex retrieve: no index — run \`deepindex index <repo>\` first`);
       process.exit(2);
     }
     const db = initDb(dbPath);
     try {
-      // Incremental git-sync before querying so entities are current.
-      syncBeforeQuery(db, process.cwd());
-      const hits = retrieve(db, query, { topK, repoPath: process.cwd() });
-      if (opts.json) {
-        console.log(JSON.stringify(hits, null, 2));
-      } else {
-        for (const h of hits) {
-          const preview = h.summary.length > 100 ? h.summary.slice(0, 97) + '...' : h.summary;
-          console.log(`${h.path}  score=${h.score.toFixed(3)}  ${preview}`);
-        }
-      }
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      console.error(`deepindex retrieve: ${message}`);
-      process.exit(1);
+      const result = runRetrieve(db, {
+        query,
+        topK: opts.topK,
+        json: opts.json,
+      });
+      if (result.output !== '') console.log(result.output);
+      if (result.error !== undefined) console.error(result.error);
+      process.exitCode = result.exitCode;
+    } finally {
+      db.close();
     }
   });
 
@@ -538,17 +582,14 @@ program
     .description('Start the POST /context HTTP server')
     .option('-p, --port <n>', 'port number', '7331')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
-    .action(async (opts: { port: string; db: string }) => {
-      const port = Number.parseInt(opts.port, 10);
-      if (!Number.isFinite(port) || port <= 0) {
-        console.error(`deepindex serve: invalid --port: ${opts.port}`);
-        process.exit(2);
-      }
+    .option('--host <addr>', 'loopback bind address (default 127.0.0.1)', '127.0.0.1')
+    .action(async (opts: { port: string; db: string; host: string }) => {
+      const port = intOption('serve', 'port', opts.port, 1);
       const dbPath = resolve(opts.db);
       let handle: Awaited<ReturnType<typeof serve>> | null = null;
       try {
-        handle = await serve({ port, dbPath });
-        console.log(`deepindex serve: listening on 127.0.0.1:${handle.port}`);
+        handle = await serve({ port, dbPath, host: opts.host });
+        console.log(`deepindex serve: listening on ${opts.host}:${handle.port}`);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
         console.error(`deepindex serve: ${message}`);
@@ -653,11 +694,7 @@ program
     .option('--debounce <ms>', 'debounce window in ms', '250')
     .action((opts: { db: string; ignore: boolean; debounce: string }) => {
       const dbPath = resolve(opts.db);
-      const debounce = Number.parseInt(opts.debounce, 10);
-      if (!Number.isFinite(debounce) || debounce < 0) {
-        console.error(`deepindex watch: invalid --debounce: ${opts.debounce}`);
-        process.exit(2);
-      }
+      const debounce = intOption('watch', 'debounce', opts.debounce, 0);
       const ignored = opts.ignore === false ? null : undefined;
       let handle: ReturnType<typeof createWatcher> | null = null;
       try {
@@ -755,50 +792,19 @@ program
     .description('Embed the semantic corpus into vec tables (hash-guarded, incremental)')
     .argument('[repo]', 'path to repository root', '.')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
-    .option('--fetch-model', 'download the configured embedding model into the local cache (explicit bootstrap — the only network path)', false)
     .option('--full', 'force re-embedding of every doc, ignoring the hash guard', false)
-    .action(async (repo: string, opts: { db: string; fetchModel: boolean; full: boolean }) => {
+    .addOption(new Option('--fetch-model', 'removed in 0.4.0: use deepindex semantic setup').hideHelp())
+    .action(async (repo: string, opts: { db: string; fetchModel?: boolean; full: boolean }) => {
+      if (opts.fetchModel) {
+        console.error(
+          'deepindex embed: --fetch-model was removed in 0.4.0 — run `deepindex semantic setup` to fetch the model'
+        );
+        process.exit(2);
+      }
       const repoPath = resolve(repo);
       if (!existsSync(repoPath)) {
         console.error(`deepindex embed: repository not found: ${repoPath}`);
         process.exit(2);
-      }
-      // --fetch-model bootstrap (D-23): download via fetchModel (THE network
-      // path — loadRealEmbedder's cache gate cannot download), then verify
-      // loadability once. Resolves the model from the SAME [semantic] config
-      // the embed run will use, so the fetched model is the embedded model.
-      if (opts.fetchModel) {
-        const cfg = loadSemanticConfig(repoPath);
-        const model = resolveModelName(cfg);
-        // Issue #6: a configured local export IS the model. Downloading anyway would
-        // be the one network call an air-gapped setup cannot make, so stop here.
-        if (cfg.modelPath) {
-          const check = checkModelPath(cfg.modelPath);
-          if (check.ok) {
-            console.log(`model_path ${check.dir} set — skipping download`);
-            return;
-          }
-          console.error(`deepindex embed: ${check.message}`);
-          // The caller explicitly asked for the model; a configuration that says it lives
-          // elsewhere and is wrong is a usage error, not a graceful degradation. Exit 0 here told
-          // CI the bootstrap had succeeded.
-          process.exit(2);
-        }
-        try {
-          await fetchModel(model);
-          await loadRealEmbedder(model);
-          console.log(`fetched model ${model} → cache ${modelCacheDir()}`);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          // Degradation posture (RSK-4): a failed fetch is a warning, not a
-          // crash — lexical behaviour is fully functional without embeddings.
-          if (err instanceof SemanticUnavailableError) {
-            console.error(`deepindex embed: ${message}`);
-            process.exit(0);
-          }
-          console.error(`deepindex embed: ${message}`);
-          process.exit(1);
-        }
       }
       const dbPath = resolve(opts.db);
       if (!existsSync(dbPath)) {
@@ -808,8 +814,10 @@ program
       const db = initDb(dbPath);
       try {
         // NO explicit model: embed()'s config-aware default re-derives the
-        // same name from the same [semantic] config that --fetch-model warmed.
-        const res = await embed(db, { rootDir: repoPath, full: opts.full });
+        // same name from the same [semantic] config.
+        // Explicit verb: the user asked for this embed, so the repository's configured
+        // model directory is authorized for this run (ambient loads are not).
+        const res = await embed(db, { rootDir: repoPath, full: opts.full, allowRepoModelPath: true });
         console.log(`embedded ${res.embedded}, skipped ${res.skipped} (model ${res.model})`);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -824,80 +832,266 @@ program
       }
     });
 
+  const semanticCommand = program
+    .command('semantic')
+    .description('Semantic search setup and status');
+
+  semanticCommand
+    .command('setup')
+    .description('Enable semantic search: fetch/validate the model and embed the current index')
+    .argument('[repo]', 'path to repository root', '.')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--model <model>', 'embedding model: minilm | bge')
+    .option('--model-path <dir>', 'local model directory (no download, no checksum verification)')
+    .option('--full', 'force re-embedding of every doc', false)
+    .action(
+      async (
+        repo: string,
+        opts: { db: string; model?: string; modelPath?: string; full: boolean }
+      ) => {
+        emitCommandResult(
+          await semanticSetup({
+            repoPath: repo,
+            dbPath: opts.db,
+            model: opts.model,
+            modelPath: opts.modelPath,
+            full: opts.full,
+          })
+        );
+      }
+    );
+
+  semanticCommand
+    .command('status')
+    .description('Report the semantic state, model, cache and vector coverage (exit 0 always)')
+    .argument('[repo]', 'path to repository root', '.')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((repo: string, opts: { db: string; json: boolean }) => {
+      emitCommandResult(semanticStatus({ repoPath: repo, dbPath: opts.db, json: opts.json }));
+    });
+
+  for (const [name, enabled] of [['on', true], ['off', false]] as const) {
+    semanticCommand
+      .command(name)
+      .description(`${enabled ? 'Enable' : 'Disable'} semantic search in .deepindex.toml`)
+      .argument('[repo]', 'path to repository root', '.')
+      .action((repo: string) => emitCommandResult(semanticSetEnabled(repo, enabled)));
+  }
+
   program
     .command('search')
-    .description('Search the knowledge graph for typed entities via FTS5')
+    .description('Search the knowledge graph (hybrid when vectors are ready; lexical fallback)')
     .argument('<query>', 'search query')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
     .option('--limit <n>', 'number of results', '10')
-    .option('--semantic', 'semantic (vector) search — shorthand for --mode semantic', false)
-    .option('--mode <mode>', 'search mode: lexical | semantic | hybrid (hybrid fuses FTS5 + vectors + file retrieval by RRF)')
-    .action(async (query: string, opts: { db: string; limit: string; semantic?: boolean; mode?: string }) => {
+    .option('--lexical', 'force lexical search (no vectors)', false)
+    .addOption(
+      new Option('--mode <mode>', 'removed in 0.4.0: search is hybrid by default; use --lexical').hideHelp()
+    )
+    .addOption(
+      new Option('--semantic', 'removed in 0.4.0: search is hybrid by default').hideHelp()
+    )
+    .option('--json', 'emit JSON to stdout', false)
+    .action(async (query: string, opts: { db: string; limit: string; lexical: boolean; semantic?: boolean; mode?: string; json: boolean }) => {
+      // Both flags were removed in 0.4.0. Keeping them as hidden options lets
+      // the error name the replacement instead of Commander's generic
+      // "unknown option" — a migration note, not a silent acceptance.
+      if (opts.mode !== undefined) {
+        console.error(
+          'deepindex search: --mode was removed in 0.4.0 — search is hybrid by default; use --lexical to force lexical search'
+        );
+        process.exit(2);
+      }
+      if (opts.semantic) {
+        console.error(
+          'deepindex search: --semantic was removed in 0.4.0 — search is hybrid by default (lexical fallback when vectors are unavailable)'
+        );
+        process.exit(2);
+      }
       const dbPath = resolve(opts.db);
       if (!existsSync(dbPath)) {
-        console.error(`deepindex search: no index — run \`deepindex git-index <repo>\` first`);
+        console.error(`deepindex search: no index — run \`deepindex index <repo>\` first`);
         process.exit(2);
       }
-      const limit = Number.parseInt(opts.limit, 10);
-      if (!Number.isFinite(limit) || limit <= 0) {
-        console.error(`deepindex search: invalid --limit: ${opts.limit}`);
-        process.exit(2);
-      }
-      const rawMode = opts.mode ?? (opts.semantic ? 'semantic' : undefined);
-      if (rawMode !== undefined && !['lexical', 'semantic', 'hybrid'].includes(rawMode)) {
-        console.error(`deepindex search: invalid --mode: ${rawMode} (expected lexical | semantic | hybrid)`);
-        process.exit(2);
-      }
-      const mode = rawMode as 'lexical' | 'semantic' | 'hybrid' | undefined;
       const db = initDb(dbPath);
       try {
-        // Incremental git-sync before searching so entities are current.
-        syncBeforeQuery(db, process.cwd());
-        if (mode !== undefined) {
-          // Mode-aware path (D-28b): the model resolves inside hybridSearch
-          // from the [semantic] config at the repo (D-24) — repoPath only.
-          const hits = await hybridSearch(db, query, { mode, limit, repoPath: process.cwd() });
-          if (hits.length === 0) {
-            console.log('no entities found');
-          } else if (mode === 'lexical') {
-            for (const h of hits as SearchHit[]) {
-              console.log(`[${h.type}] ${h.name}  (rank ${h.rank.toFixed(2)})`);
-              if (h.related.length > 0) {
-                for (const r of h.related) {
-                  console.log(`  -> ${r.relationship} ${r.type}:${r.name} (${r.context})`);
-                }
-              }
-            }
-          } else {
-            for (const h of hits as HybridHit[]) {
-              console.log(`[${h.kind}] ${h.label}  (score ${h.score.toFixed(3)})`);
-              if (h.path) console.log(`  path: ${h.path}`);
-              if (h.snippet) console.log(`  ${h.snippet}`);
-            }
-          }
-          return;
-        }
-        const hits = searchEntities(db, query, limit);
-        if (hits.length === 0) {
-          console.log('no entities found');
-        } else {
-          for (const h of hits) {
-            console.log(`[${h.type}] ${h.name}  (rank ${h.rank.toFixed(2)})`);
-            if (h.related.length > 0) {
-              for (const r of h.related) {
-                console.log(`  -> ${r.relationship} ${r.type}:${r.name} (${r.context})`);
-              }
-            }
-          }
-        }
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        console.error(`deepindex search: ${message}`);
-        process.exit(1);
+        const result = await runSearch(db, {
+          query,
+          limit: opts.limit,
+          lexical: opts.lexical,
+          json: opts.json,
+        });
+        if (result.output !== '') console.log(result.output);
+        if (result.error !== undefined) console.error(result.error);
+        process.exitCode = result.exitCode;
       } finally {
         db.close();
       }
     });
+
+  program
+    .command('find')
+    .description('Find symbol declarations by name')
+    .argument('<query>', 'symbol name or substring')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of results', '20')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((query: string, opts: { db: string; limit: string; json: boolean }) =>
+      withDb('find', opts, (db) =>
+        emitCommandResult(runFind(db, { query, limit: opts.limit, json: opts.json }))
+      )
+    );
+
+  program
+    .command('usages')
+    .description('Show resolved usages of a symbol')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of usages', '20')
+    .option('--offset <n>', 'rows to skip in each section (usages, callers, callees)', '0')
+    .option('--calls-only', 'only call/new/jsx occurrences', false)
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        symbol: string,
+        opts: { db: string; limit: string; offset: string; callsOnly: boolean; json: boolean }
+      ) =>
+        withDb('usages', opts, (db) =>
+          emitCommandResult(
+            runUsages(db, {
+              symbol,
+              limit: opts.limit,
+              offset: opts.offset,
+              callsOnly: opts.callsOnly,
+              json: opts.json,
+            })
+          )
+        )
+    );
+
+  for (const direction of ['callers', 'callees'] as const) {
+    program
+      .command(direction)
+      .description(
+        direction === 'callers' ? 'Show direct callers of a symbol' : 'Show direct callees of a symbol'
+      )
+      .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+      .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+      .option('--limit <n>', 'number of results', '20')
+      .option('--offset <n>', 'results to skip', '0')
+      .option('--json', 'emit JSON to stdout', false)
+      .action(
+        (
+          symbol: string,
+          opts: { db: string; limit: string; offset: string; json: boolean }
+        ) =>
+          withDb(direction, opts, (db) =>
+            emitCommandResult(
+              runCall(db, direction, {
+                symbol,
+                limit: opts.limit,
+                offset: opts.offset,
+                json: opts.json,
+              })
+            )
+          )
+      );
+  }
+
+  program
+    .command('impact')
+    .description('Show the blast radius of a symbol')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--depth <n>', 'transitive caller depth', '3')
+    .option('--json', 'emit JSON to stdout', false)
+    .action((symbol: string, opts: { db: string; depth: string; json: boolean }) =>
+      withDb('impact', opts, (db) =>
+        emitCommandResult(runImpact(db, { symbol, depth: opts.depth, json: opts.json }))
+      )
+    );
+
+  program
+    .command('explain')
+    .description('Explain a symbol: definitions, usages, impact, risk and history')
+    .argument('<symbol>', 'symbol name, id, path:name, or Class.method')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--budget <n>', 'token budget for the response', '4000')
+    .option('--no-history', 'skip git history')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        symbol: string,
+        opts: { db: string; budget: string; history?: boolean; json: boolean }
+      ) =>
+        withDb('explain', opts, (db) =>
+          emitCommandResult(
+            runExplain(db, {
+              symbol,
+              budget: opts.budget,
+              history: opts.history,
+              json: opts.json,
+            })
+          )
+        )
+    );
+
+  program
+    .command('history')
+    .description('Show file history (--path) or a symbol timeline')
+    .argument('<target>', 'symbol name, id, path:name, or file path with --path')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--path', 'treat the target as a file path', false)
+    .option('--limit <n>', 'number of commits', '50')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        target: string,
+        opts: { db: string; path: boolean; limit: string; json: boolean }
+      ) =>
+        withDb('history', opts, (db) =>
+          emitCommandResult(
+            runHistory(db, {
+              target,
+              path: opts.path,
+              limit: opts.limit,
+              json: opts.json,
+            })
+          )
+        )
+    );
+
+  program
+    .command('analyze')
+    .description(
+      'Repository analysis: dead-code, cycles, hotspots, architecture, similar ' +
+        '(--offset applies to every kind except architecture, which is not paged)'
+    )
+    .argument('<kind>', 'dead-code | cycles | hotspots | architecture | similar')
+    .argument('[target]', 'symbol target (required for similar)')
+    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('--limit <n>', 'number of results', '20')
+    .option('--offset <n>', 'results to skip', '0')
+    .option('--json', 'emit JSON to stdout', false)
+    .action(
+      (
+        kind: string,
+        target: string | undefined,
+        opts: { db: string; limit: string; offset: string; json: boolean }
+      ) =>
+        withDb('analyze', opts, (db) =>
+          emitCommandResult(
+            runAnalyze(db, {
+              kind,
+              target,
+              limit: opts.limit,
+              offset: opts.offset,
+              json: opts.json,
+            })
+          )
+        )
+    );
 
   program
     .command('install')
@@ -908,6 +1102,8 @@ program
     .option('--no-scripts', 'do not add the di:* npm scripts')
     .option('--guidance', 'document deepindex in CLAUDE.md/AGENTS.md without asking', false)
     .option('--skip-guidance', 'never document it, and do not ask')
+    .option('--semantic', 'enable semantic search and fetch the model even if the config disabled it')
+    .option('--no-semantic', 'disable semantic search and never fetch the model')
     .action(
       async (opts: {
         harness?: string;
@@ -916,9 +1112,27 @@ program
         scripts: boolean;
         guidance: boolean;
         skipGuidance?: boolean;
+        semantic?: boolean;
       }) => {
         const projectRoot = process.cwd();
         const say = (line: string) => console.log(opts.dryRun ? `[dry-run] ${line}` : line);
+        let harnessFailed = false;
+        const reportInstall = (result: {
+          ok: boolean;
+          message: string;
+          restartRequired?: boolean;
+        }) => {
+          // A refused harness write is a failed install, not a successful no-op:
+          // report it on stderr and exit non-zero like `mcp install` does.
+          if (!result.ok) {
+            console.error(`deepindex install: ${result.message}`);
+            harnessFailed = true;
+            return;
+          }
+          console.log(result.message);
+          // Hooks are read when Claude Code starts; a config written mid-run does nothing until then.
+          if (result.restartRequired) console.log('Restart Claude Code for hooks to take effect.');
+        };
 
         // 1. Guard BEFORE anything writes. installClaudeSettings swallows a parse failure and
         //    would replace the whole file, losing whatever the user had in it.
@@ -948,12 +1162,14 @@ program
         if (opts.dryRun) {
           say(`would install the ${opts.harness ?? 'selected'} harness wiring`);
         } else if (opts.harness) {
-          console.log(installHarness(projectRoot, opts.harness as Harness, { backup: false }).message);
+          reportInstall(installHarness(projectRoot, opts.harness as Harness, { backup: false }));
         } else {
           const results = await installInteractive(projectRoot);
-          for (const r of results) console.log(r.message);
-          if (results.length === 0) console.log('no harness selected — nothing installed');
+          for (const r of results) reportInstall(r);
         }
+        // Stop before the repo envelope and the index run: the wiring the user
+        // asked for was refused, and a zero exit would hide that.
+        if (harnessFailed) process.exit(1);
 
         // 4. The repo envelope: config, gitignore, npm scripts, optional CLAUDE.md nudge.
         // Ask before touching a file a human owns. --guidance says yes, --skip-guidance says
@@ -979,6 +1195,19 @@ program
           say(action);
         }
 
+        // 4b. Semantic bootstrap: default-on config, one opt-out. A TTY fetches
+        //     the pinned model once; a pipe stays network-free and says how to.
+        const semantic = await bootstrapSemantic(projectRoot, {
+          force: opts.semantic === true,
+          optOut: opts.semantic === false,
+          dryRun: opts.dryRun,
+        });
+        if (semantic.warning) console.error(semantic.warning);
+        else if (semantic.hint) (opts.dryRun ? say(semantic.hint) : console.log(semantic.hint));
+        else if (semantic.fetched && !opts.dryRun) {
+          console.log('fetched the semantic model');
+        }
+
         // 5. First index + health, so the repository is usable when the command returns.
         if (!opts.index || opts.dryRun) return;
         const db = initDb(join(projectRoot, '.deepindex.db'));
@@ -991,7 +1220,18 @@ program
           }
           const health = getHealth(db, { config: loadConfig(projectRoot) });
           console.log(`indexed ${stats.fileCount} files, ${stats.symbolCount} symbols — health ${health.score}`);
+          // Only when the model is already available: a failed fetch above
+          // already warned once, and this must not add a second hint.
+          const embedded = await embedAfterInstall(db, projectRoot);
+          if (embedded?.warning) console.error(embedded.warning);
+          else if (embedded && embedded.embedded > 0) {
+            console.log(`embedded ${embedded.embedded} semantic docs`);
+          }
         } catch (err) {
+          if (err instanceof RootMismatchError) {
+            console.error(err.message);
+            process.exit(2);
+          }
           const message = err instanceof Error ? err.message : String(err);
           console.error(`deepindex install: index failed: ${message}`);
         } finally {
@@ -1004,10 +1244,14 @@ program
     .command('mcp')
     .description('MCP server commands')
     .argument('<subcommand>', 'serve | install')
-    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .option('-d, --db <path>', 'SQLite database path (mcp serve only)', '.deepindex.db')
     .action(async (subcommand: string, opts: { db: string }) => {
       if (subcommand === 'install') {
         const r = installClaudeSettings(process.cwd());
+        if (r.refused) {
+          console.error(`deepindex mcp install: ${r.refused}`);
+          process.exit(1);
+        }
         console.log(`installed MCP + hooks into ${r.path} (mcp: ${r.mcpAdded}, hooks: ${r.hooksAdded})`);
         return;
       }
@@ -1035,35 +1279,64 @@ program
   program
     .command('hook', { hidden: true })
     .description('Claude Code hook entry points')
-    .argument('<name>', 'session-start | user-prompt-submit | post-tool-use | session-end')
-    .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
+    .argument(
+      '<name>',
+      'session-start | user-prompt-submit | pre-tool-use | session-end'
+    )
+    .option(
+      '-d, --db <path>',
+      'SQLite database path (session-start, user-prompt-submit, pre-tool-use)',
+      '.deepindex.db'
+    )
     .option('--repo <path>', 'repository path', '.')
     .option('--task <text>', 'task text (user-prompt-submit)')
-    .option('--tool <name>', 'tool name (post-tool-use)')
     .option('--session <id>', 'session id')
     .option('--summary <text>', 'session summary (session-end)')
-    .action(async (name: string, opts: { db: string; repo: string; task?: string; tool?: string; session?: string; summary?: string }) => {
+    .action(async (name: string, opts: { db: string; repo: string; task?: string; session?: string; summary?: string }) => {
       const repo = resolve(opts.repo);
       let result: { ok: boolean; message: string };
       switch (name) {
         case 'session-start':
           result = await sessionStart(repo, opts.db);
           break;
-        case 'user-prompt-submit':
-          result = await userPromptSubmit(opts.task ?? '', repo, opts.db);
+        case 'user-prompt-submit': {
+          // The installed command passes no prompt argv; Claude Code delivers
+          // it on stdin. Explicit flags win (the OpenCode plugin uses argv).
+          const payload = opts.task === undefined ? await readHookPayload() : {};
+          result = await userPromptSubmit(opts.task ?? payload.prompt ?? '', repo, opts.db);
           break;
-        case 'post-tool-use':
-          result = postToolUse(opts.tool ?? '', opts.session ?? 'unknown');
+        }
+        case 'pre-tool-use': {
+          // Advisory gate: reads the tool call from stdin, never fails a tool.
+          // The function itself is total (silent on every error), and this verb
+          // exits 0 even when nothing is printed.
+          const gate = preToolUse(await readHookPayload(), repo, { dbPath: opts.db });
+          if (gate.message) console.log(gate.message);
+          return;
+        }
+        case 'session-end': {
+          // Claude Code passes the session context on stdin; the installed
+          // command has no session id of its own. Explicit flags win (the
+          // OpenCode plugin drives the same verb through argv).
+          const payload = await readHookPayload();
+          const sessionId = opts.session ?? payload.sessionId;
+          if (!sessionId) return; // no session id -> nothing to write, exit 0
+          result = sessionEnd(
+            sessionId,
+            opts.summary ?? payload.summary ?? '',
+            join(repo, '.deepindex')
+          );
           break;
-        case 'session-end':
-          result = sessionEnd(opts.session ?? 'unknown', opts.summary ?? '');
-          break;
+        }
         default:
           console.error(`deepindex hook: unknown hook: ${name}`);
           process.exit(2);
       }
       if (result.ok) {
-        console.log(result.message);
+        // A silent hook (no store, nothing useful to say) prints nothing at all
+        // rather than a blank line; Claude Code treats an empty event value as
+        // a hook error in some surfaces.
+        if (result.message) console.log(result.message);
       } else {
         console.error(`deepindex hook ${name}: ${result.message}`);
         process.exit(1);
@@ -1075,7 +1348,6 @@ Additional advanced commands (hidden from this list) are available:
   data-flow:   build-graph, list-tables, find-table-usage, summarize-graph,
                analyze-impact, check-parallel-storage
   requirements: sync-requirements, check-req-coverage
-  health:       signal (feed test/lint results into the score)
   internal:    git-index, git-sync, hook
 See docs/USAGE.md 'Advanced commands' for how to use them.`);
 
@@ -1089,6 +1361,12 @@ if (process.argv.slice(2).length === 0) {
 }
 
 program.parseAsync(process.argv).catch((err) => {
+  // A store written by a newer deepindex is not a crash: the user has to choose a newer
+  // binary or a different --db. Exit 2 is the CLI's "cannot use this store" code.
+  if (err instanceof StoreVersionError) {
+    console.error(`deepindex: ${err.message}`);
+    process.exit(2);
+  }
   console.error(err);
   process.exit(1);
 });

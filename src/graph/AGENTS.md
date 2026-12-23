@@ -9,7 +9,7 @@ Graph subsystem: SQLite schema and the parse/build/query pipeline that turns a r
 ## Key Files
 | File | Description |
 |------|-------------|
-| `db.ts` | `initDb`/`getDb`/`closeDb`; SQLite schema v3 (files, symbols, imports, edges, cache, health_signals, sql_queries, query_tables), WAL + foreign keys, module-level `_db` singleton |
+| `db.ts` | `initDb`/`getDb`/`closeDb`; SQLite schema (base files/symbols/imports/edges/cache/health_signals/sql_queries/query_tables DDL plus versioned migrations through v10: reference tables, scope/import bindings, symbol `start_col`/`end_col`), WAL + foreign keys, module-level `_db` singleton |
 | `parse.ts` | web-tree-sitter wrapper — parses TS/JS/multi-lang to symbols (functions/classes/interfaces/types/enums/consts) and imports; lazy parser init, WASM from `.tree-sitter/`; `EXT_TO_LANG` map for O(1) ext→lang |
 | `build.ts` | `buildGraph`: walk repo (skip node_modules/.git/dist/etc), hash-diff to skip unchanged, parse changed files, resolve imports, build file-level `edges` approximation; owns `BuildStats`/`BuildOptions` types |
 | `projection.ts` | `projectFullGraph` + `detectServiceName` — in-memory Table→Query→File→Service projection from `query_tables`/`sql_queries`/`files` |

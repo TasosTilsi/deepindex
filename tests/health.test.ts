@@ -22,7 +22,7 @@ describe('health', () => {
       const dbPath = join(tmp, 'test.db');
       const db = initDb(dbPath);
       const v = db.pragma('user_version', { simple: true }) as number;
-      expect(v).toBe(7);
+      expect(v).toBe(12);
       const row = db
         .prepare(
           "SELECT name FROM sqlite_master WHERE type='table' AND name='health_signals'"
@@ -64,15 +64,15 @@ describe('health', () => {
   });
 
   describe('getHealth', () => {
-    it('on an empty DB: score in [0,100], coverage = 0.5*0.5, confidence defaults to 0.5', () => {
+    it('on an empty DB: score in [0,100], coverage is neutral without signals, confidence defaults to 0.5', () => {
       const dir = mkdtempSync(join(tmpdir(), 'deepindex-health-empty-'));
       const dbPath = join(dir, 'test.db');
       const localDb = initDb(dbPath);
       const r = getHealth(localDb);
       expect(r.score).toBeGreaterThanOrEqual(0);
       expect(r.score).toBeLessThanOrEqual(100);
-      // Both tests_rate and lint_factor default to 0.5 → 0.5 * 0.5 = 0.25
-      expect(r.dimensions.coverage).toBe(0.25);
+      // No test/lint signals: coverage is neutral, not the 0.25 product.
+      expect(r.dimensions.coverage).toBe(0.5);
       expect(r.dimensions.confidence).toBe(0.5);
       localDb.close();
       rmSync(dir, { recursive: true, force: true });
@@ -92,7 +92,7 @@ describe('health', () => {
       rmSync(dir, { recursive: true, force: true });
     });
 
-    it('on a clean fixture (no broken imports, no signals): score = 80, consistency = 1', async () => {
+    it('on a clean fixture (no broken imports, no signals): score = 85, consistency = 1', async () => {
       const dir = mkdtempSync(join(tmpdir(), 'deepindex-health-clean-'));
       const dbPath = join(dir, 'test.db');
       const localDb = initDb(dbPath);
@@ -101,9 +101,9 @@ describe('health', () => {
       writeFileSync(join(dir, 'src', 'b.ts'), 'export function b() { return 1; }\n');
       await buildGraph(localDb, dir);
       const r = getHealth(localDb);
-      // freshness 1.0, consistency 1.0, coverage 0.25 (0.5*0.5), confidence 0.75
-      // -> composite 0.3+0.3+0.05+0.15 = 0.8 -> score 80
-      expect(r.score).toBe(80);
+      // freshness 1.0, consistency 1.0, neutral coverage 0.5, confidence 0.75
+      // -> composite 0.3+0.3+0.1+0.15 = 0.85 -> score 85
+      expect(r.score).toBe(85);
       expect(r.dimensions.consistency).toBe(1);
       localDb.close();
       rmSync(dir, { recursive: true, force: true });
@@ -158,9 +158,9 @@ describe('health', () => {
       recordSignal(db, 'tests_pass', v.pass / v.total, 'vitest');
       recordSignal(db, 'tests_total', 1.0, 'vitest');
       const r = getHealth(db);
-      // coverage = tests_rate * lint_factor = 0.9 * 0.5 = 0.45
-      expect(r.dimensions.coverage).toBeGreaterThanOrEqual(0.4);
-      expect(r.dimensions.coverage).toBeLessThanOrEqual(0.5);
+      // A lone test signal carries its own value; no lint signal means no penalty.
+      expect(r.dimensions.coverage).toBeGreaterThanOrEqual(0.85);
+      expect(r.dimensions.coverage).toBeLessThanOrEqual(0.95);
       db.close();
       rmSync(dir, { recursive: true, force: true });
     });
@@ -194,8 +194,8 @@ describe('health', () => {
       recordSignal(db, 'tests_pass', 0.8, 'coverage');
       recordSignal(db, 'tests_total', 1.0, 'coverage');
       const r = getHealth(db);
-      // tests_rate = 0.8, lint_factor = 0.5 (missing lint_*); coverage = 0.4
-      expect(r.dimensions.coverage).toBeCloseTo(0.4, 5);
+      // tests_rate = 0.8, no lint_* signal means no penalty; coverage = 0.8
+      expect(r.dimensions.coverage).toBeCloseTo(0.8, 5);
       db.close();
       rmSync(dir, { recursive: true, force: true });
     });

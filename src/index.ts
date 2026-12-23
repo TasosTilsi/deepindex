@@ -1,6 +1,44 @@
 // DeepIndex public API entry point.
 export { initDb, getDb } from './graph/db.js';
 export { buildGraph } from './graph/build.js';
+export {
+  findSymbols,
+  resolveSymbolTarget,
+  symbolContext,
+  callers,
+  callees,
+  callPath,
+  type FindSymbolsOptions,
+  type SymbolContextOptions,
+  type CallPageOptions,
+  type CallPathOptions,
+} from './graph/query.js';
+export {
+  impact,
+  testsFor,
+  deadCode,
+  findCycles,
+  hotspots,
+  architecture,
+  coChange,
+  similarSymbols,
+  type ImpactOptions,
+  type TestsForOptions,
+  type DeadCodeOptions,
+  type FindCyclesOptions,
+  type ListOptions,
+  type ArchitectureOptions,
+  type CoChangeOptions,
+  type SimilarSymbolsOptions,
+} from './graph/analysis.js';
+export { symbolHistory, fileHistory } from './git/history.js';
+export {
+  explain,
+  type ExplainOptions,
+  type ExplainAmbiguity,
+  type ExplainOutcome,
+} from './explain.js';
+export { recall, recallHybrid, type RecallOptions } from './recall.js';
 export { fingerprint } from './fingerprint.js';
 export { cacheSet, cacheGet, cacheDelete, cacheStats } from './cache.js';
 export {
@@ -53,8 +91,6 @@ export {
   apiEntity,
   apiActivity,
   handleApi,
-  type CommitEntry,
-  type CommitEntity,
   type RelationEntry,
   type ActivityWeek,
 } from './dashboard/api.js';
@@ -182,7 +218,7 @@ export {
 } from './install.js';
 export { sessionStart } from './hooks/session-start.js';
 export { userPromptSubmit } from './hooks/user-prompt-submit.js';
-export { postToolUse } from './hooks/post-tool-use.js';
+export { preToolUse } from './hooks/pre-tool-use.js';
 export { sessionEnd } from './hooks/session-end.js';
 export type {
   Fingerprint,
@@ -199,4 +235,26 @@ export type {
   RetrieveSymbol,
   RepairStageResult,
   RepairCost,
+  SymbolDef,
+  ReferenceKind,
+  ResolutionConfidence,
+  Page,
+  UsageHit,
+  CallHit,
+  SymbolContext,
+  ImpactReport,
+  TestHit,
+  DeadSymbol,
+  CycleReport,
+  Hotspot,
+  ArchitectureReport,
+  CoChangeHit,
+  SimilarSymbol,
+  SymbolCommit,
+  SymbolHistory,
+  EntitySummary,
+  ExplainResult,
+  TargetResolution,
+  CommitEntry,
+  CommitEntity,
 } from './types.js';

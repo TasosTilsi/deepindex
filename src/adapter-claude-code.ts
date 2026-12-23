@@ -4,7 +4,7 @@
 
 import { initDb } from './graph/db.js';
 import { retrieve, DEFAULT_TOP_K } from './retrieve.js';
-import { getHealth, loadConfig, DEFAULT_HEALTH_CONFIG } from './health.js';
+import { getHealth, loadConfig } from './health.js';
 import { getDependents, getDependencies } from './graph/symbol-graph.js';
 import { searchEntities } from './git/search.js';
 import { resolve as pathResolve } from 'node:path';
@@ -77,7 +77,7 @@ export async function adaptClaudeCode(
       summary: h.summary,
     }));
 
-    const config: HealthConfig = loadConfig(absRepo) ?? DEFAULT_HEALTH_CONFIG;
+    const config: HealthConfig = loadConfig(absRepo);
     const health: HealthReport = getHealth(db, { config });
 
     const neighborhood = buildNeighborhood(db, topFiles);

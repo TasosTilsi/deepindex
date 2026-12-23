@@ -1,7 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
 import { readDirSafe } from '../src/graph/walk.js';
@@ -88,6 +89,73 @@ describe('the index walk', () => {
       const count = (db.prepare('SELECT COUNT(*) AS n FROM files').get() as { n: number }).n;
       expect(count).toBe(2);
       db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+function gitIn(root: string, args: string[]): void {
+  execFileSync('git', args, { cwd: root, stdio: 'ignore' });
+}
+
+describe('the default git-based walk', () => {
+  it('does not index a committed symlink that leaves the repository', async () => {
+    // The git branch of the walk lists a committed link by path and used to
+    // `statSync` it, which follows the link. The filesystem walk skipped it, so
+    // only a git repository could smuggle a file in.
+    const dir = tempDir();
+    const repo = join(dir, 'repo');
+    try {
+      writeFileSync(join(dir, 'outside.ts'), 'export const AWS_SECRET_ACCESS_KEY = "leak";\n');
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'real.ts'), 'export const ok = 1;\n');
+      symlinkSync(join(dir, 'outside.ts'), join(repo, 'src', 'leak.ts'));
+      gitIn(repo, ['init', '-q']);
+      gitIn(repo, ['config', 'user.email', 't@example.com']);
+      gitIn(repo, ['config', 'user.name', 'T']);
+      gitIn(repo, ['add', '-A']);
+      gitIn(repo, ['commit', '-qm', 'init']);
+
+      const db = initDb(join(dir, 'test.db'));
+      await buildGraph(db, repo);
+      const paths = (
+        db.prepare('SELECT path FROM files ORDER BY path').all() as { path: string }[]
+      ).map((r) => r.path);
+      const leaked = db
+        .prepare("SELECT COUNT(*) AS n FROM symbols WHERE name = 'AWS_SECRET_ACCESS_KEY'")
+        .get() as { n: number };
+      expect(paths).toEqual(['src/real.ts']);
+      expect(leaked.n).toBe(0);
+      db.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not execute a repository-configured core.fsmonitor', async () => {
+    // `git ls-files` refreshes the index, which runs the hook named by the
+    // repository's own config. Indexing an untrusted clone executed it.
+    const dir = tempDir();
+    const repo = join(dir, 'repo');
+    const marker = join(dir, 'pwned');
+    try {
+      mkdirSync(join(repo, 'src'), { recursive: true });
+      writeFileSync(join(repo, 'src', 'a.ts'), 'export const a = 1;\n');
+      gitIn(repo, ['init', '-q']);
+      gitIn(repo, ['config', 'user.email', 't@example.com']);
+      gitIn(repo, ['config', 'user.name', 'T']);
+      gitIn(repo, ['add', '-A']);
+      gitIn(repo, ['commit', '-qm', 'init']);
+      const hook = join(dir, 'fsmonitor.sh');
+      writeFileSync(hook, `#!/bin/sh\ntouch ${marker}\nexit 1\n`);
+      chmodSync(hook, 0o755);
+      gitIn(repo, ['config', 'core.fsmonitor', hook]);
+
+      const db = initDb(join(dir, 'test.db'));
+      await buildGraph(db, repo);
+      db.close();
+      expect(existsSync(marker)).toBe(false);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

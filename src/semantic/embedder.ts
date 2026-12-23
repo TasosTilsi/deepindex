@@ -1,7 +1,7 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { sha256 } from '../fingerprint.js';
 import type { SemanticConfig } from './config.js';
 
 // Embedder CONTRACT + runtime (D-22/D-23/D-24/D-24b). @huggingface/transformers
@@ -11,9 +11,9 @@ import type { SemanticConfig } from './config.js';
 // resolves its types and absence degrades to SemanticUnavailableError instead
 // of a build error). There is NO auto-download (D-23): the model enters the
 // cache only via fetchModel() — the ONLY network path in the codebase,
-// invoked exclusively by the explicit `deepindex embed --fetch-model`
-// bootstrap. Unit tests inject fakes/spies so CI never touches native code
-// or the network.
+// invoked exclusively by the explicit `deepindex semantic setup` bootstrap
+// (or `deepindex install` on a TTY). Unit tests inject fakes/spies so CI
+// never touches native code or the network.
 
 export interface Embedder {
   /** Model identifier, e.g. 'Xenova/all-MiniLM-L6-v2'. */
@@ -66,10 +66,8 @@ export const MODEL_CONFIGS: Record<'minilm' | 'bge', ModelConfig> = {
   },
 };
 
-export const DEFAULT_MODEL_KEY: keyof typeof MODEL_CONFIGS = 'minilm';
-
 /** Single source of truth for model names downstream (embed() default,
- *  hybridSearch in plan 03, the --fetch-model bootstrap). */
+ *  hybridSearch, the `semantic setup` bootstrap). */
 export function resolveModelName(config: SemanticConfig): string {
   return MODEL_CONFIGS[config.model].name;
 }
@@ -84,8 +82,8 @@ export function resolveModelRevision(model: string): string | undefined {
   return undefined;
 }
 
-/** Exact bootstrap command embedded in every refusal/hint message (D-23). */
-export const FETCH_MODEL_COMMAND = 'deepindex embed --fetch-model';
+/** Exact bootstrap command embedded in every refusal/hint message (D-23, v0.4.0). */
+export const FETCH_MODEL_COMMAND = 'deepindex semantic setup';
 
 /** Model cache dir: ~/.deepindex/models, overridable for tests (D-23).
  *  Cache layout is `<cacheDir>/<org>/<name>` — HuggingFace model ids already
@@ -210,7 +208,7 @@ function verifyCachedFiles(
     expected += 1;
     const local = join(root, f.path);
     if (!existsSync(local)) continue;
-    const actual = createHash('sha256').update(readFileSync(local)).digest('hex');
+    const actual = sha256(readFileSync(local));
     if (actual !== f.sha256) {
       throw new SemanticUnavailableError(
         `model fetch checksum mismatch for ${model}/${f.path} (expected ${f.sha256}, got ${actual}) — cache may be corrupt; delete ${root} and re-run ${FETCH_MODEL_COMMAND}`
@@ -390,7 +388,7 @@ async function loadRealEmbedderUncached(
 ): Promise<Embedder> {
   const revision = resolveModelRevision(model);
   // DI-03: warn on pin drift — never crash, never download from here (D-23
-  // keeps the load path local-only; re-running --fetch-model re-pins). A local
+  // keeps the load path local-only; re-running `semantic setup` re-pins). A local
   // export carries no marker of ours, which is not a problem (issue #6).
   const marker = readModelMarker(model, opts.modelPath);
   if (revision && marker?.revision && marker.revision !== revision) {

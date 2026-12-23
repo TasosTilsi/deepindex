@@ -8,10 +8,11 @@ import { join, extname, resolve, dirname, isAbsolute, relative } from 'node:path
 import { fileURLToPath } from 'node:url';
 import { tmpdir } from 'node:os';
 import { adaptClaudeCode } from './adapter-claude-code.js';
-import { initDb } from './graph/db.js';
+import { getRepoRoot, initDb } from './graph/db.js';
 import { handleApi } from './dashboard/api.js';
 import { ensureVecTables } from './semantic/vec.js';
 import { getProject, defaultRegistryPath } from './registry.js';
+import { clampInt } from './graph/paging.js';
 
 export interface ServeOptions {
   port?: number;
@@ -29,6 +30,8 @@ export interface ServeHandle {
 const DEFAULT_PORT = 7331;
 const DEFAULT_HOST = '127.0.0.1';
 const DEFAULT_DB = '.deepindex.db';
+/** The adapter's POST body carries a task and a repo path; 1 MiB is generous. */
+const MAX_CONTEXT_BODY_BYTES = 1024 * 1024;
 // Dashboard assets: ONLY the copy shipped inside this package. It used to prefer
 // `cwd/dashboard/dist` when present — a development convenience that turned into a trust boundary:
 // `deepindex serve` inside a hostile repository served that repository's own JavaScript from
@@ -56,10 +59,24 @@ export function resolveWithin(dir: string, relPath: string): string | null {
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 
-/** A Host/Origin header value without its port, lowercased. */
+/** True for the hosts the unauthenticated dashboard is allowed to bind. */
+export function isLoopbackHost(host: string): boolean {
+  const trimmed = host.trim().toLowerCase();
+  // `hostOnly` is built for Host headers, where a port follows the host: on a bare IPv6
+  // literal (`::1`) it would truncate to ''. Accept the literal form as well, so the
+  // error text and `--host ::1` agree.
+  return LOOPBACK_HOSTS.has(trimmed) || LOOPBACK_HOSTS.has(hostOnly(trimmed));
+}
+
+/** A Host/Origin value without its port, lowercased. A bare IPv6 literal keeps its colons. */
 function hostOnly(value: string): string {
-  if (value.startsWith('[')) return value.slice(0, value.indexOf(']') + 1).toLowerCase();
-  return (value.split(':')[0] ?? '').toLowerCase();
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end === -1 ? trimmed : trimmed.slice(0, end + 1);
+  }
+  // Two or more colons means an IPv6 literal, not `host:port`.
+  return (trimmed.match(/:/g)?.length ?? 0) > 1 ? trimmed : (trimmed.split(':')[0] ?? '');
 }
 
 /**
@@ -81,7 +98,9 @@ export function guardLocalRequest(
     const host = hostOnly(String(req.headers.host ?? ''));
     if (host && !LOOPBACK_HOSTS.has(host)) return { ok: false, reason: 'host' };
     const origin = req.headers.origin;
-    if (typeof origin === 'string' && origin !== 'null') {
+    // `Origin: null` (sandboxed iframe, file:// page) is not "no origin": it is
+    // an origin we cannot vouch for, so it takes the same path as a foreign one.
+    if (typeof origin === 'string') {
       try {
         if (!LOOPBACK_HOSTS.has(hostOnly(new URL(origin).host))) return { ok: false, reason: 'origin' };
       } catch {
@@ -172,6 +191,16 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
   return new Promise((resolvePromise, reject) => {
     const port = opts.port ?? DEFAULT_PORT;
     const host = opts.host ?? DEFAULT_HOST;
+    // Node's listen host is bare for IPv6; the bracketed form is Host-header syntax.
+    const bindHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    // The dashboard and its API have no authentication, so there is no remote mode:
+    // the server binds loopback only. Docker reaches it through host networking.
+    if (!isLoopbackHost(host)) {
+      throw new Error(
+        `serve: refusing to bind ${host} — the dashboard has no authentication and binds ` +
+          'loopback only (127.0.0.1, ::1 or localhost)'
+      );
+    }
     const dbPath = opts.dbPath ?? DEFAULT_DB;
     const dashboardDir = resolveDashboardDir(opts.dashboardDir);
     const registryPath = opts.registryPath ?? defaultRegistryPath();
@@ -203,11 +232,13 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
         // process.cwd() for a remote project read the WRONG .deepindex.toml
         // and the WRONG markdown corpus.
         let projectRoot = process.cwd();
+        let projectScoped = false;
         if (projectKey) {
           const proj = getProject(projectKey, registryPath);
           if (proj) {
             dbForApi = proj.dbPath;
             projectRoot = proj.path;
+            projectScoped = true;
           }
         }
         // Opening the db inside the try: an unopenable project db (missing
@@ -232,11 +263,17 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
             // search degraded.
             ensureVecTables(db);
           }
+          // The default store remembers the root it was indexed from; use it
+          // so history/search work when serve is launched from another cwd.
+          if (!projectScoped) projectRoot = getRepoRoot(db) ?? projectRoot;
           const r = await handleApi(db, url, registryPath, projectRoot);
           sendJson(res, r.status, r.body);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
-          sendJson(res, 500, { error: 'cannot open database', detail: message, path: dbForApi });
+          // The caller is unauthenticated; the path and SQLite message stay in the
+          // server log instead of describing the host's layout to anyone who asks.
+          console.error(`serve: cannot open ${dbForApi}: ${message}`);
+          sendJson(res, 500, { error: 'cannot open database' });
         }
         return;
       }
@@ -254,8 +291,28 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
       }
 
       const chunks: Buffer[] = [];
-      req.on('data', (c: Buffer) => chunks.push(c));
+      let total = 0;
+      let tooLarge = false;
+      const declared = Number(req.headers['content-length'] ?? Number.NaN);
+      if (Number.isFinite(declared) && declared > MAX_CONTEXT_BODY_BYTES) {
+        sendJson(res, 413, { error: 'payload too large' });
+        req.resume();
+        return;
+      }
+      req.on('data', (c: Buffer) => {
+        if (tooLarge) return;
+        total += c.length;
+        if (total > MAX_CONTEXT_BODY_BYTES) {
+          tooLarge = true;
+          chunks.length = 0;
+          sendJson(res, 413, { error: 'payload too large' });
+          req.resume();
+          return;
+        }
+        chunks.push(c);
+      });
       req.on('end', async () => {
+        if (tooLarge) return;
         let body: { task?: unknown; repoPath?: unknown; topK?: unknown };
         try {
           body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -275,12 +332,18 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
         }
 
         try {
-          const topK = typeof body.topK === 'number' ? body.topK : undefined;
+          const topK =
+            typeof body.topK === 'number' && Number.isFinite(body.topK)
+              ? clampInt(body.topK, 10, 100, 1)
+              : undefined;
           const result = await adaptClaudeCode(body.task, body.repoPath, { topK, dbPath });
           sendJson(res, 200, result);
         } catch (err) {
+          // Same rule as the database 500 above: the caller is unauthenticated, so the
+          // internal message goes to the server log, not into the response.
           const message = err instanceof Error ? err.message : String(err);
-          sendJson(res, 500, { error: 'internal', message });
+          console.error(`serve: POST /context failed: ${message}`);
+          sendJson(res, 500, { error: 'internal' });
         }
       });
     });
@@ -293,7 +356,7 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
       }
     });
 
-    server.listen(port, host, () => {
+    server.listen(port, bindHost, () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
       resolvePromise({

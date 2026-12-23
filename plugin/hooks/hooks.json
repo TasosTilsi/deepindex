@@ -1,0 +1,71 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook session-start"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook user-prompt-submit"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook pre-tool-use"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook pre-tool-use",
+            "if": "Bash(grep *)"
+          },
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook pre-tool-use",
+            "if": "Bash(rg *)"
+          },
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook pre-tool-use",
+            "if": "Bash(find *)"
+          },
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook pre-tool-use",
+            "if": "Bash(fd *)"
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "npx -y deepindex@0.4.0 hook session-end",
+            "async": true
+          }
+        ]
+      }
+    ]
+  }
+}

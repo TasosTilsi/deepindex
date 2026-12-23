@@ -19,13 +19,19 @@ describe('multi-harness install', () => {
     rmSync(dir, { recursive: true, force: true });
   });
 
-  it('installCodex writes .codex/hooks.json with 4 hooks + config.toml MCP', () => {
+  it('installCodex writes .codex/hooks.json with the surviving hooks + config.toml MCP', () => {
     const r = installCodex(dir);
     expect(r.ok).toBe(true);
     const hooks = JSON.parse(readFileSync(join(dir, '.codex', 'hooks.json'), 'utf8'));
-    expect(Object.keys(hooks.hooks)).toEqual(
-      expect.arrayContaining(['SessionStart', 'UserPromptSubmit', 'PostToolUse', 'SessionEnd'])
-    );
+    // 0.4.0: the per-tool-call PostToolUse hook is retired everywhere, and the
+    // advisory PreToolUse gate ships for Claude Code only.
+    expect(Object.keys(hooks.hooks).sort()).toEqual([
+      'SessionEnd',
+      'SessionStart',
+      'UserPromptSubmit',
+    ]);
+    expect(hooks.hooks.PostToolUse).toBeUndefined();
+    expect(hooks.hooks.PreToolUse).toBeUndefined();
     const config = readFileSync(join(dir, '.codex', 'config.toml'), 'utf8');
     expect(config).toContain('[mcp_servers.deepindex]');
   });
@@ -48,6 +54,9 @@ describe('multi-harness install', () => {
     const src = readFileSync(pluginPath, 'utf8');
     expect(src).toContain('@opencode-ai/plugin');
     expect(src).toContain('session.created');
+    // 0.4.0: the per-tool-call capture hook is retired for OpenCode too.
+    expect(src).not.toContain('post-tool-use');
+    expect(src).not.toContain('file.edited');
   });
 
   it('installHarness dispatches to the right installer', () => {
@@ -92,6 +101,43 @@ describe('multi-harness install', () => {
     expect(entries.some((e) => e.id === 'mcp-serena')).toBe(true);
     expect(entries.some((e) => e.id === 'mcp-deepindex')).toBe(true);
   });
+
+  it('installDsh treats a missing or empty file as an empty list', () => {
+    const missing = join(dir, 'dsh4', 'cordis.patch.yml');
+    expect(installDsh(missing).ok).toBe(true);
+    expect((yamlLoad(readFileSync(missing, 'utf8')) as unknown[]).length).toBe(1);
+
+    const empty = join(dir, 'dsh5', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh5'), { recursive: true });
+    writeFileSync(empty, '');
+    const r = installDsh(empty);
+    expect(r.ok).toBe(true);
+    expect((yamlLoad(readFileSync(empty, 'utf8')) as unknown[]).length).toBe(1);
+  });
+
+  it('installDsh refuses a malformed YAML file and writes nothing', () => {
+    const configPath = join(dir, 'dsh6', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh6'), { recursive: true });
+    const malformed = 'entries: [a, b\n';
+    writeFileSync(configPath, malformed);
+
+    const r = installDsh(configPath);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/parse|yaml/i);
+    expect(readFileSync(configPath, 'utf8')).toBe(malformed);
+  });
+
+  it('installDsh refuses a non-array top level and writes nothing', () => {
+    const configPath = join(dir, 'dsh7', 'cordis.patch.yml');
+    mkdirSync(join(dir, 'dsh7'), { recursive: true });
+    const mapping = 'id: mcp-serena\nname: "@deepseek-ai/dsh-mcp-client"\n';
+    writeFileSync(configPath, mapping);
+
+    const r = installDsh(configPath);
+    expect(r.ok).toBe(false);
+    expect(r.message).toMatch(/array|list/i);
+    expect(readFileSync(configPath, 'utf8')).toBe(mapping);
+  });
 });
 
 // DI-05: every generated command must be pinned `npx -y deepindex@<version>`
@@ -114,10 +160,30 @@ describe('pinned npx install commands (DI-05)', () => {
     const d = mkdtempSync(join(tmpdir(), 'deepindex-claudepin-'));
     installHarness(d, 'claude-code');
     const settings = JSON.parse(readFileSync(join(d, '.claude', 'settings.json'), 'utf8'));
-    expect(settings.hooks.SessionStart).toBe(`npx -y ${PIN} hook session-start`);
-    expect(settings.hooks.UserPromptSubmit).toBe(`npx -y ${PIN} hook user-prompt-submit`);
-    expect(settings.hooks.PostToolUse).toBe(`npx -y ${PIN} hook post-tool-use`);
-    expect(settings.hooks.SessionEnd).toBe(`npx -y ${PIN} hook session-end`);
+    // Claude Code hook events are arrays of groups; SessionEnd is async so it
+    // does not block shutdown.
+    expect(settings.hooks.SessionStart[0].hooks[0]).toEqual({
+      type: 'command',
+      command: `npx -y ${PIN} hook session-start`,
+    });
+    expect(settings.hooks.UserPromptSubmit[0].hooks[0].command).toBe(`npx -y ${PIN} hook user-prompt-submit`);
+    // The advisory gate replaced the per-tool-call capture hook.
+    expect(settings.hooks.PostToolUse).toBeUndefined();
+    expect(settings.hooks.PreToolUse[0]).toMatchObject({
+      matcher: 'Grep|Glob',
+      hooks: [{ type: 'command', command: `npx -y ${PIN} hook pre-tool-use` }],
+    });
+    expect(settings.hooks.PreToolUse[1]).toMatchObject({
+      matcher: 'Bash',
+    });
+    expect(
+      (settings.hooks.PreToolUse[1].hooks as Array<{ if?: string }>).map((hook) => hook.if)
+    ).toEqual(['Bash(grep *)', 'Bash(rg *)', 'Bash(find *)', 'Bash(fd *)']);
+    expect(settings.hooks.SessionEnd[0].hooks[0]).toEqual({
+      type: 'command',
+      command: `npx -y ${PIN} hook session-end`,
+      async: true,
+    });
     // Fresh installs stop writing mcpServers into settings.json — that entry
     // now lives in the project-shareable .mcp.json.
     expect(settings.mcpServers).toBeUndefined();

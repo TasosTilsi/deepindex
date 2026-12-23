@@ -11,14 +11,6 @@ export interface Requirement {
   status: 'draft' | 'approved' | 'implemented';
 }
 
-export interface AtomicRequirement {
-  id: number;
-  req_id: string;
-  statement: string;
-  type: 'modal' | 'bullet' | 'general';
-  order: number;
-}
-
 export const RequirementSchema = z.object({
   id: z.string(),
   title: z.string(),

@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "deepindex": {
+      "command": "npx",
+      "args": ["-y", "deepindex@0.4.0", "mcp", "serve"]
+    }
+  }
+}

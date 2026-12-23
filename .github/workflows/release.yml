@@ -2,16 +2,59 @@ name: Release
 on:
   push:
     tags: ['v*']
+  # Non-publishing check: proves the npm Trusted Publisher for this repository is configured
+  # before a tag exists. Run it after changing npm package settings. workflow_dispatch works on
+  # any branch that has this file, so it can be exercised on the release branch before merge.
+  workflow_dispatch:
 
 jobs:
+  preflight:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # mint the OIDC token npm's exchange endpoint expects
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Is a Trusted Publisher configured for this package?
+        # npm's own exchange call: POST /-/npm/v1/oidc/token/exchange/package/<name> with the
+        # GitHub OIDC token as the registry auth token. 404 "package not found" means npm has no
+        # trusted publisher for the package, which is the exact failure that broke every historic
+        # release run. This job publishes nothing.
+        run: |
+          set -euo pipefail
+          PACKAGE=$(node -p "require('./package.json').name")
+          JWT=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=npm:registry.npmjs.org" | jq -r .value)
+          if [ -z "$JWT" ] || [ "$JWT" = "null" ]; then
+            echo "::error::GitHub did not mint an OIDC token; check the workflow permissions (id-token: write)."
+            exit 1
+          fi
+          # npm passes this as a registry auth token, which reaches the wire as a bearer token.
+          STATUS=$(curl -sS -o /tmp/exchange.json -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $JWT" \
+            "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/$PACKAGE")
+          echo "package: $PACKAGE"
+          echo "exchange HTTP status: $STATUS"
+          # 200 or 201: npm returns 201 Created with a short-lived publish token. Never echo that
+          # body — the token is usable for ~15 minutes and Actions logs are visible on a public repo.
+          if [ "$STATUS" = "200" ] || [ "$STATUS" = "201" ]; then
+            echo "Trusted Publisher is configured; npm minted a publish token. A tag push can publish."
+            exit 0
+          fi
+          cat /tmp/exchange.json || true
+          echo "::error::npm refused the OIDC exchange (HTTP $STATUS). Configure the Trusted Publisher at https://www.npmjs.com/package/$PACKAGE/access: provider GitHub Actions, owner TasosTilsi, repository deepindex, workflow release.yml, environment empty."
+          exit 1
+
   verify:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: pnpm
@@ -27,6 +70,7 @@ jobs:
         run: pnpm --dir dashboard build
 
   publish:
+    if: github.event_name == 'push'
     needs: verify
     runs-on: ubuntu-latest
     permissions:
@@ -35,11 +79,11 @@ jobs:
       # repository. Creating the release is a separate job below, with only the privilege it needs.
       contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 10
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -63,7 +107,13 @@ jobs:
         # One real publish. This step is ALLOWED to fail the job: a release that never
         # reached the registry must not look shipped, and the previous two-attempt
         # diagnostic form ended in `true`, which could never fail.
-        run: npm publish
+        # `unset NODE_AUTH_TOKEN`: setup-node exports a placeholder token when no secret is
+        # supplied, and npm can prefer it over the OIDC exchange. The empty-userconfig sed above
+        # handles the file; this removes the environment copy of the same placeholder.
+        # `--provenance`: make the attestation explicit instead of relying on a default.
+        run: |
+          unset NODE_AUTH_TOKEN
+          npm publish --provenance
       - name: Publish diagnostics (only when the publish above failed)
         if: failure()
         run: |
@@ -77,18 +127,38 @@ jobs:
           echo "=== auth-related lines from the npm debug log:"
           grep -ihE "oidc|id.?token|eneedauth|need auth|trusted" /home/runner/.npm/_logs/*-debug-0.log 2>/dev/null | cut -c1-160 | head -40 || true
   release:
+    if: github.event_name == 'push'
     needs: publish
     runs-on: ubuntu-latest
     permissions:
       contents: write   # gh release create, and nothing else
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: GitHub release from the tag
         # Gate on THIS version as a key of the registry's versions map. The whole packument was
         # searched before, so the literal `"0.3.4"` kept matching forever once 0.3.4 shipped, and
         # a release was cut even when its own publish had failed.
+        # The release notes are the CHANGELOG section for this version, so the changelog stays the
+        # one place release notes are written; `--generate-notes` is only the fallback.
         run: |
+          set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
+          PACKAGE_VERSION=$(node -p "require('./package.json').version")
+          if [ "$VERSION" != "$PACKAGE_VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package.json version $PACKAGE_VERSION"
+            exit 1
+          fi
           curl -fsSL https://registry.npmjs.org/deepindex | grep -qE "\"$VERSION\"[[:space:]]*:"
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\["v"\\]" { inside=1; next }
+            inside && /^## \[/ { exit }
+            inside { print }
+          ' CHANGELOG.md > /tmp/release-notes.md
+          if [ -s /tmp/release-notes.md ]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file /tmp/release-notes.md
+          else
+            echo "::warning::no CHANGELOG section for $VERSION; falling back to generated notes"
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          fi
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

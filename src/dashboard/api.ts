@@ -7,7 +7,31 @@ import { hybridSearch, type HybridHit } from '../semantic/search-hybrid.js';
 import { embedStatus } from '../semantic/embed.js';
 import { getHealth } from '../health.js';
 import { projectFullGraph } from '../graph/projection.js';
+import { isTestPath } from '../graph/analysis.js';
+import { isPlausibleTableName } from '../parser/sql-extractor.js';
+import {
+  architecture,
+  findCyclesPage,
+  hotspots,
+  impact,
+} from '../graph/analysis.js';
+import { repoRootFor } from '../graph/db.js';
+import { DEFAULT_LIMIT, MAX_LIMIT } from '../graph/paging.js';
+import { findSymbols, symbolContext } from '../graph/query.js';
+import { symbolHistory } from '../git/history.js';
 import { listProjects, discoverProjects, type ProjectEntry } from '../registry.js';
+import type {
+  ArchitectureReport,
+  CommitEntity,
+  CommitEntry,
+  CycleReport,
+  Hotspot,
+  ImpactReport,
+  Page,
+  SymbolContext,
+  SymbolDef,
+  SymbolHistory,
+} from '../types.js';
 
 /** List all projects: registered (home registry) + discovered (.deepindex.db
  *  files in the current dir tree). Dedup by path. */
@@ -75,19 +99,45 @@ export function apiEntities(db: Database.Database, limit = 200) {
  *  client never receives edges to nodes it cannot draw. Service nodes cover
  *  both detected service files and every file that runs an included query —
  *  otherwise query→file edges would reference nodes the client can't draw. */
-export function apiDataflow(db: Database.Database, limit = 200) {
+export function apiDataflow(
+  db: Database.Database,
+  limit = 200,
+  opts: { includeTests?: boolean } = {}
+) {
+  const includeTests = opts.includeTests !== false;
   const g = projectFullGraph(db);
-  const queries = [...g.queries.entries()].slice(0, limit).map(([id, file]) => ({ id, file }));
+  const allQueries = [...g.queries.entries()];
+  const kept = allQueries.filter(([, file]) => includeTests || !isTestPath(file));
+  const queries = kept.slice(0, limit).map(([id, file]) => ({ id, file }));
   const queryIds = new Set(queries.map((q) => q.id));
-  const tables = [...g.tables.entries()]
+  const allTables = [...g.tables.entries()];
+  // Old stores carry tables extracted before the name filter existed (aliases,
+  // keywords, filenames); filter at read time as well so an existing index
+  // cleans up without a rebuild.
+  const plausibleTables = allTables.filter(([name]) => isPlausibleTableName(name));
+  const tables = plausibleTables
     .slice(0, limit)
-    .map(([name, ids]) => ({ name, queryIds: [...ids].filter((id) => queryIds.has(id)) }));
+    .map(([name, ids]) => ({ name, queryIds: [...ids].filter((id) => queryIds.has(id)) }))
+    // A table whose every query was withheld has nothing to show; listing it at
+    // count 0 is the noise this view is meant to remove.
+    .filter((table) => includeTests || table.queryIds.length > 0);
   const files = new Map(g.files);
   for (const q of queries) {
     if (!files.has(q.file)) files.set(q.file, '');
   }
   const services = [...files.entries()].slice(0, limit).map(([file, service]) => ({ file, service }));
-  return { tables, queries, services };
+  return {
+    tables,
+    queries,
+    services,
+    hidden: {
+      queries: allQueries.length - kept.length,
+      tables:
+        allTables.length -
+        plausibleTables.length +
+        (includeTests ? 0 : plausibleTables.length - tables.length),
+    },
+  };
 }
 
 /** Search across entities. ASYNC (F-1): a mode-bearing request routes to the
@@ -131,27 +181,103 @@ export function apiSymbols(db: Database.Database, limit = 500) {
   return { files, symbols };
 }
 
+/** Symbol definition search by name for the dashboard search view. The
+ *  underlying `findSymbols` ranks exact matches first and clamps the limit to
+ *  200; an empty/blank query yields no symbols. */
+export function apiSymbolSearch(
+  db: Database.Database,
+  query: string,
+  limit = 20
+): { symbols: SymbolDef[] } {
+  return { symbols: findSymbols(db, query, { limit }) };
+}
+
+/** Definitions, usages, callers and callees for one symbol id. Ids are exact
+ *  (never ambiguous); unknown ids return null so the route can answer 404. */
+export function apiSymbol(
+  db: Database.Database,
+  id: number
+): SymbolContext | { error: 'ambiguous'; candidates: SymbolDef[] } | null {
+  return symbolContext(db, id);
+}
+
+/** Blast-radius report for one symbol id, or null when the id is unknown. */
+export function apiImpact(db: Database.Database, id: number): ImpactReport | null {
+  return impact(db, id);
+}
+
+/** Git-history timeline for one symbol id, or null when the id is unknown.
+ *  `symbolHistory` degrades to indexed file-level history on non-git / dirty /
+ *  shallow repos and never throws, so the endpoint stays read-only and safe.
+ *  Results are cached by (repo, symbol, indexed file hash, limit) for a short
+ *  TTL: a dashboard panel re-renders the same timeline far more often than the
+ *  file changes, and each miss runs synchronous git (`log -L`). */
+const HISTORY_CACHE_TTL_MS = 5_000;
+const HISTORY_CACHE_MAX_ENTRIES = 256;
+/** The HTTP path fetches a narrower aggregate window than library callers. */
+const HTTP_AGGREGATE_FETCH_LIMIT = 1_000;
+
+interface HistoryCacheEntry {
+  value: SymbolHistory | null;
+  at: number;
+}
+
+const historyCache = new Map<string, HistoryCacheEntry>();
+
+/** Test-only: drop every cached timeline. */
+export function clearHistoryCache(): void {
+  historyCache.clear();
+}
+
+export function apiHistory(
+  db: Database.Database,
+  repoRoot: string,
+  id: number,
+  limit = 50
+): SymbolHistory | null {
+  const fileHash =
+    (
+      db
+        .prepare(
+          `SELECT f.hash AS hash FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?`
+        )
+        .get(id) as { hash: string } | undefined
+    )?.hash ?? '';
+  // The repo root is part of the key: one store can be served against different
+  // roots in tests and tooling, and the root decides exact vs file-level history.
+  const key = `${repoRoot}\u0000${id}\u0000${fileHash}\u0000${limit}`;
+  const now = Date.now();
+  const cached = historyCache.get(key);
+  if (cached !== undefined && now - cached.at < HISTORY_CACHE_TTL_MS) {
+    return cached.value;
+  }
+  const value = symbolHistory(db, repoRoot, id, {
+    limit,
+    aggregateLimit: HTTP_AGGREGATE_FETCH_LIMIT,
+  });
+  if (historyCache.size >= HISTORY_CACHE_MAX_ENTRIES) historyCache.clear();
+  historyCache.set(key, { value, at: now });
+  return value;
+}
+
+/** Architecture rollup: file import edges, module rollups and entry points,
+ *  plus the import cycles (an additive field the base report does not carry). */
+export function apiArchitecture(
+  db: Database.Database,
+  limit = 200
+): ArchitectureReport & { cycles: CycleReport[]; cyclesTotal: number } {
+  const { cycles, total } = findCyclesPage(db);
+  return { ...architecture(db, { limit }), cycles, cyclesTotal: total };
+}
+
+/** Ranked complexity/risk hotspots as a paged result. */
+export function apiHotspots(db: Database.Database, limit = 20): Page<Hotspot> {
+  return hotspots(db, { limit });
+}
+
 /** Health report (score 0-100, dimensions, issues) for the Index Health card. */
 export function apiHealth(db: Database.Database) {
   return getHealth(db);
-}
-
-export interface CommitEntity {
-  id: string;
-  name: string;
-  type: string;
-}
-
-export interface CommitEntry {
-  sha: string;
-  message: string;
-  author: string;
-  author_date: string;
-  insertions: number;
-  deletions: number;
-  commit_type: string;
-  entityCount: number;
-  entities: CommitEntity[];
 }
 
 /** Commit timeline ("episodes") with per-commit extracted entities. */
@@ -292,9 +418,27 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   // Clamp query-supplied limits: NaN or negative values must not reach SQLite
   // (better-sqlite3 rejects NaN binds; LIMIT -1 means "no limit"). A missing
   // param must fall back to the default — Number(null) is 0, so guard it.
-  const limitParam = (raw: string | null, dflt: number): number => {
+  const limitParam = (
+    raw: string | null,
+    dflt: number,
+    // Every list endpoint is capped. An unbounded default let `?limit=1e9`
+    // return whole tables from an unauthenticated HTTP surface.
+    max = MAX_LIMIT
+  ): number => {
     const n = raw === null ? Number.NaN : Number(raw);
-    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : dflt;
+    return Number.isFinite(n) && n >= 0 ? Math.min(Math.floor(n), max) : dflt;
+  };
+  // Symbol ids are integers; a missing/empty/non-integer id is a malformed
+  // request (400), while a well-formed unknown id is a 404.
+  const idParam = (): number | null => {
+    const raw = q.get('id');
+    if (raw === null || raw.trim() === '') return null;
+    const n = Number(raw);
+    return Number.isInteger(n) ? n : null;
+  };
+  const requireId = (): number | { status: 400; body: { error: string } } => {
+    const id = idParam();
+    return id === null ? { status: 400, body: { error: 'invalid id' } } : id;
   };
 
   if (path === '/api/projects') return { status: 200, body: apiProjects(registryPath, rootDir) };
@@ -306,7 +450,9 @@ export async function handleApi(db: Database.Database, url: string, registryPath
   }
   if (path === '/api/dataflow') {
     const limit = limitParam(q.get('limit'), 200);
-    return { status: 200, body: apiDataflow(db, limit) };
+    const raw = q.get('includeTests');
+    const includeTests = raw !== 'false' && raw !== '0';
+    return { status: 200, body: apiDataflow(db, limit, { includeTests }) };
   }
   if (path === '/api/commits') {
     const limit = limitParam(q.get('limit'), 50);
@@ -333,14 +479,49 @@ export async function handleApi(db: Database.Database, url: string, registryPath
     // searchEntities shape is preserved for unknown values.
     const rawMode = q.get('mode');
     const mode = rawMode === 'lexical' || rawMode === 'semantic' || rawMode === 'hybrid' ? rawMode : undefined;
-    return { status: 200, body: await apiSearch(db, query, limit, mode, rootDir ?? process.cwd()) };
+    return { status: 200, body: await apiSearch(db, query, limit, mode, repoRootFor(db, rootDir)) };
   }
   if (path === '/api/embed-status') {
-    return { status: 200, body: apiEmbedStatus(db, rootDir ?? process.cwd()) };
+    return { status: 200, body: apiEmbedStatus(db, repoRootFor(db, rootDir)) };
   }
   if (path === '/api/symbols') {
     const limit = limitParam(q.get('limit'), 500);
     return { status: 200, body: apiSymbols(db, limit) };
+  }
+  if (path === '/api/symbols/search') {
+    const query = q.get('q') ?? '';
+    const limit = limitParam(q.get('limit'), DEFAULT_LIMIT, MAX_LIMIT);
+    return { status: 200, body: apiSymbolSearch(db, query, limit) };
+  }
+  if (path === '/api/symbol') {
+    const id = requireId();
+    if (typeof id !== 'number') return id;
+    const body = apiSymbol(db, id);
+    if (!body) return { status: 404, body: { error: 'symbol not found' } };
+    return { status: 200, body };
+  }
+  if (path === '/api/impact') {
+    const id = requireId();
+    if (typeof id !== 'number') return id;
+    const body = apiImpact(db, id);
+    if (!body) return { status: 404, body: { error: 'symbol not found' } };
+    return { status: 200, body };
+  }
+  if (path === '/api/history') {
+    const id = requireId();
+    if (typeof id !== 'number') return id;
+    const limit = limitParam(q.get('limit'), 50, MAX_LIMIT);
+    const body = apiHistory(db, repoRootFor(db, rootDir), id, limit);
+    if (!body) return { status: 404, body: { error: 'symbol not found' } };
+    return { status: 200, body };
+  }
+  if (path === '/api/architecture') {
+    const limit = limitParam(q.get('limit'), MAX_LIMIT, MAX_LIMIT);
+    return { status: 200, body: apiArchitecture(db, limit) };
+  }
+  if (path === '/api/hotspots') {
+    const limit = limitParam(q.get('limit'), DEFAULT_LIMIT, MAX_LIMIT);
+    return { status: 200, body: apiHotspots(db, limit) };
   }
   return { status: 404, body: { error: 'not found' } };
 }

@@ -1,6 +1,6 @@
 {
   "name": "deepindex",
-  "version": "0.3.5",
+  "version": "0.4.0",
   "description": "Self-healing, token-efficient context engineering framework for AI coding harnesses",
   "type": "module",
   "main": "dist/index.js",
@@ -21,11 +21,10 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",
-    "better-sqlite3": "^11.5.0",
+    "better-sqlite3": "^12.11.1",
     "chokidar": "^4.0.0",
     "commander": "^12.1.0",
     "js-yaml": "^5.4.1",
-    "sql-parser-cst": "^0.42.1",
     "sqlite-vec": "0.1.9",
     "web-tree-sitter": "^0.26.11",
     "zod": "^4.4.3"
@@ -67,6 +66,7 @@
     ".tree-sitter/*.wasm",
     "dashboard/dist",
     "docs",
+    "!docs/archive/**",
     "CHANGELOG.md",
     "README.md",
     "LICENSE"

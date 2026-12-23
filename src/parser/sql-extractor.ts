@@ -1,19 +1,16 @@
-import { parse, cstVisitor, type Node } from 'sql-parser-cst';
-
 export interface SqlQuery {
   text: string;
   tables: string[];
 }
 
 /**
- * Dual-path SQL & data-flow extractor.
+ * SQL & data-flow extractor, one regex path.
  *
- *   - Regex path: cheap, covers SQL keywords + ORM + Mongo annotations.
- *   - Formal path: sql-parser-cst CST walk for queries the regex path misses
- *     (correlated subqueries, dialect-specific syntax).
- *
- * The coordinator (`extractSql`) runs both and merges, preferring the union
- * so neither path silently drops a table reference.
+ * It was dual-path until 0.4.0: a sql-parser-cst CST walk covered whatever the regexes
+ * missed. Measured on an 18-statement corpus, the formal path added exactly five real
+ * statements — quoted identifiers (CREATE/INSERT/DELETE) and `UPDATE ONLY` — all of which
+ * the regex path now covers (QUOTED_TABLE_PATTERNS). It added nothing else, so the walk and
+ * the dependency were removed. Re-run `tmp/review/measure-sql.ts` before trusting that.
  */
 
 const TABLE_PATTERNS = [
@@ -22,6 +19,18 @@ const TABLE_PATTERNS = [
   /\bINTO\s+([\w.]+)/gi,
   /\bUPDATE\s+([\w.]+)/gi,
   /\bTABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?([\w.]+)/gi,
+];
+
+/** Quoted identifiers and statement forms the bare \w patterns above miss.
+ *  Measured: 5 of 18 real statements (quoted CREATE/INSERT/DELETE, UPDATE ONLY) were only
+ *  visible to the formal CST path before these were added. */
+const QUOTED_TABLE_PATTERNS = [
+  /\bFROM\s+"([^"]+)"/gi,
+  /\bJOIN\s+"([^"]+)"/gi,
+  /\bINTO\s+"([^"]+)"/gi,
+  /\bUPDATE\s+"([^"]+)"/gi,
+  /\bTABLE\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?"([^"]+)"/gi,
+  /\bUPDATE\s+ONLY\s+"?([\w.]+)"?/gi,
 ];
 
 const ORM_PATTERNS = [
@@ -60,13 +69,42 @@ function collectMatches(text: string, patterns: RegExp[]): Set<string> {
   return out;
 }
 
+/** Words that are SQL syntax or prose artefacts, not table names. */
+const TABLE_NAME_STOPWORDS = new Set([
+  'SELECT', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'ALTER', 'DROP', 'FROM', 'JOIN',
+  'INTO', 'VALUES', 'SET', 'WHERE', 'GROUP', 'ORDER', 'LIMIT', 'OFFSET', 'UNION',
+  'ALL', 'DISTINCT', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'AND', 'OR', 'NOT',
+  'NULL', 'IS', 'IN', 'LIKE', 'EXISTS', 'HAVING', 'ON', 'AS', 'BY', 'FOR', 'WITH',
+  'OF', 'HEAD', 'TABLE',
+]);
+
+/**
+ * A table name must be a dotted identifier, at least two characters, and not a
+ * SQL keyword: the regex path otherwise records aliases (`a`), prose words
+ * (`of`) and filenames (`history.ts`) as tables.
+ */
+export function isPlausibleTableName(name: string): boolean {
+  const parts = name.trim().split('.');
+  if (parts.length === 0 || parts.length > 2) return false;
+  return parts.every(
+    (part) =>
+      /^[A-Za-z_][A-Za-z0-9_]*$/.test(part) &&
+      part.length >= 2 &&
+      !TABLE_NAME_STOPWORDS.has(part.toUpperCase())
+  );
+}
+
 /** Extract referenced table/collection names from a block of source text
  *  (SQL, ORM annotations, or MongoDB calls) via the regex path. */
 export function extractTables(text: string): string[] {
   const stripped = stripComments(text);
   return Array.from(
-    new Set([...collectMatches(stripped, TABLE_PATTERNS), ...collectMatches(stripped, ORM_PATTERNS)]),
-  );
+    new Set([
+      ...collectMatches(stripped, TABLE_PATTERNS),
+      ...collectMatches(stripped, QUOTED_TABLE_PATTERNS),
+      ...collectMatches(stripped, ORM_PATTERNS),
+    ]),
+  ).filter(isPlausibleTableName);
 }
 
 /** Split a CREATE TABLE column-definition list on top-level commas, respecting
@@ -122,52 +160,6 @@ export function splitColumnDefinitions(text: string): string[] {
 }
 
 /** Recursively collect identifier names that represent table references. */
-function collectIdentifiers(node: unknown, into: Set<string>): void {
-  if (!node || typeof node !== 'object') return;
-  if (Array.isArray(node)) {
-    for (const n of node) collectIdentifiers(n, into);
-    return;
-  }
-  const n = node as { type?: string; name?: string };
-  if (n.type === 'identifier' && n.name) {
-    into.add(n.name);
-    return;
-  }
-  for (const k of Object.keys(n)) {
-    if (k === 'loc' || k === 'type') continue;
-    const v = (n as Record<string, unknown>)[k];
-    if (v && typeof v === 'object') collectIdentifiers(v, into);
-  }
-}
-
-/** Formal path: parse SQL with sql-parser-cst and walk the CST for table
- *  references. Returns an empty array on unparseable input — callers fall
- *  back to the regex path. Uses the sqlite dialect as a permissive default
- *  (it accepts the common SELECT/INSERT/UPDATE/DELETE/CREATE grammar). */
-export function extractTablesFormal(sql: string): string[] {
-  try {
-    const cst = parse(sql, { dialect: 'sqlite' });
-    const tables = new Set<string>();
-    // ponytail: FROM/JOIN intentionally NOT visited formally — collectIdentifiers
-    // recurses the whole subtree and captures table aliases + ON-condition column
-    // names (u, o, id, user_id) alongside real tables, polluting query_tables and
-    // corrupting analyze-impact/find-table-usage/check-parallel-storage. The regex
-    // path (TABLE_PATTERNS: FROM/JOIN/INTO/UPDATE/TABLE) already covers SELECT/JOIN
-    // and subqueries cleanly via the coordinator's union merge, so the formal path
-    // only needs to handle statements the regex misses: CREATE/INSERT/UPDATE/DELETE.
-    const visit = cstVisitor({
-      create_table_stmt: (n) => collectIdentifiers((n as { name: unknown }).name, tables),
-      insert_clause: (n) => collectIdentifiers((n as { table: unknown }).table, tables),
-      update_clause: (n) => collectIdentifiers((n as { tables: unknown }).tables, tables),
-      delete_clause: (n) => collectIdentifiers((n as { tables: unknown }).tables, tables),
-    });
-    visit(cst as Node);
-    return Array.from(tables);
-  } catch {
-    return [];
-  }
-}
-
 /** Extract table names from XML/YAML config mappings (Hibernate, JPA, YAML
  *  entity definitions). Callers should only run this on .xml/.yaml/.yml files
  *  so plain SQL/code isn't scanned for `table="..."`. */
@@ -185,27 +177,13 @@ export function extractConfigMappings(text: string): string[] {
   return Array.from(out);
 }
 
-const SQL_KEYWORD_RE = /\b(SELECT|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|FROM|JOIN|INTO)\b/i;
-
 /** Coordinator: whole-text extraction. Runs the regex path always, and the
  *  formal path when the text looks like SQL, merging both. Returns one
  *  SqlQuery covering the whole block with all referenced tables merged —
  *  callers insert one row per file. */
 export function extractSql(text: string): { queries: SqlQuery[] } {
   const regexTables = new Set(extractTables(text));
-  let usedFormal = false;
-  if (SQL_KEYWORD_RE.test(text)) {
-    const formal = extractTablesFormal(text);
-    if (formal.length > 0) {
-      usedFormal = true;
-      for (const t of formal) regexTables.add(t);
-    }
-  }
-  if (process.env.DEBUG_DEEPINIT) {
-    // eslint-disable-next-line no-console
-    console.debug(
-      `[sql-extractor] regex=${extractTables(text).length} formal-used=${usedFormal} merged=${regexTables.size}`,
-    );
-  }
-  return { queries: [{ text, tables: Array.from(regexTables) }] };
+  return {
+    queries: [{ text, tables: Array.from(regexTables).filter(isPlausibleTableName) }],
+  };
 }
