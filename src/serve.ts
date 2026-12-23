@@ -339,8 +339,11 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
           const result = await adaptClaudeCode(body.task, body.repoPath, { topK, dbPath });
           sendJson(res, 200, result);
         } catch (err) {
+          // Same rule as the database 500 above: the caller is unauthenticated, so the
+          // internal message goes to the server log, not into the response.
           const message = err instanceof Error ? err.message : String(err);
-          sendJson(res, 500, { error: 'internal', message });
+          console.error(`serve: POST /context failed: ${message}`);
+          sendJson(res, 500, { error: 'internal' });
         }
       });
     });
