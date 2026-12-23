@@ -36,12 +36,15 @@ jobs:
             "https://registry.npmjs.org/-/npm/v1/oidc/token/exchange/package/$PACKAGE")
           echo "package: $PACKAGE"
           echo "exchange HTTP status: $STATUS"
-          cat /tmp/exchange.json || true
-          if [ "$STATUS" != "200" ]; then
-            echo "::error::npm refused the OIDC exchange (HTTP $STATUS). Configure the Trusted Publisher at https://www.npmjs.com/package/$PACKAGE/access: provider GitHub Actions, owner TasosTilsi, repository deepindex, workflow release.yml, environment empty."
-            exit 1
+          # 200 or 201: npm returns 201 Created with a short-lived publish token. Never echo that
+          # body — the token is usable for ~15 minutes and Actions logs are visible on a public repo.
+          if [ "$STATUS" = "200" ] || [ "$STATUS" = "201" ]; then
+            echo "Trusted Publisher is configured; npm minted a publish token. A tag push can publish."
+            exit 0
           fi
-          echo "Trusted Publisher is configured; a tag push can publish."
+          cat /tmp/exchange.json || true
+          echo "::error::npm refused the OIDC exchange (HTTP $STATUS). Configure the Trusted Publisher at https://www.npmjs.com/package/$PACKAGE/access: provider GitHub Actions, owner TasosTilsi, repository deepindex, workflow release.yml, environment empty."
+          exit 1
 
   verify:
     if: github.event_name == 'push'
