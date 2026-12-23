@@ -270,6 +270,17 @@ export async function autoEmbedStep(
   if (opts.mode === 'off') return;
   const state = semanticState(db, repoPath);
   if (state.state === 'lexical-disabled') return; // never opted in: stay quiet
+  // SEC-05: a repo-shipped `[semantic] model_path` is untrusted input. Indexing a
+  // hostile repository must not make onnxruntime load its weights silently; only the
+  // user-controlled env var (or an explicit `deepindex embed`) may do that.
+  if (state.modelPath !== undefined && !process.env.DEEPINDEX_MODEL_PATH?.trim()) {
+    warnSemanticOnce(
+      'repo-model-path',
+      'deepindex: [semantic] model_path is repository-supplied and is not auto-loaded — ' +
+        'run `deepindex embed` or set DEEPINDEX_MODEL_PATH to use it'
+    );
+    return;
+  }
   if (!state.cached) {
     if (opts.mode === 'force') {
       warnSemanticOnce(

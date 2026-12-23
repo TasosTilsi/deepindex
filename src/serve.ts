@@ -17,8 +17,6 @@ import { clampInt } from './graph/paging.js';
 export interface ServeOptions {
   port?: number;
   host?: string;
-  /** Required to bind a non-loopback host: the dashboard has no authentication. */
-  allowRemote?: boolean;
   dbPath?: string;
   dashboardDir?: string;
   registryPath?: string;
@@ -60,6 +58,11 @@ export function resolveWithin(dir: string, relPath: string): string | null {
 }
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
+
+/** True for the hosts the unauthenticated dashboard is allowed to bind. */
+export function isLoopbackHost(host: string): boolean {
+  return LOOPBACK_HOSTS.has(hostOnly(host));
+}
 
 /** A Host/Origin header value without its port, lowercased. */
 function hostOnly(value: string): string {
@@ -179,23 +182,17 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
   return new Promise((resolvePromise, reject) => {
     const port = opts.port ?? DEFAULT_PORT;
     const host = opts.host ?? DEFAULT_HOST;
-    // The API is unauthenticated. A non-loopback bind is a deliberate act, not a default.
-    if (
-      opts.allowRemote !== true &&
-      !LOOPBACK_HOSTS.has(host) &&
-      !LOOPBACK_HOSTS.has(hostOnly(host))
-    ) {
+    // The dashboard and its API have no authentication, so there is no remote mode:
+    // the server binds loopback only. Docker reaches it through host networking.
+    if (!isLoopbackHost(host)) {
       throw new Error(
-        `serve: refusing to bind ${host} without authentication — pass allowRemote: true ` +
-          'to expose the unauthenticated dashboard'
+        `serve: refusing to bind ${host} — the dashboard has no authentication and binds ` +
+          'loopback only (127.0.0.1, ::1 or localhost)'
       );
     }
     const dbPath = opts.dbPath ?? DEFAULT_DB;
     const dashboardDir = resolveDashboardDir(opts.dashboardDir);
     const registryPath = opts.registryPath ?? defaultRegistryPath();
-    // A non-loopback bind has no authentication. The registry endpoint discloses
-    // the absolute path of every registered project, so it stays local-only.
-    const remoteBind = !LOOPBACK_HOSTS.has(hostOnly(host));
     // One connection per db file, reused across requests. initDb re-executes
     // the full schema DDL + WAL pragmas on every call, so opening a fresh
     // connection per request adds fixed latency to every dashboard endpoint.
@@ -214,10 +211,6 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
 
       // Dashboard read-only API.
       if (req.method === 'GET' && url.startsWith('/api/')) {
-        if (remoteBind && url.startsWith('/api/projects')) {
-          sendJson(res, 403, { error: 'forbidden', reason: 'remote' });
-          return;
-        }
         // Resolve the project's db: ?project=<name> selects a registered
         // project; otherwise use the default dbPath.
         const u = new URL(url, 'http://localhost');

@@ -12,6 +12,7 @@ interface ComposeService {
   image?: string;
   command?: string[] | string;
   ports?: string[];
+  network_mode?: string;
   volumes?: string[];
   environment?: Record<string, string>;
   healthcheck?: { test?: string[] };
@@ -34,7 +35,9 @@ describe('docker packaging', () => {
     expect(file.name).toBe('deepindex');
     const serve = file.services.deepindex;
     expect(serve.build).toBe('.');
-    expect(serve.ports).toContain('127.0.0.1:${DEEPINDEX_PORT:-7352}:7352');
+    // Host networking keeps the dashboard on the host's loopback only.
+    expect(serve.network_mode).toBe('host');
+    expect(serve.ports).toBeUndefined();
     expect(serve.environment?.DEEPINDEX_MODEL_CACHE_DIR).toBe('/models');
     expect(serve.volumes).toEqual(
       expect.arrayContaining([
@@ -43,8 +46,10 @@ describe('docker packaging', () => {
         'deepindex-models:/models',
       ])
     );
-    // The server binds loopback by default; the container must opt in explicitly.
-    expect((serve.command as string[]).join(' ')).toContain('--allow-remote');
+    // The server binds loopback only, in the container too.
+    const command = (serve.command as string[]).join(' ');
+    expect(command).toContain('--host 127.0.0.1');
+    expect(command).not.toContain('--allow-remote');
     expect(serve.healthcheck?.test?.join(' ')).toContain('/api/health');
     expect(file.volumes).toHaveProperty('deepindex-data');
     expect(file.volumes).toHaveProperty('deepindex-models');

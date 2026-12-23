@@ -226,7 +226,17 @@ function resolveNestedMethod(
       'f.path = ? AND s.name = ? AND s.start_line >= ? AND s.end_line <= ? AND s.id != ?',
       [type.path, methodName, type.startLine, type.endLine, type.id]
     ).filter((method) => isWithinSpan(method, type));
-    for (const method of methods) candidates.set(method.id, method);
+    // A type nested inside this one owns its members: `Outer.run` must not claim
+    // `Inner.run` just because Inner sits inside Outer's span.
+    const nestedTypes = selectSymbols(
+      db,
+      `f.path = ? AND s.kind IN (${placeholders}) AND s.id != ?`,
+      [type.path, ...nestedKinds, type.id]
+    ).filter((other) => isWithinSpan(other, type));
+    for (const method of methods) {
+      if (nestedTypes.some((other) => isWithinSpan(method, other))) continue;
+      candidates.set(method.id, method);
+    }
   }
 
   const matches = [...candidates.values()].sort(compareByPathAndId);

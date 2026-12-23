@@ -129,7 +129,7 @@ describe('local request guard', () => {
     ).toBe(false);
   });
 
-  it('refuses a non-loopback bind unless the caller opts in', async () => {
+  it('refuses every non-loopback bind: the dashboard has no authentication', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'deepindex-serve-remote-'));
     try {
       await expect(
@@ -139,7 +139,7 @@ describe('local request guard', () => {
           dbPath: join(dir, 'test.db'),
           dashboardDir: join(dir, 'none'),
         })
-      ).rejects.toThrow(/allowRemote/);
+      ).rejects.toThrow(/loopback only/);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -190,25 +190,4 @@ describe.skipIf(process.env.CTX_TEST_SKIP_SERVE === '1')('the running server', (
     }
   });
 
-  it('does not expose the project registry on a non-loopback bind', async () => {
-    // A caller who deliberately binds a LAN address has no authentication. The
-    // registry endpoint discloses absolute paths of every registered project, so
-    // it is refused off-loopback; the dashboard's own read endpoints still work.
-    const dir = mkdtempSync(join(tmpdir(), 'deepindex-serve-remote-api-'));
-    const handle = await serve({
-      port: 0,
-      host: '0.0.0.0',
-      allowRemote: true,
-      dbPath: join(dir, 'test.db'),
-      dashboardDir: join(dir, 'none'),
-    });
-    const base = `http://127.0.0.1:${handle.port}`;
-    try {
-      expect((await raw(`${base}/api/projects`)).status).toBe(403);
-      expect((await raw(`${base}/api/overview`)).status).toBe(200);
-    } finally {
-      await handle.close();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
 });

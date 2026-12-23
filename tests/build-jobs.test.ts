@@ -53,14 +53,39 @@ describe('parallel parsing', () => {
       expect(b.brokenImportCount).toBe(a.brokenImportCount);
       expect(counts(parallel)).toEqual(counts(sequential));
 
-      const names = (db: Database.Database): string[] =>
-        (db.prepare('SELECT name FROM symbols ORDER BY name').all() as { name: string }[]).map(
-          (row) => row.name
-        );
-      expect(names(parallel)).toEqual(names(sequential));
       expect(parallel.prepare('SELECT path FROM files ORDER BY path').all()).toEqual(
         sequential.prepare('SELECT path FROM files ORDER BY path').all()
       );
+      // GRAPH-18: counts and names are not enough. Compare spans, kinds, exported
+      // flags and resolved references (target identity + confidence) row for row.
+      const symbolRows = (db: Database.Database): unknown[] =>
+        db
+          .prepare(
+            `SELECT f.path, s.name, s.kind, s.start_line, s.end_line, s.start_col,
+                    s.end_col, s.exported, s.complexity
+               FROM symbols s JOIN files f ON f.id = s.file_id
+              ORDER BY f.path, s.start_line, s.start_col, s.name`
+          )
+          .all();
+      expect(symbolRows(parallel)).toEqual(symbolRows(sequential));
+
+      const refRows = (db: Database.Database): unknown[] =>
+        db
+          .prepare(
+            `SELECT cf.path AS caller_path, r.name, r.kind, r.start_line, r.start_col,
+                    r.receiver, r.receiver_type, r.confidence,
+                    tf.path AS target_path, ts.name AS target_name
+               FROM symbol_refs r
+               JOIN files cf ON cf.id = r.file_id
+               LEFT JOIN symbols ts ON ts.id = r.target_symbol_id
+               LEFT JOIN files tf ON tf.id = ts.file_id
+              ORDER BY cf.path, r.start_line, r.start_col, r.name`
+          )
+          .all();
+      expect(refRows(parallel)).toEqual(refRows(sequential));
+      const bindingRows = (db: Database.Database): unknown[] =>
+        db.prepare('SELECT symbol_id, name, start_line, end_line FROM local_bindings ORDER BY symbol_id, name, start_line').all();
+      expect(bindingRows(parallel)).toEqual(bindingRows(sequential));
     } finally {
       sequential.close();
       parallel.close();

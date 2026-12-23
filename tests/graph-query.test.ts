@@ -328,6 +328,16 @@ describe('resolveSymbolTarget', () => {
     expect(expectSymbol(resolveSymbolTarget(db, 'Service.run')).id).toBe(method);
   });
 
+  it('does not resolve Class.method to a method of a nested class', () => {
+    const a = addFile(db, 'src/a.ts');
+    addSymbol(db, a, 'Outer', { kind: 'class', startLine: 0, endLine: 20 });
+    addSymbol(db, a, 'Inner', { kind: 'class', startLine: 4, endLine: 9 });
+    addSymbol(db, a, 'run', { kind: 'method', startLine: 5, endLine: 6 });
+
+    // `run` belongs to Inner, not Outer: a convenience target must not claim it.
+    expect(resolveSymbolTarget(db, 'Outer.run').kind).toBe('not-found');
+  });
+
   it('returns ambiguous for Class.method when several classes provide the method', () => {
     const a = addFile(db, 'src/a.ts');
     const z = addFile(db, 'src/z.ts');

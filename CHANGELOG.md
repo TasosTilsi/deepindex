@@ -384,9 +384,10 @@ intermittent `repair.test.ts` rebuild flake (#18).
   the index). The git-based default walk now skips a committed symlink with `lstatSync`, so
   `ln -s ../../outside.ts src/leak.ts` is no longer read, hashed or parsed. `retrieve` reads
   summaries through `readTextWithin`, closing the same escape for a shipped `.deepindex.db`.
-  `serve` caps a POST body at 1 MiB (413), refuses an `Origin: null` request, refuses
-  `/api/projects` on a non-loopback bind, no longer returns the store path in a 500, and clamps
-  `topK`; every dashboard list endpoint is capped by `MAX_LIMIT`. Commit messages are sanitized
+  `serve` caps a POST body at 1 MiB (413), refuses an `Origin: null` request, no longer
+  returns the store path in a 500, and clamps `topK`. The dashboard has no authentication, so
+  `--allow-remote` is gone and every non-loopback bind is refused: loopback only, in the
+  container too (host networking). every dashboard list endpoint is capped by `MAX_LIMIT`. Commit messages are sanitized
   like diffs before they are stored, `[index] max_file_bytes` is ceilinged at 64 MiB, and the
   import-edge pass caps exports per target.
 - **Confidence.** Same-file resolution keeps a nested declaration as a candidate only inside its

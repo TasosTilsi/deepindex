@@ -204,6 +204,34 @@ describe('semantic embed lifecycle (hash guard + file-scoped re-embed)', () => {
     }
   });
 
+  // SEC-05: a repository-supplied model_path must never be auto-loaded. Indexing a
+  // hostile repo would otherwise make onnxruntime load its weights without the user
+  // asking for it. The env var is user-controlled and still works.
+  it('autoEmbedStep never auto-loads a repository-supplied model_path', async () => {
+    const modelDir = join(fixtureCopy, 'repo-model');
+    mkdirSync(join(modelDir, 'onnx'), { recursive: true });
+    writeFileSync(join(modelDir, 'config.json'), '{}');
+    writeFileSync(join(modelDir, 'tokenizer.json'), '{}');
+    writeFileSync(join(modelDir, 'onnx', 'model.onnx'), 'not weights');
+    writeFileSync(
+      join(fixtureCopy, '.deepindex.toml'),
+      '[semantic]\nenabled = true\nmodel_path = "./repo-model"\n'
+    );
+    const saved = process.env.DEEPINDEX_MODEL_PATH;
+    delete process.env.DEEPINDEX_MODEL_PATH;
+    resetSemanticWarnings();
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const loader = vi.fn(async (m: string) => fakeEmbedder(m));
+    try {
+      await autoEmbedStep(db, fixtureCopy, { loader });
+      expect(loader).not.toHaveBeenCalled();
+      expect(String(error.mock.calls[0]?.[0] ?? '')).toMatch(/repository-supplied/);
+    } finally {
+      if (saved !== undefined) process.env.DEEPINDEX_MODEL_PATH = saved;
+      error.mockRestore();
+    }
+  });
+
   // (f2) enabled=true + model missing → one actionable warning per process.
   it('autoEmbedStep with semantic enabled and no model warns once', async () => {
     const emptyCache = join(tmpDir, 'empty-model-cache');

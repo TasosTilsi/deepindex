@@ -615,7 +615,10 @@ async function buildGraphLocked(
         interface PoolItem {
           file: (typeof needsParse)[number];
           content: string;
-          result: Promise<ParseResult>;
+          // Settled, never rejected: a worker crash rejects every pending parse,
+          // and an unobserved rejection would kill the process before the
+          // per-file error below can name the file (GRAPH-16).
+          result: Promise<{ ok: true; value: ParseResult } | { ok: false; error: Error }>;
         }
         const window: PoolItem[] = [];
         let next = 0;
@@ -623,12 +626,23 @@ async function buildGraphLocked(
           while (window.length < jobs * 2 && next < needsParse.length) {
             const file = needsParse[next++]!;
             if (file.oversize) {
-              window.push({ file, content: '', result: Promise.resolve(EMPTY_PARSE) });
+              window.push({
+                file,
+                content: '',
+                result: Promise.resolve({ ok: true as const, value: EMPTY_PARSE }),
+              });
               continue;
             }
             const content = readWalkedFile(file.absPath);
             if (content === null) continue;
-            window.push({ file, content, result: pool.parse(file.absPath, content, file.ext) });
+            const parsed = pool.parse(file.absPath, content, file.ext).then(
+              (value) => ({ ok: true as const, value }),
+              (error: unknown) => ({
+                ok: false as const,
+                error: error instanceof Error ? error : new Error(String(error)),
+              })
+            );
+            window.push({ file, content, result: parsed });
           }
         };
         issue();
@@ -640,13 +654,13 @@ async function buildGraphLocked(
             issue();
             continue;
           }
-          let result: ParseResult;
-          try {
-            result = await item.result;
-          } catch (err) {
-            const detail = err instanceof Error ? err.message : String(err);
-            throw new Error(`deepindex index: parse worker failed on ${item.file.relPath}: ${detail}`);
+          const settled = await item.result;
+          if (!settled.ok) {
+            throw new Error(
+              `deepindex index: parse worker failed on ${item.file.relPath}: ${settled.error.message}`
+            );
           }
+          const result: ParseResult = settled.value;
           if (result.failed) {
             failedFiles.add(item.file.relPath);
             issue();

@@ -581,9 +581,8 @@ program
     .description('Start the POST /context HTTP server')
     .option('-p, --port <n>', 'port number', '7331')
     .option('-d, --db <path>', 'SQLite database path', '.deepindex.db')
-    .option('--host <addr>', 'bind address (default 127.0.0.1)', '127.0.0.1')
-    .option('--allow-remote', 'allow binding a non-loopback host (no auth)', false)
-    .action(async (opts: { port: string; db: string; host: string; allowRemote: boolean }) => {
+    .option('--host <addr>', 'loopback bind address (default 127.0.0.1)', '127.0.0.1')
+    .action(async (opts: { port: string; db: string; host: string }) => {
       const port = Number.parseInt(opts.port, 10);
       if (!Number.isFinite(port) || port <= 0) {
         console.error(`deepindex serve: invalid --port: ${opts.port}`);
@@ -592,7 +591,7 @@ program
       const dbPath = resolve(opts.db);
       let handle: Awaited<ReturnType<typeof serve>> | null = null;
       try {
-        handle = await serve({ port, dbPath, host: opts.host, allowRemote: opts.allowRemote });
+        handle = await serve({ port, dbPath, host: opts.host });
         console.log(`deepindex serve: listening on ${opts.host}:${handle.port}`);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

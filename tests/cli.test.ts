@@ -430,11 +430,17 @@ describe('cli documented exit codes', { timeout: 60_000 }, () => {
     }
   });
 
-  it('serve advertises the container binding flags', async () => {
+  it('serve is loopback-only and advertises no remote flag', async () => {
     const help = await run(['serve', '--help']);
     expect(help.code).toBe(0);
     expect(help.stdout).toContain('--host');
-    expect(help.stdout).toContain('--allow-remote');
+    expect(help.stdout).not.toContain('--allow-remote');
+  });
+
+  it('serve refuses a non-loopback host with an explicit error', async () => {
+    const r = await run(['serve', '--host', '0.0.0.0', '-d', join(dir, 'serve-remote.db')]);
+    expect(r.code).not.toBe(0);
+    expect(r.stderr).toMatch(/loopback only/i);
   });
 
   it('mcp serve with no index exits 2', async () => {

@@ -392,6 +392,9 @@ all-MiniLM-L6-v2/
   onnx/model_quantized.onnx  # quantized; selected automatically with dtype q8
 ```
 
+- A repository-supplied `[semantic] model_path` is never auto-loaded by `index`/`git-sync`:
+  indexing an untrusted checkout must not make ONNX Runtime load its weights. Use
+  `deepindex embed` explicitly, or set `DEEPINDEX_MODEL_PATH` (user-controlled) to auto-embed.
 - Precedence: CLI `--model-path` > `DEEPINDEX_MODEL_PATH` > `[semantic] model_path` > the
   fetched cache. A relative TOML value resolves against the repository root; the environment
   variable and the CLI flag resolve against the cwd.
@@ -472,7 +475,7 @@ The following commands are hidden from `deepindex --help` (they're niche or inte
 deepindex serve --port 7331
 ```
 
-`deepindex serve` reads the **project registry** (`~/.deepindex/projects.json`) and serves a **multi-project dashboard** on localhost. The CLI binds loopback only; the library `serve({ host })` refuses a non-loopback host unless the caller passes `allowRemote: true`, because the dashboard and its API have no authentication. Every `deepindex index <repo>` registers the project, so the dashboard shows all indexed projects with a project selector.
+`deepindex serve` reads the **project registry** (`~/.deepindex/projects.json`) and serves a **multi-project dashboard** on localhost. The dashboard and its API have no authentication, so there is no remote mode: the CLI and the library `serve({ host })` refuse every non-loopback host (`127.0.0.1`, `::1`, `localhost` only). Every `deepindex index <repo>` registers the project, so the dashboard shows all indexed projects with a project selector. The Docker service uses host networking to keep the same loopback guarantee.
 
 ```bash
 # Dashboard API
@@ -683,8 +686,10 @@ DEEPINDEX_REPO="$PWD" docker compose up -d deepindex
 ```
 
 - `DEEPINDEX_REPO` is bind-mounted read-only at `/repo`; the index never writes into the
-  repository. `DEEPINDEX_PORT` changes the host port, which is published on `127.0.0.1`
-  only: the dashboard has no authentication and is not exposed to the network.
+  repository. The serve service uses `network_mode: host`, so `DEEPINDEX_PORT` is the host
+  port and the dashboard binds the host's loopback only. There is no authentication and no
+  remote mode; host networking on Docker Desktop for macOS/Windows is limited, so the native
+  CLI is the better path there.
 - `deepindex-data` holds the SQLite store, `deepindex-models` the semantic model cache
   (`DEEPINDEX_MODEL_CACHE_DIR=/models`). Both are named volumes, so a second `index` run is
   incremental and `docker compose down` does not delete the index.
