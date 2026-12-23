@@ -1833,6 +1833,12 @@ function isBindingName(node: SyntaxNode, ancestors?: readonly SyntaxNode[]): boo
   ) {
     return true;
   }
+  // Java's bare single-parameter lambda (`helper -> helper()`): no wrapper node, the
+  // identifier is the lambda's `parameters` field. Parenthesised forms use
+  // `inferred_parameters` and are handled above.
+  if (parent.type === 'lambda_expression' && sameNode(parent.childForFieldName('parameters'), node)) {
+    return true;
+  }
   if (parent.type === 'parameter_declaration' && parent.childForFieldName('declarator') === null) {
     // Go groups names before one type: `a, b int` exposes only `a` through the `name` field.
     return isLeadingIdentifierOf(node, parent);
@@ -2065,6 +2071,10 @@ function isLocalBindingName(node: SyntaxNode, ancestors?: readonly SyntaxNode[])
 
   // Python/Ruby/JS bare parameter lists hold identifier children directly.
   if (DIRECT_PARAMETER_LISTS.has(parent.type)) return true;
+  // Java's bare single-parameter lambda carries the identifier directly as `parameters`.
+  if (parent.type === 'lambda_expression' && sameNode(parent.childForFieldName('parameters'), node)) {
+    return true;
+  }
   if (PARAMETER_BINDING_NODE_TYPES.has(parent.type)) return isParameterBinding(node, parent);
 
   // C/C++ locals: `int helper = 1;` and `int a, b;`.

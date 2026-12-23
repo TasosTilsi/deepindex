@@ -385,11 +385,16 @@ intermittent `repair.test.ts` rebuild flake (#18).
   `ln -s ../../outside.ts src/leak.ts` is no longer read, hashed or parsed. `retrieve` reads
   summaries through `readTextWithin`, closing the same escape for a shipped `.deepindex.db`.
   `serve` caps a POST body at 1 MiB (413), refuses an `Origin: null` request, no longer
-  returns the store path in a 500, and clamps `topK`. The dashboard has no authentication, so
-  `--allow-remote` is gone and every non-loopback bind is refused: loopback only, in the
-  container too (host networking). every dashboard list endpoint is capped by `MAX_LIMIT`. Commit messages are sanitized
-  like diffs before they are stored, `[index] max_file_bytes` is ceilinged at 64 MiB, and the
-  import-edge pass caps exports per target.
+  returns the store path in a 500, and clamps `topK`; every dashboard list endpoint is capped
+  by `MAX_LIMIT`. A repository-supplied `[semantic] model_path` is never loaded by an ambient
+  path (`index` auto-embed, the session-start hook, `install`, `search`): only an explicit
+  `embed`/`semantic setup` or `DEEPINDEX_MODEL_PATH` authorizes it. The dashboard has no
+  authentication, so `--allow-remote` is gone and every non-loopback bind is refused, in the
+  container too (host networking, bare `::1` accepted). Commit messages are sanitized like
+  diffs before they are stored - in the entity name and content the FTS index reads, and in the
+  LLM prompt - and every history read passes `--no-textconv`, because `git log -p` ran a
+  repository-configured `diff.<driver>.textconv`. `[index] max_file_bytes` is ceilinged at
+  64 MiB, and the import-edge pass caps exports per target.
 - **Confidence.** Same-file resolution keeps a nested declaration as a candidate only inside its
   own lexical scope, so a call outside a block no longer claims the local `const` `exact`; a
   named-import proof requires a module-level symbol (Java static imports keep their member

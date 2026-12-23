@@ -55,6 +55,10 @@ export interface EmbedOptions {
   modelPath?: string;
   /** Force re-embedding of every doc regardless of hash. */
   full?: boolean;
+  /** Set only by an explicit `deepindex embed`/`semantic setup` invocation: authorizes the
+   *  repository's own `[semantic] model_path` for this run. Ambient callers (index auto-embed,
+   *  session hooks, install, search) leave it unset, because the repository is untrusted. */
+  allowRepoModelPath?: boolean;
   /** TEST SEAM (plan 01 F-3): forwarded to ensureVecTables so tests can force
    *  the extension-unavailable degradation without monkey-patching. */
   vecLoadablePath?: string;
@@ -189,6 +193,24 @@ export function resetSemanticWarnings(): void {
 
 export type SemanticStateName = 'ready' | 'lexical-disabled' | 'lexical-uncached' | 'degraded';
 
+/**
+ * The one trust decision for a local model directory (SEC-05).
+ *
+ * `[semantic] model_path` lives in the repository, so it is attacker-controlled: a checkout can
+ * ship ONNX weights. Only the user's environment (`DEEPINDEX_MODEL_PATH`) or an explicit
+ * invocation (`deepindex embed`, `semantic setup --model-path`) may authorize loading it.
+ * Everything ambient — index auto-embed, the session-start hook, install, search — must see
+ * `undefined` here.
+ */
+export function trustedModelPath(
+  cfg: { modelPath?: string },
+  opts: { explicit?: boolean } = {}
+): string | undefined {
+  if (cfg.modelPath === undefined) return undefined;
+  if (opts.explicit === true) return cfg.modelPath;
+  return process.env.DEEPINDEX_MODEL_PATH?.trim() ? cfg.modelPath : undefined;
+}
+
 /** One degradation contract for every surface (v0.4.0): search, index, MCP,
  *  dashboard and `semantic status` classify the same four states. */
 export interface SemanticState {
@@ -196,7 +218,10 @@ export interface SemanticState {
   enabled: boolean;
   cached: boolean;
   model: string;
+  /** Configured local dir, for diagnostics. Loading it still requires `modelPathTrusted`. */
   modelPath?: string;
+  /** Whether an ambient load may use `modelPath` (env-authorized or explicit). */
+  modelPathTrusted: boolean;
   vectors: number;
   vecOk: boolean;
   reason?: string;
@@ -215,7 +240,14 @@ export function semanticState(
   // An injected embedder/loader is the model for this run (tests, and any
   // caller that supplies one); otherwise the cache/local export decides.
   const cached = opts.modelAvailable === true || hasCachedModel(model, cfg.modelPath);
-  const base = { enabled: cfg.enabled, cached, model, vectors: 0, vecOk: false };
+  const base = {
+    enabled: cfg.enabled,
+    cached,
+    model,
+    modelPathTrusted: trustedModelPath(cfg) !== undefined,
+    vectors: 0,
+    vecOk: false,
+  };
   const state = (name: SemanticStateName, extra: Partial<SemanticState> = {}): SemanticState => ({
     ...base,
     state: name,
@@ -325,7 +357,8 @@ export async function embed(
   const model = opts.model ?? resolveModelName(cfg);
   // Same config-aware default as `model`: a repo that configures `model_path` gets it
   // end-to-end without any caller passing it (issue #6).
-  const modelPath = opts.modelPath ?? cfg.modelPath;
+  const modelPath =
+    opts.modelPath ?? trustedModelPath(cfg, { explicit: opts.allowRepoModelPath === true });
 
   // REVIEW-FIX W2: capability check moved BEFORE the empty-stale early return —
   // orphan purge below must run even when nothing is stale (deleted/renamed

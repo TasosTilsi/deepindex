@@ -387,9 +387,7 @@ function positionSpan(ref: { start_line: number; start_col: number }): Span {
 function innermostScopeAt(scopes: readonly Span[], line: number, col: number): Span | undefined {
   let best: Span | undefined;
   for (const scope of scopes) {
-    if (line < scope.start_line || line > scope.end_line) continue;
-    if (line === scope.start_line && col < scope.start_col) continue;
-    if (line === scope.end_line && col > scope.end_col) continue;
+    if (!positionInScope(scope, line, col)) continue;
     if (
       best === undefined ||
       scope.end_line - scope.start_line < best.end_line - best.start_line
@@ -1134,14 +1132,9 @@ export function resolveReferences(
                   ? undefined
                   : innermostScopeAt(scopes, symbol.start_line, symbol.start_col);
               if (declarationScope !== undefined) {
-                return (
-                  refPoint.start_line >= declarationScope.start_line &&
-                  refPoint.start_line <= declarationScope.end_line &&
-                  (refPoint.start_line !== declarationScope.start_line ||
-                    refPoint.start_col >= declarationScope.start_col) &&
-                  (refPoint.start_line !== declarationScope.end_line ||
-                    refPoint.start_col <= declarationScope.end_col)
-                );
+                // Shared end-exclusive rule: a binding scope ending at (row, col) contains
+                // nothing at that position, so a ref on the boundary is out of scope.
+                return positionInScope(declarationScope, refPoint.start_line, refPoint.start_col);
               }
               return isWithinSpan(refPoint, owner);
             })

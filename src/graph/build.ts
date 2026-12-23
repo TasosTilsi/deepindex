@@ -4,7 +4,7 @@ import { join, relative, resolve } from 'node:path';
 import { sha256 } from '../fingerprint.js';
 import { parseFile, type ParseResult } from './parse.js';
 import { ParsePool } from './parse-pool.js';
-import { isExternalSpecifier, resolveImport } from './resolve.js';
+import { isExternalSpecifier, resolveImport, type ResolveContext } from './resolve.js';
 import { ignoredDirs, maxFileBytes, respectGitignore } from './ignore.js';
 import { readDirSafe } from './walk.js';
 import { git, gitRaw } from '../git/walker.js';
@@ -162,6 +162,9 @@ async function buildGraphLocked(
   // Parsing a multi-megabyte minified bundle or generated blob costs minutes and
   // produces noise; files above the cap keep a row but are not parsed.
   const sizeCap = maxFileBytes(absRoot);
+  // Read failures (EACCES, EIO) are not "the file vanished": the walk still lists it next
+  // time, so stamping a completion marker would claim refs that were never refreshed.
+  const unreadableFiles = new Set<string>();
 
   // The walk is authoritative: a file that disappeared (or is no longer indexed because the
   // ignore rules changed) must not keep its symbols/imports/refs/fingerprints alive. Pruning
@@ -243,18 +246,50 @@ async function buildGraphLocked(
     );
     const added = relPaths.filter((relPath) => !storedPaths.has(relPath));
     if (added.length > 0) {
-      const unresolved = db
+      // A Java/Kotlin/Scala/C# FQN that failed to resolve is classified `external` at parse
+      // time (the file it names did not exist), so those rows must be candidates too, or a
+      // target that appears later can never be linked. Relative specifiers keep the narrower
+      // filter: an unresolved external package id is not repairable.
+      const unresolvedRows = db
         .prepare(
-          `SELECT i.source AS source, f.path AS path
+          `SELECT i.source AS source, i.external AS external, f.path AS path
              FROM imports i JOIN files f ON f.id = i.file_id
-            WHERE i.resolved = 0 AND i.external = 0`
+            WHERE (i.resolved = 0 AND i.external = 0)
+               OR (i.external = 1 AND i.resolved_file_id IS NULL)`
         )
-        .all() as { source: string; path: string }[];
+        .all() as { source: string; external: number; path: string }[];
+      // Relative specifiers are repairable in every language. An `external` row is only a
+      // candidate when the importer is a package language: a Java/Kotlin/Scala/C# FQN that
+      // failed to resolve is classified external at parse time, while an npm package id is
+      // not repairable by a new file.
+      const unresolved = unresolvedRows.filter(
+        (row) => row.external === 0 || isPackageLanguage(langForExt(extname(row.path)))
+      );
       const knownFiles = files.map((file) => ({ absPath: file.absPath }));
-      for (const row of unresolved) {
-        if (resolveImport(absRoot, join(absRoot, row.path), row.source, knownFiles) !== null) {
-          importRepairPaths.add(row.path);
+      // A Java/Kotlin/… FQN is resolved through the in-tree class map, so the repair needs one
+      // too. Only the added files can be the missing targets, and reading just those keeps an
+      // incremental build incremental. `isStatic` is not stored, so both forms are tried.
+      const addedEntries: Array<{ fqn: string; relPath: string }> = [];
+      if (unresolved.length > 0) {
+        for (const relPath of added) {
+          const lang = langForExt(extname(relPath));
+          if (!isPackageLanguage(lang)) continue;
+          const content = readWalkedFile(join(absRoot, relPath));
+          if (content === null) continue;
+          addedEntries.push({ fqn: fqnForSource(relPath, content, lang), relPath });
         }
+      }
+      const repairContexts: ResolveContext[] = [{}];
+      if (addedEntries.length > 0) {
+        const packageIndex = buildPackageIndex(addedEntries);
+        repairContexts.push({ packageIndex }, { packageIndex, isStatic: true });
+      }
+      for (const row of unresolved) {
+        const fromFile = join(absRoot, row.path);
+        const repaired = repairContexts.some(
+          (ctx) => resolveImport(absRoot, fromFile, row.source, knownFiles, ctx) !== null
+        );
+        if (repaired) importRepairPaths.add(row.path);
       }
     }
   }
@@ -293,7 +328,10 @@ async function buildGraphLocked(
     const relPath = relative(absRoot, file.absPath);
     const oversize = file.size > sizeCap;
     const content = oversize ? '' : readWalkedFile(file.absPath);
-    if (content === null) continue;
+    if (content === null) {
+      unreadableFiles.add(relPath);
+      continue;
+    }
     // Oversize files hash by size and mtime: they are never parsed, and a real edit
     // (or a size change) still invalidates the row.
     const hash = oversize
@@ -593,7 +631,10 @@ async function buildGraphLocked(
       if (pool === null) {
         for (const file of needsParse) {
           const content = file.oversize ? '' : readWalkedFile(file.absPath);
-          if (content === null) continue;
+          if (content === null) {
+            unreadableFiles.add(file.relPath);
+            continue;
+          }
           let result: ParseResult;
           if (file.oversize) {
             // An empty result clears any previously stored rows for this path.
@@ -634,7 +675,10 @@ async function buildGraphLocked(
               continue;
             }
             const content = readWalkedFile(file.absPath);
-            if (content === null) continue;
+            if (content === null) {
+              unreadableFiles.add(file.relPath);
+              continue;
+            }
             const parsed = pool.parse(file.absPath, content, file.ext).then(
               (value) => ({ ok: true as const, value }),
               (error: unknown) => ({
@@ -677,7 +721,10 @@ async function buildGraphLocked(
   } else {
     for (const file of needsParse) {
       const content = file.oversize ? '' : readWalkedFile(file.absPath);
-      if (content === null) continue;
+      if (content === null) {
+        unreadableFiles.add(file.relPath);
+        continue;
+      }
       let result: ParseResult;
       if (file.oversize) {
         skippedOversizeFiles.push(file.relPath);
@@ -758,7 +805,15 @@ async function buildGraphLocked(
   // Every completion marker is written only for a fully walked store whose files all parsed.
   // A partial walk may have skipped stored files, and a failed parse left rows the next build
   // still owes, so claiming completion would strand them.
-  const buildComplete = files.length > 0 && coverageComplete && failedFiles.size === 0;
+  if (unreadableFiles.size > 0) {
+    console.error(
+      `deepindex: could not read ${unreadableFiles.size} walked file(s) — their rows stay as-is and the store is not marked complete: ${[...unreadableFiles]
+        .slice(0, 5)
+        .join(', ')}`
+    );
+  }
+  const buildComplete =
+    files.length > 0 && coverageComplete && failedFiles.size === 0 && unreadableFiles.size === 0;
   if (buildComplete) markReferencesExtracted(db);
   // Stamp the build that wrote the parsed rows. Written only for a fully walked, populated
   // build whose every file parsed: a partial walk or a failed parse must not claim the store

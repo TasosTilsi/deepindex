@@ -73,8 +73,12 @@ export function deriveName(message: string): string {
 /** Deterministic extraction: one entity per commit, typed by heuristics. */
 export function extractDeterministic(commit: CommitRecord): ExtractionResult {
   const type = classifyType(commit.message, commit.filesChanged);
-  const name = deriveName(commit.message);
-  const content = `${commit.message} — files: ${commit.filesChanged.join(', ') || 'none'}`;
+  // Sanitize once, before BOTH the stored name and the stored content: `entities_fts`
+  // indexes name and content, so a secret in the slug was searchable even with the content
+  // redacted, and the LLM prompt was sanitized separately.
+  const safeMessage = sanitizeDiff(commit.message);
+  const name = deriveName(safeMessage);
+  const content = `${safeMessage} — files: ${commit.filesChanged.join(', ') || 'none'}`;
   const entity: EntityRecord = {
     type,
     name,

@@ -3,11 +3,15 @@
 // import-edge fan-out cap, commit-message sanitisation, and paging on the MCP call graph.
 
 import { describe, it, expect } from 'vitest';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { initDb } from '../src/graph/db.js';
 import { buildGraph } from '../src/graph/build.js';
+import { gitIndex } from '../src/git/indexer.js';
+import { repair } from '../src/repair.js';
+import { acquireBuildLock, BuildLockedError } from '../src/graph/lock.js';
 import { maxFileBytes } from '../src/graph/ignore.js';
 import { retrieve } from '../src/retrieve.js';
 import { buildBatchPrompt } from '../src/git/extract.js';
@@ -135,5 +139,180 @@ describe('review hardening', () => {
     expect(page2.callers?.items.length).toBe(1);
     expect(page2.callers?.items[0]?.symbol.id).not.toBe(page1.callers?.items[0]?.symbol.id);
     db.close();
+  });
+
+});
+
+describe('git hardening residuals', () => {
+  function gitRepo(files: Record<string, string>, message = 'init'): string {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-githard-'));
+    execFileSync('git', ['init', '-q'], { cwd: dir });
+    execFileSync('git', ['config', 'user.email', 't@example.com'], { cwd: dir });
+    execFileSync('git', ['config', 'user.name', 'T'], { cwd: dir });
+    for (const [rel, body] of Object.entries(files)) {
+      mkdirSync(join(dir, rel, '..'), { recursive: true });
+      writeFileSync(join(dir, rel), body);
+    }
+    execFileSync('git', ['add', '-A'], { cwd: dir });
+    execFileSync('git', ['commit', '-qm', message], { cwd: dir });
+    return dir;
+  }
+
+  it('does not run a repository-configured textconv driver when reading history', async () => {
+    // `git log -p` applies `diff.<driver>.textconv`, which the repository configures.
+    const dir = gitRepo({ 'src/a.ts': '// CLAIM: the cache is invalidated on write\nexport const a = 1;\n' });
+    const marker = join(dir, '..', `pwned-${process.pid}`);
+    try {
+      const hook = join(dir, 'textconv.sh');
+      writeFileSync(hook, `#!/bin/sh\ntouch ${marker}\ncat \"$1\"\n`);
+      chmodSync(hook, 0o755);
+      execFileSync('git', ['config', 'diff.evil.textconv', hook], { cwd: dir });
+      writeFileSync(join(dir, '.gitattributes'), '*.ts diff=evil\n');
+      execFileSync('git', ['add', '-A'], { cwd: dir });
+      execFileSync('git', ['commit', '-qm', 'attrs'], { cwd: dir });
+
+      const db = initDb(join(dir, 'repair.db'));
+      try {
+        await repair(db, dir);
+      } finally {
+        db.close();
+      }
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+      rmSync(marker, { force: true });
+    }
+  });
+
+  it('does not store a commit-message secret in the entity content', async () => {
+    // The deterministic extractor writes the message into `entities.content`, which is
+    // served through FTS and MCP; only the LLM prompt used to be sanitized.
+    const dir = gitRepo({ 'src/a.ts': 'export const a = 1;\n' }, 'add key AKIAIOSFODNN7EXAMPLE to config');
+    const db = initDb(join(dir, 'ents.db'));
+    try {
+      gitIndex(db, dir);
+      const rows = db
+        .prepare("SELECT name, content FROM entities WHERE content LIKE '%AKIA%' OR name LIKE '%AKIA%'")
+        .all() as { name: string; content: string }[];
+      expect(rows).toEqual([]);
+      // `entities_fts` indexes name + content, so a residual secret in the slug was still
+      // searchable. The FTS table must not match it either.
+      const fts = db
+        .prepare("SELECT COUNT(*) AS c FROM entities_fts WHERE entities_fts MATCH 'AKIAIOSFODNN7EXAMPLE'")
+        .get() as { c: number };
+      expect(fts.c).toBe(0);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+});
+
+describe('verification residuals', () => {
+  it('repairs a Java import whose target file appears later', async () => {
+    // The repair pass resolved without the package index, so a Java FQN import could never
+    // be repaired by a newly added file.
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-g4-java-'));
+    const db = initDb(join(dir, 'java.db'));
+    try {
+      mkdirSync(join(dir, 'app'), { recursive: true });
+      writeFileSync(
+        join(dir, 'app', 'App.java'),
+        'import p.A;\npublic class App { int f() { return A.value(); } }\n'
+      );
+      await buildGraph(db, dir);
+      // Before the target exists the FQN is classified `external` (parsed-first rule), so
+      // the repair candidate set has to include that form; what must change is the link.
+      const before = db
+        .prepare('SELECT resolved_file_id AS target FROM imports WHERE source = ?')
+        .get('p.A') as { target: number | null };
+      expect(before.target).toBeNull();
+
+      mkdirSync(join(dir, 'p'), { recursive: true });
+      writeFileSync(
+        join(dir, 'p', 'A.java'),
+        'package p;\npublic class A { public static int value() { return 1; } }\n'
+      );
+      await buildGraph(db, dir);
+      const after = db
+        .prepare(
+          `SELECT i.resolved_file_id AS target, i.external, f.path
+             FROM imports i JOIN files f ON f.id = i.resolved_file_id
+            WHERE i.source = ?`
+        )
+        .get('p.A') as { target: number; external: number; path: string } | undefined;
+      expect(after?.path).toBe('p/A.java');
+      expect(after?.external).toBe(0);
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('binds a bare Java lambda parameter, not the same-named static method', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-g9-bare-'));
+    const db = initDb(join(dir, 'bare.db'));
+    try {
+      writeFileSync(
+        join(dir, 'C.java'),
+        [
+          'public class C {',
+          '  static int helper() { return 1; }',
+          '  int run(java.util.List<Integer> xs) {',
+          '    xs.forEach(helper -> System.out.print(helper));',
+          '    return 0;',
+          '  }',
+          '}',
+          '',
+        ].join('\n')
+      );
+      await buildGraph(db, dir);
+      const bindings = db
+        .prepare("SELECT COUNT(*) AS c FROM local_bindings WHERE name = 'helper'")
+        .get() as { c: number };
+      expect(bindings.c).toBeGreaterThan(0);
+      const refs = db
+        .prepare("SELECT confidence FROM symbol_refs WHERE name = 'helper'")
+        .all() as { confidence: string }[];
+      for (const row of refs) expect(row.confidence).not.toBe('exact');
+    } finally {
+      db.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a live-pid lock for an hour but steals it after 12 hours', () => {
+    // A killed builder whose pid was reused would otherwise wedge the store forever. The
+    // ceiling is far above any measured build (19 min), so a real build keeps its lock.
+    const dir = mkdtempSync(join(tmpdir(), 'deepindex-lock12-'));
+    try {
+      const dbPath = join(dir, 'x.db');
+      const db = initDb(dbPath);
+      try {
+        const lockPath = `${dbPath}.build.lock`;
+        writeFileSync(
+          lockPath,
+          JSON.stringify({ pid: process.pid, startedAt: Date.now() - 60 * 60 * 1000, root: dir })
+        );
+        expect(() => acquireBuildLock(db, dir)).toThrow(BuildLockedError);
+
+        writeFileSync(
+          lockPath,
+          JSON.stringify({
+            pid: process.pid,
+            startedAt: Date.now() - 13 * 60 * 60 * 1000,
+            root: dir,
+          })
+        );
+        const lock = acquireBuildLock(db, dir);
+        lock.release();
+        expect(existsSync(lockPath)).toBe(false);
+      } finally {
+        db.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

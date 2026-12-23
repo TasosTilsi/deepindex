@@ -103,7 +103,9 @@ export function stage3GitHistory(
     if (claims.length === 0) continue;
     let log = '';
     try {
-      log = execFileSync('git', [...GIT_HARDENING_ARGS, 'log', '-p', '--', file], {
+      // `--no-textconv`: `git log -p` runs `diff.<driver>.textconv` from the repo's
+      // config/.gitattributes, so a hostile checkout executed commands here too.
+      log = execFileSync('git', [...GIT_HARDENING_ARGS, 'log', '--no-textconv', '-p', '--', file], {
         cwd: repoPath,
         encoding: 'utf8',
         maxBuffer: maxBytes,

@@ -822,7 +822,9 @@ program
       try {
         // NO explicit model: embed()'s config-aware default re-derives the
         // same name from the same [semantic] config.
-        const res = await embed(db, { rootDir: repoPath, full: opts.full });
+        // Explicit verb: the user asked for this embed, so the repository's configured
+        // model directory is authorized for this run (ambient loads are not).
+        const res = await embed(db, { rootDir: repoPath, full: opts.full, allowRepoModelPath: true });
         console.log(`embedded ${res.embedded}, skipped ${res.skipped} (model ${res.model})`);
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
@@ -1290,7 +1292,7 @@ program
     )
     .option(
       '-d, --db <path>',
-      'SQLite database path (session-start, pre-tool-use)',
+      'SQLite database path (session-start, user-prompt-submit, pre-tool-use)',
       '.deepindex.db'
     )
     .option('--repo <path>', 'repository path', '.')

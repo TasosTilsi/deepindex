@@ -9,7 +9,7 @@ import { load as yamlLoad, dump as yamlDump } from 'js-yaml';
 import { installClaudeSettings } from './mcp/install.js';
 import { backupFiles, refuseSymlinkedTarget } from './scaffold.js';
 import { npxArgs, npxCommand, readVersion } from './version.js';
-import { embed } from './semantic/embed.js';
+import { embed, trustedModelPath } from './semantic/embed.js';
 import { loadSemanticConfig, updateSemanticConfig } from './semantic/config.js';
 import {
   checkModelPath,
@@ -334,6 +334,16 @@ export async function embedAfterInstall(
 ): Promise<{ embedded: number; warning?: string } | null> {
   const cfg = loadSemanticConfig(repoRoot);
   if (!cfg.enabled) return null;
+  // SEC-05: `install` embeds right after indexing, so it is an ambient path too. A model
+  // directory the repository ships must not be loaded without the user naming it.
+  if (cfg.modelPath !== undefined && trustedModelPath(cfg) === undefined) {
+    return {
+      embedded: 0,
+      warning:
+        'deepindex install: [semantic] model_path is repository-supplied and is not auto-loaded — ' +
+        'run `deepindex embed` or set DEEPINDEX_MODEL_PATH to use it',
+    };
+  }
   if (!hasCachedModel(resolveModelName(cfg), cfg.modelPath)) return null;
   try {
     const run = opts.embed ?? ((rootDir: string) => embed(db, { rootDir }));

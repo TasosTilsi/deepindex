@@ -61,13 +61,22 @@ const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '[::1]', 'localhost']);
 
 /** True for the hosts the unauthenticated dashboard is allowed to bind. */
 export function isLoopbackHost(host: string): boolean {
-  return LOOPBACK_HOSTS.has(hostOnly(host));
+  const trimmed = host.trim().toLowerCase();
+  // `hostOnly` is built for Host headers, where a port follows the host: on a bare IPv6
+  // literal (`::1`) it would truncate to ''. Accept the literal form as well, so the
+  // error text and `--host ::1` agree.
+  return LOOPBACK_HOSTS.has(trimmed) || LOOPBACK_HOSTS.has(hostOnly(trimmed));
 }
 
-/** A Host/Origin header value without its port, lowercased. */
+/** A Host/Origin value without its port, lowercased. A bare IPv6 literal keeps its colons. */
 function hostOnly(value: string): string {
-  if (value.startsWith('[')) return value.slice(0, value.indexOf(']') + 1).toLowerCase();
-  return (value.split(':')[0] ?? '').toLowerCase();
+  const trimmed = value.trim().toLowerCase();
+  if (trimmed.startsWith('[')) {
+    const end = trimmed.indexOf(']');
+    return end === -1 ? trimmed : trimmed.slice(0, end + 1);
+  }
+  // Two or more colons means an IPv6 literal, not `host:port`.
+  return (trimmed.match(/:/g)?.length ?? 0) > 1 ? trimmed : (trimmed.split(':')[0] ?? '');
 }
 
 /**
@@ -182,6 +191,8 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
   return new Promise((resolvePromise, reject) => {
     const port = opts.port ?? DEFAULT_PORT;
     const host = opts.host ?? DEFAULT_HOST;
+    // Node's listen host is bare for IPv6; the bracketed form is Host-header syntax.
+    const bindHost = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
     // The dashboard and its API have no authentication, so there is no remote mode:
     // the server binds loopback only. Docker reaches it through host networking.
     if (!isLoopbackHost(host)) {
@@ -342,7 +353,7 @@ export function serve(opts: ServeOptions = {}): Promise<ServeHandle> {
       }
     });
 
-    server.listen(port, host, () => {
+    server.listen(port, bindHost, () => {
       const addr = server.address();
       const actualPort = typeof addr === 'object' && addr ? addr.port : port;
       resolvePromise({

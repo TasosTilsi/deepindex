@@ -392,9 +392,11 @@ all-MiniLM-L6-v2/
   onnx/model_quantized.onnx  # quantized; selected automatically with dtype q8
 ```
 
-- A repository-supplied `[semantic] model_path` is never auto-loaded by `index`/`git-sync`:
-  indexing an untrusted checkout must not make ONNX Runtime load its weights. Use
-  `deepindex embed` explicitly, or set `DEEPINDEX_MODEL_PATH` (user-controlled) to auto-embed.
+- A repository-supplied `[semantic] model_path` is never auto-loaded by an ambient path —
+  `index`/`git-sync` auto-embed, the session-start hook, `install`, and `search` all refuse it,
+  because a checkout can ship ONNX weights. Use `deepindex embed` (or `semantic setup
+  --model-path`) explicitly, or set `DEEPINDEX_MODEL_PATH` (user-controlled) to let ambient
+  paths use it. The same rule is exposed as `semantic status`'s `modelPathTrusted`.
 - Precedence: CLI `--model-path` > `DEEPINDEX_MODEL_PATH` > `[semantic] model_path` > the
   fetched cache. A relative TOML value resolves against the repository root; the environment
   variable and the CLI flag resolve against the cwd.

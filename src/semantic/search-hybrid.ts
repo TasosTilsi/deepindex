@@ -197,7 +197,7 @@ export async function hybridSearch(
   if (mode === 'semantic') {
     try {
       const embedder = await getEmbedder(st.model, {
-        modelPath: st.modelPath,
+        modelPath: st.modelPathTrusted ? st.modelPath : undefined,
         embedder: opts.embedder,
         loader: opts.loader,
       });
@@ -230,7 +230,7 @@ export async function hybridSearch(
   ];
   try {
     const embedder = await getEmbedder(st.model, {
-      modelPath: st.modelPath,
+      modelPath: st.modelPathTrusted ? st.modelPath : undefined,
       embedder: opts.embedder,
       loader: opts.loader,
     });

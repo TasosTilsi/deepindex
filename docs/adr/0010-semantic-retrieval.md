@@ -45,7 +45,7 @@ Both fetch only the pinned model revision and its HuggingFace tree listing (for 
 
 Default `minilm` (`Xenova/all-MiniLM-L6-v2`); `bge` (`Xenova/bge-small-en-v1.5`) is opt-in via `semantic setup --model bge`. Both are 384-dimensional and revision-pinned.
 
-Path precedence: CLI `--model-path` > `DEEPINDEX_MODEL_PATH` > `[semantic] model_path` > the fetched cache. A local HuggingFace/`optimum-cli` export is validated for `config.json`, `tokenizer.json`, and one ONNX weight; that path downloads nothing and skips cached-weight checksum verification. A model change triggers a full re-embed (recorded per row in `embeddings_meta`).
+Path precedence: CLI `--model-path` > `DEEPINDEX_MODEL_PATH` > `[semantic] model_path` > the fetched cache. A `[semantic] model_path` is repository-controlled input: explicit `embed`/`semantic setup --model-path` may load it, while ambient paths (`index` auto-embed, the session-start hook, `install`, `search`) load it only when `DEEPINDEX_MODEL_PATH` authorizes it. A local HuggingFace/`optimum-cli` export is validated for `config.json`, `tokenizer.json`, and one ONNX weight; that path downloads nothing and skips cached-weight checksum verification. A model change triggers a full re-embed (recorded per row in `embeddings_meta`).
 
 ### One degradation contract
 

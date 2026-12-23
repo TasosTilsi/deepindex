@@ -75,7 +75,7 @@ function headBlobHash(topLevel: string, repoPath: string): string | null {
  */
 function isCleanAtHead(topLevel: string, repoPath: string): boolean {
   try {
-    execFileSync('git', [...GIT_HARDENING_ARGS, 'diff', '--quiet', 'HEAD', '--', repoPath], {
+    execFileSync('git', [...GIT_HARDENING_ARGS, 'diff', '--no-textconv', '--quiet', 'HEAD', '--', repoPath], {
       cwd: topLevel,
       stdio: 'ignore',
     });

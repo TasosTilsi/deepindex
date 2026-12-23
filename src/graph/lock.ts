@@ -64,14 +64,19 @@ function lockAge(lockPath: string, holder: BuildLockInfo | null): number {
   }
 }
 
+/** A readable lock this old is stolen even from a live pid: no index comes close (19 min
+ *  measured), and a killed builder whose pid was reused would otherwise wedge the store. */
+const LIVE_LOCK_CEILING_MS = 12 * 60 * 60 * 1000;
+
 function isStale(lockPath: string, holder: BuildLockInfo | null): boolean {
-  // A readable lock is stale only when its holder is gone. Age alone is not
-  // enough: a 12-19 minute index is normal on a large repository, and stealing a
-  // long build's lock lets two processes prune the same store concurrently.
+  // A readable lock is stale when its holder is gone, or when it is old enough that the pid
+  // must have been reused. Age alone is not enough inside any plausible build: a 12-19 minute
+  // index is normal on a large repository, and stealing it lets two processes prune the same
+  // store concurrently.
   if (holder) {
     try {
       process.kill(holder.pid, 0);
-      return false;
+      return Date.now() - holder.startedAt > LIVE_LOCK_CEILING_MS;
     } catch (err) {
       // ESRCH: no such process. EPERM means it exists but belongs to another user.
       return (err as NodeJS.ErrnoException).code === 'ESRCH';
@@ -84,7 +89,8 @@ function isStale(lockPath: string, holder: BuildLockInfo | null): boolean {
 
 /**
  * Take the per-store build lock. Created with `O_EXCL`, so two builders cannot both hold it.
- * A lock whose pid is gone, or one that is unreadable and older than 30 minutes, is stolen.
+ * A lock whose pid is gone, one older than 12 hours (pid reuse), or one that is unreadable and
+ * older than 30 minutes, is stolen.
  * Returns a no-op lock for an in-memory database.
  */
 export function acquireBuildLock(db: Database.Database, root: string): BuildLock {

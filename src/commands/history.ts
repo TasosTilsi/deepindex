@@ -12,6 +12,7 @@ import {
   commandOk,
   parseOptionOrError,
   resolveSymbolOrError,
+  withPageFooter,
   type CommandResult,
 } from './result.js';
 
@@ -64,7 +65,7 @@ export function runHistory(
   if (opts.path) {
     const page: Page<SymbolCommit> = fileHistory(db, opts.target, { limit });
     if (opts.json) return commandOk(JSON.stringify(page, null, 2));
-    return commandOk(renderCommits(page.items, false));
+    return commandOk(withPageFooter(renderCommits(page.items, false), page));
   }
 
   const target = resolveSymbolOrError(db, 'history', opts.target);

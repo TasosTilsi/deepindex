@@ -9,8 +9,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parseFile } from '../src/graph/parse.js';
-import { initDb } from '../src/graph/db.js';
 import { resolveReferences } from '../src/graph/reference-graph.js';
+import { addFile, addRef, addSymbol, makeRefDb } from './helpers/ref-db.js';
+import { initDb } from '../src/graph/db.js';
 
 function syntheticSource(functions: number): string {
   const parts: string[] = ['import { helper } from "./helper.js";'];
@@ -75,5 +76,26 @@ describe('resolve-phase performance guard', () => {
       db.close();
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+});
+
+describe('resolve-phase performance guard', () => {
+  it('resolves one container with thousands of members within a generous ceiling', () => {
+    // The measured pre-fix cost of this shape was ~15 s (isDirectMember's `list.some` per
+    // pair); the span-ordered pass is milliseconds. 5 s only fires on an algorithmic
+    // regression, which the parse-only guard could not detect.
+    const db = makeRefDb();
+    const fileId = addFile(db, 'big.ts');
+    const outer = addSymbol(db, fileId, 'Outer', { kind: 'class', startLine: 0, endLine: 9000 });
+    for (let index = 0; index < 8000; index++) {
+      addSymbol(db, fileId, `m${index}`, { kind: 'method', startLine: index + 1, endLine: index + 1 });
+      addRef(db, fileId, null, { name: `m${index}`, kind: 'call', fromSymbolId: outer, line: index + 2 });
+    }
+    const started = performance.now();
+    resolveReferences(db);
+    const elapsed = performance.now() - started;
+    expect(elapsed).toBeLessThan(5_000);
+    db.close();
   });
 });
