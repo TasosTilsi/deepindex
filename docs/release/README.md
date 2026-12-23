@@ -28,8 +28,11 @@ evidence transcript.
 3. **Merge, then tag:** `git tag -a vx.y.z -m "deepindex x.y.z" && git push origin vx.y.z`. The tag
    must equal `package.json` exactly; the `release` job refuses a mismatch.
 4. **CI publishes and releases:** the `Release` workflow verifies the tag, publishes with
-   provenance, then creates the GitHub release whose body is that changelog section (falling back
-   to generated notes only if the section is missing). Nothing rewrites the changelog or the
-   version automatically, so a release is always the content that was reviewed.
+   provenance, then creates or updates the GitHub release whose body is that changelog section
+   (falling back to generated notes only if the section is missing). The release step is gated on
+   the registry containing the version and on `verify` passing, not on the publish step's
+   conclusion, so a version published by hand still gets its release; it is idempotent, so a re-run
+   ends with the same notes. Nothing rewrites the changelog or the version automatically, so a
+   release is always the content that was reviewed.
 5. **Evidence:** add the release record under `docs/release/` (gate results, measurements, review
    closure) and link it from the PR description.

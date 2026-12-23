@@ -127,11 +127,16 @@ jobs:
           echo "=== auth-related lines from the npm debug log:"
           grep -ihE "oidc|id.?token|eneedauth|need auth|trusted" /home/runner/.npm/_logs/*-debug-0.log 2>/dev/null | cut -c1-160 | head -40 || true
   release:
-    if: github.event_name == 'push'
-    needs: publish
+    # Runs even when `publish` failed because the version was already in the registry (a manual
+    # publish): the registry gate below is the source of truth, not the publish job's conclusion.
+    # Verify must still have passed, so a release is never cut for an unverified tree.
+    if: >-
+      always() && github.event_name == 'push' &&
+      needs.verify.result == 'success'
+    needs: [verify, publish]
     runs-on: ubuntu-latest
     permissions:
-      contents: write   # gh release create, and nothing else
+      contents: write   # gh release create/edit, and nothing else
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: GitHub release from the tag
@@ -140,6 +145,8 @@ jobs:
         # a release was cut even when its own publish had failed.
         # The release notes are the CHANGELOG section for this version, so the changelog stays the
         # one place release notes are written; `--generate-notes` is only the fallback.
+        # Create-or-edit makes the step idempotent: a re-run, or a release created by hand, ends
+        # with the same notes instead of failing on "release already exists".
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
@@ -153,12 +160,16 @@ jobs:
           # even though the version was published. (Observed on v0.4.0.)
           curl -fsSL https://registry.npmjs.org/deepindex -o /tmp/packument.json
           grep -qE "\"$VERSION\"[[:space:]]*:" /tmp/packument.json
+          # Leading blank lines are dropped so the release body starts with the summary line.
           awk -v v="$VERSION" '
             $0 ~ "^## \\["v"\\]" { inside=1; next }
             inside && /^## \[/ { exit }
-            inside { print }
+            inside && !started && NF == 0 { next }
+            inside { started=1; print }
           ' CHANGELOG.md > /tmp/release-notes.md
-          if [ -s /tmp/release-notes.md ]; then
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --notes-file /tmp/release-notes.md
+          elif [ -s /tmp/release-notes.md ]; then
             gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file /tmp/release-notes.md
           else
             echo "::warning::no CHANGELOG section for $VERSION; falling back to generated notes"
