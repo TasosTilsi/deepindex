@@ -2,7 +2,7 @@
 
 **Self-healing, token-efficient context engineering framework for AI coding harnesses.**
 
-DeepIndex turns a repository into a queryable, self-repairing knowledge store. It indexes code into a SQLite-backed symbol/import/reference graph, scores index health, retrieves relevant context for a task, answers where a symbol is used or called and what an edit would break, and repairs degradation through a deterministic-then-LLM pipeline. It ships a `deepindex` CLI, a POST `/context` HTTP server, a chokidar-based cache-invalidation watcher, a pure-function adapter for Claude Code, an MCP server, Claude Code / Codex / OpenCode / DeepSeek Harness hooks, and a read-only web dashboard.
+DeepIndex turns a repository into a queryable, self-repairing knowledge store. It indexes code into a SQLite-backed symbol/import/reference graph, scores index health, retrieves relevant context for a task, answers where a symbol is used or called and what an edit would break, and repairs degradation through a deterministic-then-LLM pipeline. It ships a `deepindex` CLI, a task-scoped MCP surface (`deepindex_recall`), a POST `/context` HTTP server, a chokidar-based cache-invalidation watcher, a pure-function adapter for Claude Code, Claude Code / Codex / OpenCode / DeepSeek Harness hooks, a Claude Code plugin, and a loopback-only read-only web dashboard.
 
 **Local-first. No SaaS. No API key required.** All indexing and retrieval is deterministic and LLM-free by default; LLM summarization/extraction is optional enrichment.
 
@@ -35,8 +35,9 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 | **Repair** | 4-stage pipeline: rebuild → cache invalidate → git-history probe → optional LLM. |
 | **Requirements traceability** | `@req` code annotations linked to requirements; coverage reports. |
 | **MCP server** | `deepindex_recall` listed by default (13 more with `DEEPINDEX_MCP_TOOLS`), over the merged store; stdio, stderr-only logging. |
-| **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session start sync, one-line prompt health, advisory pre-search nudge (Claude Code), session summary. |
-| **Web dashboard** | Read-only React dashboard visualizing the whole index + knowledge graphs. |
+| **Hooks** | Claude Code, Codex, OpenCode, DeepSeek Harness — session start sync, one-line prompt health, advisory pre-search nudge (Claude Code), session summary. The nudge never blocks a tool. |
+| **Claude Code plugin** | `claude plugin marketplace add TasosTilsi/deepindex` installs the pinned MCP server, the hooks and a skill that points the agent at `deepindex_recall` before its first search. Codex/OpenCode/DSH keep `deepindex install`. |
+| **Web dashboard** | Read-only React dashboard: overview, entities, data flow, symbol search/detail, architecture. Opening a symbol, relation or commit draws its 1-hop neighborhood as static SVG in the panel; the old whole-graph tab (1.27 MB, 9,476 edges) is gone. Serves loopback only and has no authentication. |
 | **Docker (optional)** | One image + `compose.yaml` for the dashboard/HTTP API and per-session stdio MCP; the native CLI stays the default. See `docs/USAGE.md`. |
 
 ---
@@ -50,7 +51,7 @@ It is not a vector database or a RAG framework. It is the deterministic, local-f
 - **Semantic by default, no silent network** — install enables the vector layer and fetches the pinned model once on a terminal; a pipe fetches nothing. Only install (TTY) and `deepindex semantic setup` touch the network; every other command degrades to lexical.
 - **Multi-harness** — MCP + hooks for Claude Code, Codex, OpenCode, and DeepSeek Harness.
 - **Self-healing** — health scoring + a repair pipeline that re-resolves imports, invalidates cache, probes git history, and (optionally) consults an LLM. Sessions auto-repair deterministically (repair stages 1-3) whenever the health score drops below the configured threshold; the stage-4 LLM consultation stays manual/optional.
-- **Token-efficient** — retrieval assembles minimal context; health gates LLM calls; cache avoids re-computation. Measured ~85% fewer context tokens per task than grep-fallback on this repo (method + caveats: [USAGE → Measured token savings](docs/USAGE.md#measured-token-savings)).
+- **Token-efficient** — one `deepindex_recall` call returns symbols, line-numbered source, call paths, blast radius and the knowledge tied to them, instead of a search-then-explain round trip; the default MCP surface lists one tool, so the per-turn tool schema drops from ~2,163 tokens to ~259. `explain` and `budget` accounting report `usedTokens`/`dropped` truthfully. Measured ~85% fewer context tokens per task than grep-fallback on this repo (method + caveats: [USAGE → Measured token savings](docs/USAGE.md#measured-token-savings)).
 
 ---
 
@@ -74,10 +75,10 @@ deepindex retrieve "how does auth work"
 # Check index health
 deepindex health <repo>
 
-# Serve the dashboard + API
+# Serve the dashboard + API (loopback only, no authentication)
 deepindex serve
 
-# Index git history into the knowledge graph
+# Full git-history re-index (plain `index` already indexes history incrementally)
 deepindex git-index <repo>
 
 # Search the knowledge graph — hybrid when vectors are ready, lexical fallback
@@ -98,6 +99,10 @@ deepindex analyze hotspots
 
 # Install into an AI harness (Claude Code, Codex, OpenCode, DeepSeek Harness)
 deepindex install
+
+# Or install the Claude Code plugin instead of `deepindex install`
+claude plugin marketplace add TasosTilsi/deepindex
+claude plugin install deepindex@deepindex
 ```
 
 ---
@@ -108,11 +113,15 @@ deepindex install
 - **[Known issues](docs/ISSUES.md)** — upstream findings, fixes, and their evidence record.
 - **[Design](docs/DESIGN.md)** — architecture, data model, retrieval, repair, phases.
 - **[ADRs](docs/adr/)** — architecture decision records.
-- **[Planning](.planning/)** — GSD planning state (phases, plans, verification).
+- **[Release notes](CHANGELOG.md)** — what changed in each version.
+- **[Release records](docs/release/)** — verification runs, the review closure and the 0.4.1 backlog ledger.
+- **[Design plans and specs](docs/superpowers/)** — the reference-graph design and the implementation plans it came from.
 
 ---
 
 ## Development
+
+Requires **Node 20+** (better-sqlite3 12.x). pnpm is the package manager.
 
 ```bash
 pnpm install
